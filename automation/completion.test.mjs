@@ -9,6 +9,7 @@ import {
   RECEIPT_MAX_PAGES,
   RECEIPT_PAGE_SIZE,
   RECEIPT_STATUS_PAGE_SIZE,
+  JOB_LOG_MAX_CHARS,
   createReceiptResolver,
   deploymentReceiptAwaitingVerifier,
   evaluateAwaitingReleaseCandidate,
@@ -28,6 +29,7 @@ import {
   validateProductionReceipt,
   verifyWorkflowRunReceipt,
 } from "./completion.mjs";
+import { GitHubClient } from "./github-metadata.mjs";
 import { AUTOMATIC_COMPLETION_STRATEGIES, loadRegistry, validateRegistry } from "./registry.mjs";
 
 const ORG = "ChipIn-one/.github";
@@ -1793,13 +1795,38 @@ function beRun({ id = BE_RUN, ...overrides } = {}) {
 function beJobs({ runId = BE_RUN, receiptJob = {} } = {}) {
   const jobs = [
     { id: runId * 10 + 1, name: "deploy / deploy", conclusion: "success", started_at: "2026-10-08T10:00:10Z",
-      completed_at: "2026-10-08T10:04:40Z", check_run_url: "https://api.github.com/repos/" + BE + "/check-runs/" + (runId * 10 + 1) },
+      completed_at: "2026-10-08T10:04:40Z" },
     { id: runId * 10 + 2, name: "record-receipt", conclusion: "success", started_at: "2026-10-08T10:04:50Z",
-      completed_at: "2026-10-08T10:05:10Z", check_run_url: "https://api.github.com/repos/" + BE + "/check-runs/" + (runId * 10 + 2), ...receiptJob },
+      completed_at: "2026-10-08T10:05:10Z", ...receiptJob },
   ];
   return { total_count: jobs.length, jobs };
 }
-const receiptNotice = (deploymentId, sha) => ({ annotation_level: "notice", title: "", message: "Production receipt: deployment " + deploymentId + " for " + sha });
+const receiptNotice = (deploymentId, sha) => "Production receipt: deployment " + deploymentId + " for " + sha;
+// The github-script source echoed by the runner: continuation lines carry no timestamp and never count as notices.
+const ECHOED_RECEIPT_SCRIPT = [
+  "2026-10-08T10:05:00.1000000Z ##[group]Run actions/github-script@v7",
+  "2026-10-08T10:05:00.1000001Z with:",
+  "2026-10-08T10:05:00.1000002Z   script: const deployment = await github.rest.repos.createDeployment({",
+  "  environment: 'production-receipt',",
+  "});",
+  "core.notice(`Production receipt: deployment ${deployment.id} for ${sha}`);",
+  "await core.summary.addRaw(`Production receipt: deployment ${deployment.id}, image sha ${sha}`).write();",
+  "",
+  "2026-10-08T10:05:00.1000003Z ##[endgroup]",
+];
+/** A record-receipt-like job log: BOM, setup lines, the echoed script, then one timestamped `##[notice]` per message. */
+function jobLog(messages = [], { eol = "\n", bom = true } = {}) {
+  const lines = [
+    "2026-10-08T10:04:51.0000000Z Current runner version: '2.329.0'",
+    "2026-10-08T10:04:51.0000001Z ##[group]Operating System",
+    "2026-10-08T10:04:51.0000002Z Ubuntu",
+    "2026-10-08T10:04:51.0000003Z ##[endgroup]",
+    ...ECHOED_RECEIPT_SCRIPT,
+    ...messages.map((message, index) => "2026-10-08T10:05:02.319415" + index + "Z ##[notice]" + message),
+    "2026-10-08T10:05:03.0000000Z Cleaning up orphan processes",
+  ];
+  return (bom ? "\uFEFF" : "") + lines.join(eol) + eol;
+}
 
 function bePrNode(number, mergeCommit = MERGE) {
   return {
@@ -1818,7 +1845,8 @@ function beNode({ number = 1, pullRequests = [bePrNode(101)] } = {}) {
 
 /**
  * Fake chipin-backend: develop head HEAD; `ancestry` lists "base...head" pairs answered `ahead`. `statuses`, `runs`,
- * `jobs` and `annotations` map ids to answers (missing = 404, an Error is thrown).
+ * `jobs` and `jobLogs` map ids to answers (missing = 404, an Error is thrown); a job log given as a list of notice
+ * messages is rendered with jobLog, a string is served as is.
  */
 function beClient({
   nodes = [beNode()],
@@ -1826,7 +1854,7 @@ function beClient({
   statuses = { 700: [beStatus()] },
   runs = { [BE_RUN]: beRun() },
   jobs = { [BE_RUN]: beJobs() },
-  annotations = { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA)] },
+  jobLogs = { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA)] },
   ancestry = [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD, MERGE + "..." + RECEIPT_SHA],
   compareErrors = {},
   newestRuns,
@@ -1852,6 +1880,14 @@ function beClient({
       if (path.endsWith("/dependencies/blocked_by") || path.endsWith("/sub_issues")) return [];
       throw new Error("unexpected list path: " + path);
     },
+    requestText: async (path) => {
+      log.push("GET " + path);
+      assert.ok(path.startsWith("/repos/" + BE + "/"), "only the backend repository is read: " + path);
+      const match = /\/actions\/jobs\/(\d+)\/logs$/u.exec(path);
+      if (!match) throw new Error("unexpected text request: " + path);
+      const value = answer(jobLogs, match[1], path);
+      return Array.isArray(value) ? jobLog(value) : value;
+    },
     request: async (path, options = {}) => {
       log.push((options.method ?? "GET") + " " + path);
       assert.ok(path.startsWith("/repos/" + BE + "/"), "only the backend repository is read: " + path);
@@ -1868,7 +1904,6 @@ function beClient({
         return { total_count: listedRuns.length, workflow_runs: listedRuns };
       }
       if ((match = /\/actions\/runs\/(\d+)\/jobs\?filter=all&per_page=100$/u.exec(path))) return answer(jobs, match[1], path);
-      if ((match = /\/check-runs\/(\d+)\/annotations\?per_page=100$/u.exec(path))) return answer(annotations, match[1], path);
       if ((match = /\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/u.exec(path))) {
         if (compareErrors[match[1] + "..." + match[2]]) throw new Error(compareErrors[match[1] + "..." + match[2]]);
         return ancestry.includes(match[1] + "..." + match[2])
@@ -1930,7 +1965,7 @@ test("backend: a receipt proven by its Deploy Production run closes the Issue wi
   assert.deepEqual(receipt.productionEvidence.checked.map((row) => [row.deploymentId, row.valid, row.reason]), [[700, true, null]]);
   assert.match(formatCompletionSummary(receipt),
     /valid receipts: 700 \(ccccccc, status 7000\); verifier workflow-run \(\.github\/workflows\/deploy-production\.yml on develop, job record-receipt\), only the latest receipt counts/u);
-  for (const read of ["/actions/runs/5000", "/actions/runs/5000/jobs?filter=all&per_page=100", "/check-runs/50002/annotations?per_page=100"]) {
+  for (const read of ["/actions/runs/5000", "/actions/runs/5000/jobs?filter=all&per_page=100", "/actions/jobs/50002/logs"]) {
     assert.ok(client.log.includes("GET /repos/" + BE + read), read);
   }
   // a payload run_id given as a decimal string (API echo of a string payload field) is accepted as well
@@ -2091,10 +2126,10 @@ test("backend: a re-run of an older deploy run after the cited run keeps Issues 
 
 test("backend: an injected receipt notice next to the legitimate one makes the receipt ambiguous", async () => {
   await untrusted("legitimate + injected", {
-    annotations: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA), receiptNotice(700, RECEIPT_SHA)] },
+    jobLogs: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA), receiptNotice(700, RECEIPT_SHA)] },
   }, "receipt-job-output-ambiguous");
   await untrusted("legitimate + injected for another receipt", {
-    annotations: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA), receiptNotice(999, OLD_RECEIPT_SHA)] },
+    jobLogs: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA), receiptNotice(999, OLD_RECEIPT_SHA)] },
   }, "receipt-job-output-ambiguous");
 });
 
@@ -2158,29 +2193,136 @@ test("backend: a run_id cited by more than one receipt rejects all of them", asy
 });
 
 test("backend: the record-receipt job evidence must name exactly this deployment and SHA", async () => {
-  const notices = (list) => ({ annotations: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: list } });
+  const notices = (list) => ({ jobLogs: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: list } });
   await untrusted("other deployment id", notices([receiptNotice(699, RECEIPT_SHA)]), "receipt-job-output-mismatch");
   await untrusted("other sha", notices([receiptNotice(700, OLD_RECEIPT_SHA)]), "receipt-job-output-mismatch");
-  await untrusted("malformed notice", notices([{ message: "Production receipt: deployment 700 for ccc" }]), "receipt-job-output-mismatch");
-  await untrusted("no notice", notices([{ message: "Node.js 20 actions are deprecated" }]), "receipt-job-output-missing");
+  await untrusted("malformed notice", notices(["Production receipt: deployment 700 for ccc"]), "receipt-job-output-mismatch");
+  await untrusted("no notice", notices(["Node.js 20 actions are deprecated"]), "receipt-job-output-missing");
   await untrusted("two notices", notices([receiptNotice(700, RECEIPT_SHA), receiptNotice(702, RECEIPT_SHA)]), "receipt-job-output-ambiguous");
   await untrusted("notice in another job does not count", {
-    annotations: { [BE_RUN * 10 + 1]: [receiptNotice(700, RECEIPT_SHA)], [BE_RUN * 10 + 2]: [] },
+    jobLogs: { [BE_RUN * 10 + 1]: [receiptNotice(700, RECEIPT_SHA)], [BE_RUN * 10 + 2]: [] },
   }, "receipt-job-output-missing");
-  await untrusted("full annotation page", notices(Array.from({ length: 100 }, () => receiptNotice(700, RECEIPT_SHA))), "receipt-job-annotations-truncated");
   await untrusted("no record-receipt job", { jobs: { [BE_RUN]: { total_count: 1, jobs: [beJobs().jobs[0]] } } }, "receipt-job-missing");
   await untrusted("record-receipt failed", { jobs: { [BE_RUN]: beJobs({ receiptJob: { conclusion: "failure" } }) } }, "receipt-job-missing");
   await untrusted("jobs beyond the page", { jobs: { [BE_RUN]: { ...beJobs(), total_count: 120 } } }, "run-jobs-truncated");
   await untrusted("receipt outside the job window", {
     jobs: { [BE_RUN]: beJobs({ receiptJob: { started_at: "2026-10-08T10:05:20Z", completed_at: "2026-10-08T10:05:40Z" } }) },
   }, "outside-job-window");
-  await untrusted("unparsable check run", { jobs: { [BE_RUN]: beJobs({ receiptJob: { check_run_url: null } }) } }, "receipt-job-unreadable");
+  for (const id of [null, 0, -1, "50002", 1.5]) {
+    await untrusted("job id " + JSON.stringify(id), { jobs: { [BE_RUN]: beJobs({ receiptJob: { id } }) } }, "receipt-job-unreadable");
+  }
   await untrusted("status log_url of another run", { statuses: { 700: [beStatus({ logUrl: BE_RUN_URL(4242) })] } }, "status-log-url-mismatch");
   // record-level checks still apply before the run is read
   await untrusted("newest status inactive", {
     statuses: { 700: [beStatus(), beStatus({ id: 7009, state: "inactive", createdAt: "2026-10-09T10:00:00Z" })] },
   }, "newest-status-inactive");
   await untrusted("sha not on develop", { ancestry: [MERGE + "..." + HEAD, RUN_HEAD + "..." + HEAD, MERGE + "..." + RECEIPT_SHA] }, "not-on-integration-branch");
+});
+
+test("backend: the receipt notice is read from the record-receipt job log, timestamped notice lines only", async () => {
+  const logs = (receiptLog) => ({ jobLogs: { [BE_RUN * 10 + 1]: [], [BE_RUN * 10 + 2]: receiptLog } });
+  // the real format is LF with a BOM and 7 fraction digits (bomLf below); CRLF without a BOM is the variant here.
+  // The echoed script lines next to the notice do not add a second notice.
+  const crlf = beClient(logs(jobLog([receiptNotice(700, RECEIPT_SHA)], { eol: "\r\n", bom: false })));
+  assert.equal((await beRunCompletion(crlf)).results[0].decision.code, "closed-completed");
+  assert.ok(crlf.log.includes("GET /repos/" + BE + "/actions/jobs/50002/logs"));
+  assert.ok(!crlf.log.some((entry) => entry.includes("/actions/jobs/50001/")), "only the record-receipt job log is read");
+  const bomLf = beClient(logs(jobLog([receiptNotice(700, RECEIPT_SHA)])));
+  assert.equal((await beRunCompletion(bomLf)).results[0].decision.code, "closed-completed");
+  // a bare BOM line at the very start still parses as a notice line
+  const firstLine = "\uFEFF2026-11-21T22:35:02.3194159Z ##[notice]" + receiptNotice(700, RECEIPT_SHA) + "\r\n";
+  assert.equal((await beRunCompletion(beClient(logs(firstLine)))).results[0].decision.code, "closed-completed");
+
+  await untrusted("echoed script lines alone", logs(jobLog([])), "receipt-job-output-missing");
+  await untrusted("notice line without a timestamp", logs(jobLog([]) + "##[notice]" + receiptNotice(700, RECEIPT_SHA) + "\n"),
+    "receipt-job-output-missing");
+  await untrusted("notice text in a plain log line", logs(jobLog([]) + "2026-10-08T10:05:02.0000000Z " + receiptNotice(700, RECEIPT_SHA) + "\n"),
+    "receipt-job-output-missing");
+  await untrusted("timestamped untrusted notice next to the receipt",
+    logs(jobLog([receiptNotice(700, RECEIPT_SHA)]) + "2026-10-08T10:05:04.0000000Z ##[notice]" + receiptNotice(700, RECEIPT_SHA) + "\n"),
+    "receipt-job-output-ambiguous");
+  const notice = (text) => "2026-10-08T10:05:04.0000000Z ##[notice]" + text + "\n";
+  await untrusted("second notice with a lone CR inside",
+    logs(jobLog([receiptNotice(700, RECEIPT_SHA)]) + notice("Production receipt: deployment 700\rfor " + RECEIPT_SHA)),
+    "receipt-job-output-ambiguous");
+  await untrusted("second notice with U+2028 inside",
+    logs(jobLog([receiptNotice(700, RECEIPT_SHA)]) + notice("Production receipt:\u2028deployment 700 for " + RECEIPT_SHA)),
+    "receipt-job-output-ambiguous");
+  await untrusted("lone notice with U+2029 inside", logs(jobLog([]) + notice("Production receipt: deployment 700 for " + RECEIPT_SHA + "\u2029")),
+    "receipt-job-output-mismatch");
+  // workflow commands echoed verbatim and other annotation levels are not notices
+  for (const line of ["::notice::" + receiptNotice(700, RECEIPT_SHA), "##[warning]" + receiptNotice(700, RECEIPT_SHA),
+    "##[error]" + receiptNotice(700, RECEIPT_SHA)]) {
+    await untrusted("not a notice: " + line.slice(0, 12), logs(jobLog([]) + "2026-10-08T10:05:04.0000000Z " + line + "\n"),
+      "receipt-job-output-missing");
+    const besides = beClient(logs(jobLog([receiptNotice(700, RECEIPT_SHA)]) + "2026-10-08T10:05:04.0000000Z " + line + "\n"));
+    assert.equal((await beRunCompletion(besides)).results[0].decision.code, "closed-completed", line);
+  }
+  await untrusted("reader refuses the log as too large",
+    logs(Object.assign(new Error("GET x: answer exceeds 5000000 characters"), { code: "RESPONSE_TOO_LARGE" })), "receipt-job-log-too-large");
+  await untrusted("log gone (404)", { jobLogs: { [BE_RUN * 10 + 1]: [] } }, "receipt-job-log-missing");
+  await untrusted("log expired (410)", logs(new Error("GET /repos/" + BE + "/actions/jobs/50002/logs -> 410: Gone")), "receipt-job-log-missing");
+  await untrusted("oversize log", logs("x".repeat(JOB_LOG_MAX_CHARS + 1)), "receipt-job-log-too-large");
+  const atLimit = jobLog([receiptNotice(700, RECEIPT_SHA)]);
+  const padded = atLimit + "y".repeat(JOB_LOG_MAX_CHARS - atLimit.length);
+  assert.equal(padded.length, JOB_LOG_MAX_CHARS);
+  assert.equal((await beRunCompletion(beClient(logs(padded)))).results[0].decision.code, "closed-completed");
+
+  // any other log read error leaves only that Issue open as unreadable, never closed
+  const broken = beClient(logs(new Error("GET /repos/" + BE + "/actions/jobs/50002/logs -> 500: boom")));
+  const [result] = (await beRunCompletion(broken)).results;
+  assert.equal(result.decision.code, "production-evidence-unreadable");
+  assert.deepEqual(closes(broken), []);
+  const notText = beClient(logs({ not: "text" }));
+  assert.equal((await beRunCompletion(notText)).results[0].decision.code, "production-evidence-unreadable");
+});
+
+test("backend: the receipt notice must be unique across all successful attempts of the record-receipt job", async () => {
+  const [deployJob, receiptJob] = beJobs().jobs;
+  const reRun = { ...receiptJob, id: BE_RUN * 10 + 3 };
+  const twoAttempts = { [BE_RUN]: { total_count: 3, jobs: [deployJob, receiptJob, reRun] } };
+  const once = beClient({ jobs: twoAttempts, jobLogs: { [BE_RUN * 10 + 2]: [], [BE_RUN * 10 + 3]: [receiptNotice(700, RECEIPT_SHA)] } });
+  const [result] = (await beRunCompletion(once)).results;
+  assert.equal(result.decision.code, "closed-completed");
+  assert.equal(result.decision.evidence.pullRequests[0].receipt.jobId, BE_RUN * 10 + 3);
+  await untrusted("notice in two attempts", {
+    jobs: twoAttempts,
+    jobLogs: { [BE_RUN * 10 + 2]: [receiptNotice(700, RECEIPT_SHA)], [BE_RUN * 10 + 3]: [receiptNotice(700, RECEIPT_SHA)] },
+  }, "receipt-job-output-ambiguous");
+  await untrusted("log of one attempt gone", {
+    jobs: twoAttempts, jobLogs: { [BE_RUN * 10 + 3]: [receiptNotice(700, RECEIPT_SHA)] },
+  }, "receipt-job-log-missing");
+});
+
+test("GitHubClient.requestText returns the text answer and throws with the status like request", async () => {
+  const urls = [];
+  const client = new GitHubClient("t", async (url, init) => {
+    urls.push([url, init.method, init.headers.Authorization]);
+    if (url.endsWith("/missing")) return new Response("Not Found", { status: 404 });
+    return new Response("\uFEFF2026-11-21T22:35:02.3194159Z ##[notice]hello\r\n", { status: 200, headers: { "Content-Type": "text/plain" } });
+  });
+  // Response.text() decodes UTF-8 and drops a leading BOM; the verifier strips one again in case a reader keeps it
+  assert.equal(await client.requestText("/repos/R/x/actions/jobs/1/logs"), "2026-11-21T22:35:02.3194159Z ##[notice]hello\r\n");
+  await assert.rejects(client.requestText("/repos/R/x/missing"), (error) => error.message === "GET /repos/R/x/missing -> 404: Not Found");
+
+  // maxChars: a Content-Length above the cap is refused before the body is read; the decoded length is checked too
+  let bodyRead = false;
+  const declared = new GitHubClient("t", async () => ({
+    ok: true, status: 200, headers: new Headers({ "Content-Length": "11" }),
+    body: { cancel: async () => {} }, text: async () => { bodyRead = true; return "x".repeat(11); },
+  }));
+  await assert.rejects(declared.requestText("/big", { maxChars: 10 }), (error) => error.code === "RESPONSE_TOO_LARGE");
+  assert.equal(bodyRead, false, "body not read when Content-Length exceeds the cap");
+  const undeclared = new GitHubClient("t", async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("x".repeat(11))); controller.close(); },
+  }), { status: 200 }));
+  await assert.rejects(undeclared.requestText("/big", { maxChars: 10 }), (error) => error.code === "RESPONSE_TOO_LARGE");
+  const atCap = new GitHubClient("t", async () => new Response("x".repeat(10), { status: 200 }));
+  assert.equal(await atCap.requestText("/ok", { maxChars: 10 }), "x".repeat(10));
+  assert.deepEqual(urls, [
+    ["https://api.github.com/repos/R/x/actions/jobs/1/logs", "GET", "Bearer t"],
+    ["https://api.github.com/repos/R/x/missing", "GET", "Bearer t"],
+  ]);
 });
 
 test("backend: only the latest receipt counts; a rollback to an older SHA keeps newer work open", async () => {
@@ -2191,7 +2333,7 @@ test("backend: only the latest receipt counts; a rollback to an older SHA keeps 
     statuses: { 700: [beStatus({ state: "inactive", createdAt: "2026-10-09T10:05:02Z" })], 710: [beStatus({ id: 7100, runId: 5001, createdAt: "2026-10-09T10:05:01Z" })] },
     runs: { [BE_RUN]: beRun(), 5001: beRun({ id: 5001, created_at: "2026-10-09T10:00:00Z", updated_at: "2026-10-09T10:06:00Z" }) },
     jobs: { [BE_RUN]: beJobs(), 5001: beJobs({ runId: 5001, receiptJob: { started_at: "2026-10-09T10:04:50Z", completed_at: "2026-10-09T10:05:10Z" } }) },
-    annotations: { 50011: [], 50012: [receiptNotice(710, OLD_RECEIPT_SHA)] },
+    jobLogs: { 50011: [], 50012: [receiptNotice(710, OLD_RECEIPT_SHA)] },
   });
   const receipt = await beRunCompletion(client);
   const [result] = receipt.results;
@@ -2207,7 +2349,7 @@ test("backend: only the latest receipt counts; a rollback to an older SHA keeps 
     statuses: { 700: [beStatus()], 710: [beStatus({ id: 7100, runId: 5001, createdAt: "2026-10-09T10:05:01Z" })] },
     runs: { [BE_RUN]: beRun(), 5001: beRun({ id: 5001, created_at: "2026-10-09T10:00:00Z", updated_at: "2026-10-09T10:06:00Z" }) },
     jobs: { 5001: beJobs({ runId: 5001, receiptJob: { started_at: "2026-10-09T10:04:50Z", completed_at: "2026-10-09T10:05:10Z" } }) },
-    annotations: { 50011: [], 50012: [receiptNotice(710, OLD_RECEIPT_SHA)] },
+    jobLogs: { 50011: [], 50012: [receiptNotice(710, OLD_RECEIPT_SHA)] },
   });
   assert.equal((await beRunCompletion(stillSuccess)).results[0].decision.code, "awaiting-production");
 });
@@ -2244,7 +2386,7 @@ test("backend: verifyWorkflowRunReceipt never trusts a record without the regist
     citations: new Map(),
     readRun: () => assert.fail("no run read"),
     readRunJobs: () => assert.fail("no jobs read"),
-    readAnnotations: () => assert.fail("no annotations read"),
+    readJobLog: () => assert.fail("no job log read"),
   });
   assert.deepEqual([verdict.valid, verdict.reason], [false, "task-mismatch"]);
 });
@@ -2253,7 +2395,7 @@ test("frontend deployment-receipt is unchanged by the workflow-run verifier: no 
   const client = receiptClient();
   const receipt = await receiptRun(client);
   assert.equal(receipt.results[0].decision.code, "closed-completed");
-  assert.ok(!client.log.some((entry) => /\/actions\/|\/check-runs\//u.test(entry)), "no workflow run, job or annotation read");
+  assert.ok(!client.log.some((entry) => /\/actions\//u.test(entry)), "no workflow run, job or job log read");
   assert.deepEqual(Object.keys(receipt.productionEvidence), ["environment", "creator", "deploymentsRead", "matchingDeployments", "truncated", "checked"]);
   assert.deepEqual(Object.keys(receipt.results[0].decision.evidence.pullRequests[0].receipt),
     ["deploymentId", "sha", "environment", "creator", "createdAt", "statusId", "statusState", "statusCreatedAt"]);

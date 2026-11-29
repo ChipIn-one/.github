@@ -86,6 +86,30 @@ export class GitHubClient {
     if (response.status === 204) return null;
     return response.json();
   }
+  // GET a plain-text answer (e.g. a job log: 302 to a signed URL, which fetch follows); errors as in request.
+  // `maxChars` caps the answer in characters (String length): a Content-Length (bytes, >= characters for UTF-8)
+  // above it is refused before the body is read, and the decoded text is checked again. Either way the error has
+  // code RESPONSE_TOO_LARGE.
+  async requestText(path, { maxChars } = {}) {
+    const response = await this.fetchImpl(`${API}${path}`, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${this.token}`,
+        "X-GitHub-Api-Version": API_VERSION,
+      },
+    });
+    if (!response.ok) throw new Error(`GET ${path} -> ${response.status}: ${await response.text()}`);
+    const tooLarge = () => Object.assign(new Error(`GET ${path}: answer exceeds ${maxChars} characters`), { code: "RESPONSE_TOO_LARGE" });
+    const length = Number(response.headers?.get?.("content-length") ?? NaN);
+    if (Number.isFinite(maxChars) && Number.isFinite(length) && length > maxChars) {
+      await response.body?.cancel?.();
+      throw tooLarge();
+    }
+    const text = await response.text();
+    if (Number.isFinite(maxChars) && text.length > maxChars) throw tooLarge();
+    return text;
+  }
   async listAll(path) {
     const separator = path.includes("?") ? "&" : "?";
     const values = [];

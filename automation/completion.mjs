@@ -743,6 +743,7 @@ export const RECEIPT_STATUS_PAGE_SIZE = 100;
 
 // GitHubClient errors read "<METHOD> <path> -> <status>: <body>"
 const isNotFound = (error) => /-> 404\b/u.test(error instanceof Error ? error.message : String(error));
+const isGone = (error) => /-> 410\b/u.test(error instanceof Error ? error.message : String(error));
 const newestFirst = (left, right) => (Date.parse(right.created_at ?? "") || 0) - (Date.parse(left.created_at ?? "") || 0)
   || (Number(right.id) || 0) - (Number(left.id) || 0);
 
@@ -927,18 +928,24 @@ export function createReceiptResolver({ deployments, environment, creator, integ
 // deployment-receipt with `productionEvidence.verifier: workflow-run` (chipin-backend#184)
 // ---------------------------------------------------------------------------
 
-// One page of jobs per run and of annotations per check run; a full page cannot prove what is beyond it.
+// One page of jobs per run; a full page cannot prove what is beyond it.
 export const RUN_JOBS_PAGE_SIZE = 100;
-export const ANNOTATIONS_PAGE_SIZE = 100;
 // Newest runs of the registry workflow (any branch, event or status) read to prove the cited run is the newest deploy.
 export const NEWEST_DEPLOY_RUNS_PAGE_SIZE = 100;
-// The record-receipt job writes exactly this notice (core.notice), which GitHub stores as a check-run annotation of
-// that job. Job outputs and the step summary are not readable through the REST API; the annotation is. It is not
-// unforgeable: any workflow of the repository with `checks: write` can append annotations to an Actions check run.
-// The defence is that exactly one receipt notice may exist across all successful attempts of the job, so an
-// injected notice makes the receipt ambiguous (invalid), never valid on its own.
-const RECEIPT_ANNOTATION = /^Production receipt: deployment (\d+) for ([0-9a-f]{40})$/u;
-const ANY_RECEIPT_ANNOTATION = /^Production receipt:/u;
+// A receipt job log longer than this many characters (UTF-16 code units, String length) is not parsed; the
+// record-receipt job writes a few kilobytes. The reader also refuses a Content-Length (bytes) above it unread.
+export const JOB_LOG_MAX_CHARS = 5_000_000;
+// The record-receipt job writes exactly this notice (core.notice). Job outputs and the step summary are not readable
+// through the REST API; the job's own log is (GET .../actions/jobs/{job_id}/logs, Actions read). In the log the notice
+// is a timestamped line `<ISO-8601>Z ##[notice]<message>`; the echoed github-script source has untimestamped
+// continuation lines, which never count. Only the steps of that job write its log, but any step of the job could
+// print a `##[notice]` line. The defence is that exactly one receipt notice may exist across all successful attempts
+// of the job, so an extra notice makes the receipt ambiguous (invalid), never valid on its own.
+// Only the prefix is matched: the message is the rest of the line, so a lone \r, U+2028 or U+2029 inside a notice
+// line (which `.` would not cross) cannot hide it; such a message then fails RECEIPT_NOTICE.
+const LOG_NOTICE_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ##\[notice\]/u;
+const RECEIPT_NOTICE = /^Production receipt: deployment (\d+) for ([0-9a-f]{40})$/u;
+const ANY_RECEIPT_NOTICE = /^Production receipt:/u;
 const RUN_ID = /^[1-9]\d{0,19}$/u;
 
 /** A run window check: `at` within [from, to], all readable timestamps. */
@@ -974,8 +981,9 @@ export function receiptRunId(deployment) {
  * - every other listed run of that workflow is completed, and every other re-run (run_attempt > 1) completed before
  *   the cited run was created (`rerun-after-receipt`): a re-run keeps its run_number and may have redeployed an older
  *   image. Only the listed (newest NEWEST_DEPLOY_RUNS_PAGE_SIZE) runs are seen;
- * - the run's successful `job` jobs (all attempts, one page) carry, among all their annotations, exactly one receipt
- *   notice, and it names this deployment id and SHA; that job's window (started_at .. completed_at) contains the
+ * - the run's successful `job` jobs (all attempts, one page) carry, among all the notice lines of their job logs,
+ *   exactly one receipt notice, and it names this deployment id and SHA (a job log that is gone, 404 or 410, makes
+ *   the receipt invalid: `receipt-job-log-missing`); that job's window (started_at .. completed_at) contains the
  *   Deployment's created_at;
  * - the newest status's `log_url` is the run's html_url.
  * A 404 of the run makes the receipt invalid; any other read error is thrown (the Issue fails closed).
@@ -989,7 +997,7 @@ export async function verifyWorkflowRunReceipt(deployment, verdict, {
   readRun,
   readNewestDeployRuns,
   readRunJobs,
-  readAnnotations,
+  readJobLog,
 }) {
   const runId = receiptRunId(deployment);
   const record = { ...verdict.receipt, runId, jobId: null };
@@ -1061,14 +1069,21 @@ export async function verifyWorkflowRunReceipt(deployment, verdict, {
 
   const notices = [];
   for (const job of receiptJobs) {
-    const checkRunId = /\/check-runs\/(\d+)$/u.exec(String(job.check_run_url ?? ""))?.[1];
-    if (!checkRunId) return invalid("receipt-job-unreadable");
-    const annotations = await readAnnotations(checkRunId);
-    if (!Array.isArray(annotations)) throw new Error("Annotations of check run " + checkRunId + " are not a list");
-    if (annotations.length >= ANNOTATIONS_PAGE_SIZE) return invalid("receipt-job-annotations-truncated");
-    for (const annotation of annotations) {
-      const message = String(annotation?.message ?? "");
-      if (ANY_RECEIPT_ANNOTATION.test(message)) notices.push({ job, match: RECEIPT_ANNOTATION.exec(message) });
+    if (!Number.isSafeInteger(job.id) || job.id <= 0) return invalid("receipt-job-unreadable");
+    let log;
+    try {
+      log = await readJobLog(job.id);
+    } catch (error) {
+      if (isNotFound(error) || isGone(error)) return invalid("receipt-job-log-missing");
+      if (error?.code === "RESPONSE_TOO_LARGE") return invalid("receipt-job-log-too-large");
+      throw error;
+    }
+    if (typeof log !== "string") throw new Error("Log of job " + job.id + " is not text");
+    if (log.length > JOB_LOG_MAX_CHARS) return invalid("receipt-job-log-too-large");
+    for (const line of log.replace(/^\uFEFF/u, "").split(/\r?\n/u)) {
+      const prefix = LOG_NOTICE_PREFIX.exec(line)?.[0];
+      const message = prefix === undefined ? undefined : line.slice(prefix.length);
+      if (message !== undefined && ANY_RECEIPT_NOTICE.test(message)) notices.push({ job, match: RECEIPT_NOTICE.exec(message) });
     }
   }
   if (notices.length === 0) return invalid("receipt-job-output-missing");
@@ -1288,8 +1303,8 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
             + encodeURIComponent(evidence.workflow.split("/").pop()) + "/runs?per_page=" + NEWEST_DEPLOY_RUNS_PAGE_SIZE),
           readRunJobs: (runId) => client.request("/repos/" + owner + "/" + repo + "/actions/runs/" + runId
             + "/jobs?filter=all&per_page=" + RUN_JOBS_PAGE_SIZE),
-          readAnnotations: (checkRunId) => client.request("/repos/" + owner + "/" + repo + "/check-runs/" + checkRunId
-            + "/annotations?per_page=" + ANNOTATIONS_PAGE_SIZE),
+          readJobLog: (jobId) => client.requestText("/repos/" + owner + "/" + repo + "/actions/jobs/" + jobId + "/logs",
+            { maxChars: JOB_LOG_MAX_CHARS }),
         });
       },
     })
