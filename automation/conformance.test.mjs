@@ -1367,3 +1367,15 @@ test('GitHubConformanceSource: production-merge containment uses merged dev -> m
   const findings = await checkClosedBeforeProduction({ ...other }, scanOf([closedIssue(1, { base: 'develop' })]), async () => skipped);
   assert.deepEqual(findings.map(f => [f.check, f.severity]), [['CLOSED_BEFORE_PRODUCTION_SKIPPED', 'note']]);
 });
+
+test('CLOSED_BEFORE_PRODUCTION: the detection is the one the completion engine uses for its comment (.github#263)', async () => {
+  const conformance = await import('./conformance.mjs');
+  const completion = await import('./completion.mjs');
+  for (const name of ['CLOSED_BEFORE_PRODUCTION_DAYS', 'CLOSED_BEFORE_PRODUCTION_STRATEGIES', 'CLOSED_SCAN_MAX_PAGES', 'CLOSED_SCAN_PAGE_SIZE',
+    'COMPLETION_ENGINE_ACTORS', 'EVIDENCE_UNVERIFIABLE', 'closedBeforeProductionApplies', 'closedBeforeProductionCandidates']) {
+    assert.equal(conformance[name], completion[name], name);
+  }
+  // the audit never writes a comment: its source has no comment writer for product Issues
+  const source = readFileSync(new URL('./conformance.mjs', import.meta.url), 'utf8');
+  assert.ok(!source.includes('chipin-completion:closed-before-production'));
+});

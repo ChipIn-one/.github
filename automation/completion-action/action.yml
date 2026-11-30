@@ -1,5 +1,5 @@
 name: ChipIn completion
-description: Close eligible Issues of the repository by the registry completion strategy (integration-merge, deployment-receipt); optionally write Awaiting release.
+description: Close eligible Issues of the repository by the registry completion strategy (integration-merge, deployment-receipt); optionally write Awaiting release; comment on Issues closed before production.
 inputs:
   token:
     description: GitHub token with contents read, pull requests read, deployments read (deployment-receipt) and issues write. With awaiting-release true it must be an organization token that also reads and writes Project #5.
@@ -12,6 +12,10 @@ inputs:
     description: "\"true\" turns on Project #5 reconciliation and the Awaiting release writer (deployment-receipt, production-merge); needs the organization token above. Default \"false\": repository token, no Project reads or writes."
     required: false
     default: "false"
+  early-close-comment:
+    description: "\"true\" (default) posts one explanatory comment, marker <!-- chipin-completion:closed-before-production -->, on each Issue closed by hand while a linked merge is not yet in production (deployment-receipt, production-merge; integration-merge never). Uses the issues-write token above; the Issue is never reopened. \"false\" turns it off."
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -23,6 +27,7 @@ runs:
         CHIPIN_COMPLETION_PROJECT_RECONCILE: "0"
         COMPLETION_REPOSITORY: ${{ inputs.repository }}
         COMPLETION_AWAITING_RELEASE: ${{ inputs.awaiting-release }}
+        COMPLETION_EARLY_CLOSE_COMMENT: ${{ inputs.early-close-comment }}
       run: |
         set -euo pipefail
         case "$COMPLETION_AWAITING_RELEASE" in
@@ -34,6 +39,14 @@ runs:
             ;;
           *)
             echo "::error::awaiting-release must be \"true\" or \"false\", got \"$COMPLETION_AWAITING_RELEASE\""
+            exit 1
+            ;;
+        esac
+        case "$COMPLETION_EARLY_CLOSE_COMMENT" in
+          true) ;;
+          false) export CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT=0 ;;
+          *)
+            echo "::error::early-close-comment must be \"true\" or \"false\", got \"$COMPLETION_EARLY_CLOSE_COMMENT\""
             exit 1
             ;;
         esac
