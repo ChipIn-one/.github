@@ -286,6 +286,7 @@ test('knowledge-base sync is stated once in core.md and linked from the roles th
   assert.match(sync, /`planned` requirements/);
   assert.match(sync, /second managed target of the same approved task/);
   assert.match(sync, /drops the `planned` marker/);
+  assert.ok(markdownLinks(readText(flowUrl, 'FLOW.md')).some(({ target }) => target === 'roles/core.md#knowledge-base-sync'), 'FLOW.md must link the knowledge-base sync exception');
   for (const name of ['planner.md', 'executor.md', 'reviewer.md', 'documentation.md']) {
     const links = markdownLinks(readText(new URL(name, rolesRoot), `roles/${name}`));
     assert.ok(links.some(({ target }) => target === 'core.md#knowledge-base-sync'), `roles/${name} must link core.md#knowledge-base-sync`);
