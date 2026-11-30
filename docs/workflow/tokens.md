@@ -43,7 +43,7 @@ Not tokens of the workflow standard; listed so the inventory is complete.
 
 ## Unused
 
-- `CHIPIN_DEV_WRITE_TOKEN` (token and the `.github` secret): referenced by no workflow in the four repositories; to be deleted by the owner.
+- `CHIPIN_DEV_WRITE_TOKEN` (token and the `.github` secret): referenced by no workflow in the four repositories and not an organization secret (owner checked 2026-11-30); to be deleted by the owner.
 - `SLACK_WEBHOOK_FE_DEPENDS_BOT` (chipin-frontend Dependabot secret) and `QODANA_TOKEN` (chipin-backend): referenced by no workflow; delete or keep is the holder's decision.
 
 ## Renewal
