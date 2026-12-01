@@ -21,7 +21,7 @@ Legacy/pre-canon contexts are migration-only and never authoritative; this organ
 
 ## Repository access
 
-Repository ownership, integration branches, and context dependencies come from the selected record. Every record is `access: managed` and may receive approved work. `read-only` is a property of `contextDependencies` entries only: a dependency is read for context and never written as part of the task. `ChipIn-one/.github` is a declared dependency of the other repositories because it holds the Issue admission tooling and this canon.
+Repository ownership, integration branches, and context dependencies come from the selected record. Every record is `access: managed` and may receive approved work. `read-only` is a property of `contextDependencies` entries only: a dependency is read for context and never written as part of the task, except the companion knowledge-base PR under [knowledge-base sync](roles/core.md#knowledge-base-sync). `ChipIn-one/.github` is a declared dependency of the other repositories because it holds the Issue admission tooling and this canon.
 
 ## Issue admission
 
