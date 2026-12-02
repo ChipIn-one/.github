@@ -138,7 +138,7 @@ function projectStatusConsistencyBlockers(config, snapshot, status, prefix = '')
   return [prefix + 'Project Status Done is derived from Issue closed/completed; observed Issue state=' + (state || 'unreadable') + ', state_reason=' + (reason || 'unreadable') + '.'];
 }
 
-export function buildReconcilePlan({ config, repository, number, classification, snapshot, project, issueItems = null, selectedOwner = null, initialStatus = INITIAL_STATUS }) {
+export function buildReconcilePlan({ config, repository, number, classification, snapshot, project, issueItems = null, issueItemsError = null, selectedOwner = null, initialStatus = INITIAL_STATUS }) {
   const operations = [];
   const blockers = [];
   // GitHub /issues/{number} also returns PR-shaped resources. Verify exact
@@ -187,7 +187,10 @@ export function buildReconcilePlan({ config, repository, number, classification,
     archivedCount = membership.archived.length;
   } catch (error) {
     membershipReadable = false;
-    blockers.push('Project #' + config.project.number + ' membership is unreadable: ' + error.message + '; refusing Project writes.');
+    // A failed Issue-side read (`issueItemsError`) is reported once, with its own cause.
+    blockers.push(issueItemsError
+      ? 'Project #' + config.project.number + ' Issue-side items unreadable: ' + issueItemsError + '; refusing Project writes.'
+      : 'Project #' + config.project.number + ' membership is unreadable: ' + error.message + '; refusing Project writes.');
   }
   if (!membershipReadable) { /* blocked above */ } else if (memberships.length === 0) {
     if (archivedCount) blockers.push(archivedOnlyReason(config, repository, number, archivedCount));
@@ -303,8 +306,9 @@ export function verifyFinalState({ config, repository, number, classification, s
   for (const [name, value] of Object.entries(expected)) {
     if (observed.fields[name] !== value) blockers.push('Read-back ' + name + ' is ' + (observed.fields[name] || 'missing') + ', expected ' + value + '.');
   }
-  const memberships = (Array.isArray(issueItems) ? issueItems : [])
-    .filter((item) => item?.archived === false && item.repository === repository && item.number === number);
+  // Unreadable Issue-side items count as no membership here; verifyAdmission above already blocks on them.
+  let memberships = [];
+  try { memberships = issueMembership(issueItems, repository, number).live; } catch { /* blocked by admission */ }
   if (memberships.length !== 1) blockers.push('Read-back Project membership count is ' + memberships.length + ', expected exactly 1.');
   const status = memberships.length === 1 ? memberships[0].status || null : null;
   if (!status) blockers.push('Read-back Project Status is missing.');
@@ -542,10 +546,11 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
       let snapshot = await readIssue(client, target.repository, target.number);
       let project = global.project;
       let issueItems = null;
+      let issueItemsError = null;
       try { issueItems = await readIssueRows(); }
-      catch (error) { result.blockers.push('Project #' + config.project.number + ' Issue-side items unreadable: ' + error.message); }
+      catch (error) { issueItemsError = error.message || String(error); }
       let statusWritten = false; // this run wrote the initial Status (checked again at the final read-back)
-      const plan = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, issueItems, selectedOwner: args.owner, initialStatus: args.initialStatus });
+      const plan = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, issueItems, issueItemsError, selectedOwner: args.owner, initialStatus: args.initialStatus });
       result.plan = plan;
       result.blockers.push(...plan.blockers);
       if (!result.blockers.length && args.mode === 'plan') result.action = plan.action;
@@ -565,7 +570,7 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
         if (!result.blockers.length) {
           try {
             snapshot = await readIssue(client, target.repository, target.number);
-            const check = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, issueItems, selectedOwner: args.owner, initialStatus: args.initialStatus });
+            const check = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, issueItems, issueItemsError, selectedOwner: args.owner, initialStatus: args.initialStatus });
             const remaining = check.operations.filter((op) => op.kind === 'setIssueField' || op.kind === 'setIssueType');
             if (remaining.length || check.operations.some(op => op.kind === 'addAssignee') || check.blockers.length) result.blockers.push('Issue metadata/assignee read-back did not confirm canonical state: ' + check.blockers.join(' '));
           } catch (error) { result.blockers.push('Issue metadata read-back failed: ' + error.message); }

@@ -34,6 +34,7 @@ query DevelopmentLinkProjectItemStatus($itemId: ID!, $statusField: String!) {
     __typename
     ... on ProjectV2Item {
       id
+      isArchived
       fieldValueByName(name: $statusField) {
         __typename
         ... on ProjectV2ItemFieldSingleSelectValue { name }
@@ -445,7 +446,7 @@ async function readItemStatus(client, itemId, statusField) {
   catch (error) { throw inProgressBlocked("PROJECT_ITEM_UNREADABLE", `Project item ${itemId} Status is unreadable: ${errorText(error)}`); }
   const item = data?.node;
   if (item?.id !== itemId) throw inProgressBlocked("PROJECT_ITEM_UNREADABLE", `Project item ${itemId} Status read did not return the expected item.`);
-  return item.fieldValueByName?.name ?? null;
+  return { status: item.fieldValueByName?.name ?? null, archived: typeof item.isArchived === "boolean" ? item.isArchived : null };
 }
 
 // Every eligibility check that GitHub can change between the link and the Status write. Returns a skip
@@ -572,7 +573,13 @@ export async function setInProgressAfterLink(client, {
   // Stale check at the mutation boundary: PR/Issue eligibility first, the item Status last (closest to the write).
   const lateIneligible = await readInProgressEligibility(client, eligibility);
   if (lateIneligible) return lateIneligible;
-  const currentStatus = await readItemStatus(client, itemId, statusField);
+  const current = await readItemStatus(client, itemId, statusField);
+  // An item archived since the Issue-side read (or with an unreadable archived state) is no longer the membership.
+  if (current.archived !== false) {
+    throw inProgressBlocked("PROJECT_MEMBERSHIP", `Project #${projectNumber} item ${itemId} of ${repository}#${issueNumber} is `
+      + `${current.archived === true ? "archived" : "of unreadable archived state"} at the mutation boundary; manual reconciliation is required.`);
+  }
+  const currentStatus = current.status;
   if (currentStatus !== baselineStatus) {
     return statusSkip("stale-snapshot", `Project Status changed from ${baselineStatus} to ${currentStatus ?? "empty"} after the snapshot; left unchanged.`);
   }
@@ -593,7 +600,7 @@ export async function setInProgressAfterLink(client, {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (attempt > 0) await wait(readBackRetryDelayMs);
     try {
-      readBack = await readItemStatus(client, itemId, statusField);
+      readBack = (await readItemStatus(client, itemId, statusField)).status;
       readBackError = null;
       if (readBack === IN_PROGRESS_STATUS) break;
     } catch (error) {

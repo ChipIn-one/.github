@@ -664,6 +664,7 @@ const issueItem = (status, { id = "ITEM_7", archived = false, projectId = "PROJE
 function statusClient({
   status = "Backlog",
   liveStatus = undefined,
+  liveArchived = false,
   readBack = "In Progress",
   prUser = "syllik",
   prState = "open",
@@ -716,9 +717,9 @@ function statusClient({
         if (written && readBackSequence) {
           const next = readBackSequence[Math.min(readBacks++, readBackSequence.length - 1)];
           if (next instanceof Error) throw next;
-          return { node: { __typename: "ProjectV2Item", id: variables.itemId, fieldValueByName: next === null ? null : { name: next } } };
+          return { node: { __typename: "ProjectV2Item", id: variables.itemId, isArchived: false, fieldValueByName: next === null ? null : { name: next } } };
         }
-        return { node: { __typename: "ProjectV2Item", id: variables.itemId, fieldValueByName: current === null ? null : { name: current } } };
+        return { node: { __typename: "ProjectV2Item", id: variables.itemId, ...(liveArchived === "missing" ? {} : { isArchived: liveArchived }), fieldValueByName: current === null ? null : { name: current } } };
       }
       if (query.includes("mutation SetDevelopmentLinkInProgress")) {
         if (mutationError) throw new Error(mutationError);
@@ -800,6 +801,18 @@ test("Awaiting release race: the Status re-read returns Awaiting release, so not
   assert.equal(result.mutated, false);
   assert.equal(statusMutations(client).length, 0);
   assert.equal(inProgressOutcomeSeverity(result), "warning");
+});
+
+test("an item archived (or of unreadable archived state) at the mutation boundary blocks before the write", async () => {
+  for (const liveArchived of [true, null, "missing"]) {
+    const client = statusClient({ status: "Backlog", liveArchived });
+    await assert.rejects(writeStatus(client, { status: "Backlog" }),
+      (error) => error.code === "PROJECT_MEMBERSHIP" && error.mutated === false && /at the mutation boundary/.test(error.message), String(liveArchived));
+    assert.equal(statusMutations(client).length, 0, String(liveArchived));
+  }
+  const client = statusClient({ status: "Backlog" });
+  await writeStatus(client, { status: "Backlog" });
+  assert.match(client.calls.find(({ query }) => query?.includes("query DevelopmentLinkProjectItemStatus")).query, /isArchived/);
 });
 
 test("mutation boundary order: PR/Issue eligibility re-read, then Status re-read, then the write; field name is a variable", async () => {

@@ -1032,7 +1032,13 @@ test('unreadable Issue-side items block before any Project write', async () => {
     assert.equal(result.action, 'incomplete');
     assert.equal(projectWrites, 0);
     assert.match(result.blockers.join('\n'), /Issue-side items unreadable|membership is unreadable/);
+    assert.equal(result.blockers.filter((blocker) => /unreadable/.test(blocker)).length, 1, 'one blocker per unreadable Issue-side read');
   }
+  // A failed read is reported once, with its own cause (not also as a non-array result).
+  const failed = await withoutExitLeak(() => run(['plan', ...argsFor().slice(1)], {}, pendingOverrides({
+    extra: { readIssueProjectItems: async () => { throw new Error('Issue projectItems API 502'); } },
+  })));
+  assert.deepEqual(failed.blockers, ['Project #5 Issue-side items unreadable: Issue projectItems API 502; refusing Project writes.']);
 });
 
 // ---- --status Backlog|Todo on create (.github#218) ----

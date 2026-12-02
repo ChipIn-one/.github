@@ -505,7 +505,7 @@ export async function drainQueue({
           receipt.status = intakeStatus(intake, checked.request.target, receipt.blockers);
           if (receipt.status === 'pending' && queued.pendingRetries >= MAX_PENDING_RETRIES) {
             receipt.blockers.push('Read-back still pending after ' + queued.pendingRetries + ' retries ('
-              + (intake.pending?.code ?? 'unknown') + '); the Project listing never caught up. Check Project #5 by hand, then edit/reopen this request to retry.');
+              + (intake.pending?.code ?? 'unknown') + '); the Project #5 read-back (Issue side) never confirmed membership or Status. Check Project #5 by hand, then edit/reopen this request to retry.');
             receipt.status = 'blocked';
           } else if (receipt.status === 'pending') {
             receipt.pending = intake.pending;
