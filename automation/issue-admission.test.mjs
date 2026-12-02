@@ -44,7 +44,9 @@ function issueSide(repo = FE, status = 'Backlog', times = 1, archived = false) {
   return Array.from({ length: times }, (_, i) => ({ id: 'ITEM_' + i, repository: repo, number: 71, status, archived }));
 }
 function check(repo = FE, snap = snapshot(repo), proj = project(repo), selectedOwner = null, more = {}) {
-  return verifyAdmission({ config, repository: repo, number: 71, snapshot: snap, project: proj, selectedOwner, ...more });
+  // Issue-side items mirror the fixture listing here; the listing itself is no longer the authority.
+  const issueItems = (proj?.items ?? []).map(item => ({ ...item, archived: false }));
+  return verifyAdmission({ config, repository: repo, number: 71, snapshot: snap, project: proj, issueItems, selectedOwner, ...more });
 }
 test('FE and BE positive exact owner admission and versioned receipt', () => {
   for (const [repo, owner] of [[FE, 'syllik'], [BE, 'olegbal']]) {
@@ -344,4 +346,32 @@ test('admission revision binds the Issue-side item id and Status', () => {
   assert.notEqual(base, revision(issueSide(FE, 'Backlog')));
   assert.notEqual(base, revision([{ ...issueSide(FE, 'Todo')[0], id: 'OTHER_ITEM' }]));
   assert.equal(base, revision(issueSide(FE, 'Todo')));
+});
+
+test('Issue-side reader resolving a non-array blocks, on the first read and on the second read-back', async () => {
+  const first = await admitWith({ items: async () => undefined });
+  assert.equal(first.receipt.status, 'BLOCKED');
+  assert.ok(first.blockers.includes('Project #5 Issue-side items unreadable: non-array result'));
+  assert.ok(first.blockers.includes('Project #5 membership count 0, expected one.'));
+  let reads = 0;
+  const second = await admitWith({ items: async () => (++reads === 1 ? issueSide(FE, 'Todo') : undefined) });
+  assert.equal(reads, 2);
+  assert.equal(second.receipt.status, 'BLOCKED');
+  assert.ok(second.blockers.includes('Second canonical read-back failed: non-array result'));
+  // verifyAdmission without Issue-side items never falls back to the listing.
+  const direct = verifyAdmission({ config, repository: FE, number: 71, snapshot: snapshot(), project: project(FE, 'Todo') });
+  assert.ok(direct.blockers.includes('Project #5 membership count 0, expected one.'));
+});
+
+test('listing and Issue side disagree: the Issue side wins', async () => {
+  const listing = project(FE, 'Backlog', 1); // item ITEM_0 / Backlog
+  const result = await admitWith({ listing, items: async () => [{ id: 'PVTI_ISSUE', repository: FE, number: 71, status: 'Todo', archived: false }] });
+  assert.deepEqual(result.blockers, []);
+  assert.deepEqual(result.receipt.project, { number: 5, itemId: 'PVTI_ISSUE', membershipCount: 1, status: 'Todo' });
+  const snap = snapshot();
+  const issueRevision = verifyAdmission({ config, repository: FE, number: 71, snapshot: snap, project: listing,
+    issueItems: [{ id: 'PVTI_ISSUE', repository: FE, number: 71, status: 'Todo', archived: false }] }).receipt.revision;
+  const listingLike = verifyAdmission({ config, repository: FE, number: 71, snapshot: snap, project: listing,
+    issueItems: [{ id: 'ITEM_0', repository: FE, number: 71, status: 'Backlog', archived: false }] }).receipt.revision;
+  assert.notEqual(issueRevision, listingLike);
 });

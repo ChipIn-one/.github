@@ -330,7 +330,7 @@ test('readAdmission forwards config Project number/organization to readIssueSnap
 });
 
 test('admission revision: an open blocker\'s Status is part of it; closed-only blockers read twice give the same one', async () => {
-  const revisionWith = projectStatus => verifyAdmission({ config, repository: FE, number: 71, project: projectSnapshot(),
+  const revisionWith = projectStatus => verifyAdmission({ config, repository: FE, number: 71, project: projectSnapshot(), issueItems: issueSideRows(),
     snapshot: snapshotWith([{ repository: BE, number: 7, state: 'open', projectStatus, projectStatusError: null }]) }).receipt.revision;
   assert.notEqual(revisionWith('Awaiting release'), revisionWith('Done'));
   assert.notEqual(revisionWith('Todo'), revisionWith('Awaiting release'));
@@ -339,7 +339,7 @@ test('admission revision: an open blocker\'s Status is part of it; closed-only b
   const revisions = [];
   for (let i = 0; i < 2; i++) {
     const native = await readIssueSnapshot(client, FE, 71);
-    revisions.push(verifyAdmission({ config, repository: FE, number: 71, project: projectSnapshot(), snapshot: { ...snapshotWith(native.blockedBy) } }).receipt.revision);
+    revisions.push(verifyAdmission({ config, repository: FE, number: 71, project: projectSnapshot(), issueItems: issueSideRows(), snapshot: { ...snapshotWith(native.blockedBy) } }).receipt.revision);
   }
   assert.equal(revisions[0], revisions[1]);
   assert.equal(client.calls.graphql, 0);
@@ -369,7 +369,8 @@ const projectSnapshot = () => ({
   items: [{ id: 'I', repository: FE, number: 71, status: 'Todo' }],
 });
 // readAdmission takes membership/Status from the Issue-side read (.github#326).
-const issueSideItems = async () => [{ id: 'I', repository: FE, number: 71, status: 'Todo', archived: false }];
+const issueSideRows = () => [{ id: 'I', repository: FE, number: 71, status: 'Todo', archived: false }];
+const issueSideItems = async () => issueSideRows();
 const admit = blockedBy => readAdmission({ client: {}, config, repository: FE, number: 71, selectedOwner: null, overrides: {
   readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot(), readIssueProjectItems: issueSideItems,
   readIssueSnapshot: async () => snapshotWith(blockedBy) } });
@@ -388,7 +389,7 @@ test('admission fails with BLOCKED_BY_DEPENDENCY while a blocker is open and pas
 });
 
 test('intake completeness (verifyAdmission without the execution gate) ignores open blockers', () => {
-  const result = verifyAdmission({ config, repository: FE, number: 71, snapshot: snapshotWith([{ repository: BE, number: 1, state: 'open' }]), project: projectSnapshot() });
+  const result = verifyAdmission({ config, repository: FE, number: 71, snapshot: snapshotWith([{ repository: BE, number: 1, state: 'open' }]), project: projectSnapshot(), issueItems: issueSideRows() });
   assert.equal(result.receipt.status, 'INTAKE_COMPLETE');
 });
 

@@ -75,7 +75,7 @@ function observedFields(config, snapshot) {
   return { fields, blockers };
 }
 
-export function verifyAdmission({ config, repository, number, selectedOwner = null, snapshot, project, issueItems = undefined, checkedAt = new Date().toISOString(), expectedRevision = null, allowTerminalReconciliation = false, enforceDependencies = false }) {
+export function verifyAdmission({ config, repository, number, selectedOwner = null, snapshot, project, issueItems = null, membershipSource = 'issue', checkedAt = new Date().toISOString(), expectedRevision = null, allowTerminalReconciliation = false, enforceDependencies = false }) {
   const blockers = [];
   let owner = null;
   try { owner = requiredOwner(repository, selectedOwner); } catch (error) { blockers.push(error.message); }
@@ -107,16 +107,17 @@ export function verifyAdmission({ config, repository, number, selectedOwner = nu
     }
   }
   blockers.push(...verifyProjectSnapshot(config, project));
-  // Membership and Status come from the Issue-side projectItems read when `issueItems` is given
-  // (readAdmission, .github#326): the organization Project items listing can omit items added
-  // hours earlier while reporting itself complete. Archived items never count. `null` means the
-  // caller already reported an unreadable Issue-side read. Without `issueItems` (the intake writer
-  // read-back) the listing in `project.items` is used, as before.
+  // Membership and Status come from the Issue-side projectItems read (`issueItems`, .github#326):
+  // the organization Project items listing can omit items added hours earlier while reporting
+  // itself complete. Archived items never count. A missing or non-array `issueItems` fails closed
+  // (count 0). Only the intake writer read-back (verifyFinalState) passes
+  // `membershipSource: 'listing'` and keeps counting `project.items`, as before.
   let items;
-  if (issueItems === undefined) {
+  if (membershipSource === 'listing') {
     items = (project?.items ?? []).filter(row => row.repository === repository && row.number === number);
   } else {
-    const rows = Array.isArray(issueItems) ? issueItems : [];
+    if (membershipSource !== 'issue') blockers.push('Unsupported Project #5 membership source.');
+    const rows = membershipSource === 'issue' && Array.isArray(issueItems) ? issueItems : [];
     if (rows.some(row => typeof row?.archived !== 'boolean')) blockers.push('Project #5 Issue-side item archived state unreadable.');
     items = rows.filter(row => row?.archived === false && row.repository === repository && row.number === number);
   }
@@ -166,7 +167,11 @@ export async function readAdmission({ client, config, repository, number, select
   // Blocker Project Status is read from the canonical Project (.github#307); see dependencyBlockers().
   const blockerProject = { projectNumber: config.project.number, organization: config.organization };
   // Project #5 membership/Status authority (.github#326): the Issue's own projectItems, not the org listing.
-  const readItems = () => (overrides.readIssueProjectItems ?? readIssueProjectItems)(client, repository, number, config.project.number, config.organization);
+  const readItems = async () => {
+    const rows = await (overrides.readIssueProjectItems ?? readIssueProjectItems)(client, repository, number, config.project.number, config.organization);
+    if (!Array.isArray(rows)) throw new Error('non-array result');
+    return rows;
+  };
   let project, snapshot, issueItems = null;
   try { blockers.push(...await (overrides.readOrgSchema ?? readOrgSchema)(client, config)); }
   catch (error) { blockers.push('Organization schema unreadable: ' + error.message); }
