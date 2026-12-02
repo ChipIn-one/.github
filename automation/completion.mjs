@@ -26,6 +26,9 @@
 // for Issues whose decision is `awaiting-production` and that pass the strategy's re-check
 // (evaluateAwaitingReleaseCandidate / deploymentReceiptAwaitingVerifier; setAwaitingReleaseStatus). Status is
 // never an input of the close decision.
+// The one other write (.github#263, earlyCloseComment): for production-merge and deployment-receipt, one explanatory
+// comment (marker EARLY_CLOSE_COMMENT_MARKER, upserted) on each Issue closed by hand while a linked merge is not yet
+// in production (reconcileEarlyCloseComments); the Issue itself is never reopened or edited.
 import fs from "node:fs";
 import process from "node:process";
 import { resolve } from "node:path";
@@ -37,6 +40,7 @@ import {
   closeIssueAsCompleted,
   compareContainsCommit,
   readOpenFrontendIssues as readOpenIssues,
+  readProductionReleases,
   readRequiredRelationships,
   readScopeHistory,
   reconcileOpenDoneProjectStatus,
@@ -1313,6 +1317,35 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     }));
 
   let resolver = null;
+  // Early close guard (.github#263): the same receipt rule decides whether a closed Issue's merge is in production.
+  // The resolver of this sweep is reused (receipts already validated stay cached); without an evaluated Issue it is
+  // created here against the current integration head.
+  const named = environments.join(" or ");
+  const productionContainment = async () => {
+    if (!resolver) {
+      const integrationHeadSha = await readBranchHead(client, repository, integrationBranch);
+      resolver = createResolver(integrationHeadSha, (commitSha, headSha) => compareContainsCommit(client, repository, commitSha, headSha));
+    }
+    const active = resolver;
+    return {
+      label: (workflowRun ? "the latest valid " : "a valid ") + named + " receipt by " + creator,
+      contains: async ({ mergeCommitSha }) => {
+        let receipt;
+        try {
+          receipt = await active.findReceipt(mergeCommitSha);
+        } catch (error) {
+          if (error instanceof UntrustedProductionEvidence) throw unverifiableEvidence(error.message);
+          throw error;
+        }
+        if (receipt) return true;
+        if (!(await active.checked()).some((row) => row.valid)) {
+          throw unverifiableEvidence("no valid " + named + " receipt by " + creator + " among the newest "
+            + deploymentWindow.read + " deployment(s) of " + repository);
+        }
+        return false;
+      },
+    };
+  };
   const results = await runOpenIssueSweep(client, profile, {
     reconcileProjectStatus,
     projectConfig,
@@ -1332,6 +1365,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
   });
   return {
     results,
+    productionContainment,
     productionEvidence: {
       environment,
       creator,
@@ -1346,6 +1380,352 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Early close guard (.github#181 detection, .github#263 comment)
+// ---------------------------------------------------------------------------
+
+// For the strategies whose completion waits for production (production-merge, deployment-receipt), an Issue closed
+// as completed while a Development-linked PR is merged into the integration branch but its merge commit is not yet
+// in production has switched the completion engine off for that Issue. The detection below is shared: conformance
+// (automation/conformance.mjs) reports such Issues read-only, and the engine (reconcileEarlyCloseComments) writes
+// one explanatory comment on each. Neither ever reopens or otherwise edits the Issue.
+// Bound: Issues closed in the last CLOSED_BEFORE_PRODUCTION_DAYS days, read newest-updated first in at most
+// CLOSED_SCAN_MAX_PAGES pages of CLOSED_SCAN_PAGE_SIZE (a fuller window is reported, never treated as clean).
+export const CLOSED_BEFORE_PRODUCTION_STRATEGIES = Object.freeze(["production-merge", "deployment-receipt"]);
+export const CLOSED_BEFORE_PRODUCTION_DAYS = 30;
+export const CLOSED_SCAN_PAGE_SIZE = 50;
+export const CLOSED_SCAN_MAX_PAGES = 4;
+// Closes by these actors come from the completion engine (repository callers run as github-actions). The org sweep
+// closes with CHIPIN_ISSUE_WRITE_TOKEN, a PAT that acts as its owner, so its closes cannot be told apart by actor;
+// they need no exclusion: the engine closes only when a valid production receipt (or the promotion head) already
+// contains every merge commit, so an engine close is never "not yet in production".
+export const COMPLETION_ENGINE_ACTORS = Object.freeze(["github-actions", "github-actions[bot]"]);
+// Error code of production evidence that cannot be judged (no valid receipt in the window, an untrusted latest
+// receipt); together with a 403 it is "unverifiable", never "nothing reached production".
+export const EVIDENCE_UNVERIFIABLE = "CLOSED_BEFORE_PRODUCTION_UNVERIFIABLE";
+
+export const closedBeforeProductionApplies = (profile) => profile.kind !== "meta"
+  && CLOSED_BEFORE_PRODUCTION_STRATEGIES.includes(profile.completion);
+
+export const isUnverifiableEvidence = (error) => error?.code === EVIDENCE_UNVERIFIABLE
+  || /\b403\b/u.test(String(error?.message ?? error));
+
+function unverifiableEvidence(message) {
+  return Object.assign(new Error(message), { code: EVIDENCE_UNVERIFIABLE });
+}
+
+/**
+ * Pure filter over normalized closed Issues ({ number, closedAt, stateReason, closedBy, linkedPullRequests:
+ * [{ number, repository, headRepository, mergedAt, baseRefName, mergeCommitSha }] }): completed closes in the window,
+ * not by an engine actor, with at least one same-repository PR (base and head; fork PRs are skipped as the engine
+ * does) merged into the integration branch. Returns the merged PRs to check.
+ */
+export function closedBeforeProductionCandidates(profile, issues, since) {
+  const integration = profile.branches.integration;
+  const rows = [];
+  for (const issue of issues) {
+    if (!issue.closedAt || issue.closedAt < since || issue.stateReason !== "COMPLETED") continue;
+    if (COMPLETION_ENGINE_ACTORS.includes(issue.closedBy)) continue;
+    // the linkage bound applies only to candidates: a partial PR list could hide a pending merge
+    if (issue.linkageIncomplete) {
+      throw new Error("Development-linked PRs of " + profile.repository + "#" + issue.number + " are incomplete");
+    }
+    const prs = (issue.linkedPullRequests ?? []).filter((pr) => pr.repository === profile.repository
+      && pr.headRepository === profile.repository && pr.mergedAt
+      && pr.baseRefName === integration && SHA_PATTERN.test(String(pr.mergeCommitSha ?? "")));
+    const closedBy = (issue.closedBy ?? "unknown")
+      + (issue.closedViaPullRequest ? " via the closing keyword of PR #" + issue.closedViaPullRequest : "");
+    if (prs.length) {
+      rows.push({ number: issue.number, closedAt: issue.closedAt, closedBy, closedViaPullRequest: issue.closedViaPullRequest ?? null, prs });
+    }
+  }
+  return rows;
+}
+
+/**
+ * Shared detection. `scan`: { since, issues, truncated }; `production`: async () => ({ label, contains: async
+ * ({ mergeCommitSha, mergedAt }) => boolean } | { skipped }), called only when a candidate exists.
+ * Returns null when the strategy has no production step, else
+ * `{ truncated, candidates, early: [{ number, closedAt, closedBy, closedViaPullRequest, prs, pending }], inProduction,
+ * label, unverifiable, skipped }` (`inProduction`: candidates whose every merge is already in production):
+ * `unverifiable` (a 403 or an EVIDENCE_UNVERIFIABLE error) and `skipped` (a layout the engine does not implement)
+ * carry the reason and leave `early` and `inProduction` empty. Any other read error propagates. Every evidence
+ * read finishes before the caller writes anything.
+ */
+export async function findClosedBeforeProduction(profile, scan, production) {
+  if (!closedBeforeProductionApplies(profile)) return null;
+  const outcome = {
+    truncated: Boolean(scan.truncated), candidates: 0, early: [], inProduction: [], label: null, unverifiable: null, skipped: null,
+  };
+  const candidates = closedBeforeProductionCandidates(profile, scan.issues, scan.since);
+  outcome.candidates = candidates.length;
+  if (!candidates.length) return outcome;
+  const unverified = (error) => {
+    if (!isUnverifiableEvidence(error)) throw error;
+    return { ...outcome, early: [], inProduction: [], unverifiable: String(error?.message ?? error).slice(0, 200) };
+  };
+  let evidence;
+  try {
+    evidence = await production();
+  } catch (error) {
+    return unverified(error);
+  }
+  if (evidence.skipped) return { ...outcome, skipped: evidence.skipped };
+  outcome.label = evidence.label;
+  for (const row of candidates) {
+    const pending = [];
+    for (const pr of row.prs) {
+      let contained;
+      try {
+        contained = await evidence.contains(pr);
+      } catch (error) {
+        return unverified(error);
+      }
+      if (!contained) pending.push(pr);
+    }
+    if (pending.length) outcome.early.push({ ...row, pending });
+    else outcome.inProduction.push(row);
+  }
+  return outcome;
+}
+
+const RECENTLY_CLOSED_QUERY = "query($o:String!,$r:String!,$s:DateTime!,$n:Int!,$a:String){repository(owner:$o,name:$r){"
+  + "issues(states:CLOSED,first:$n,after:$a,orderBy:{field:UPDATED_AT,direction:DESC},filterBy:{since:$s}){"
+  + "pageInfo{hasNextPage endCursor} nodes{number closedAt stateReason "
+  + "timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{actor{login} closer{__typename ... on PullRequest{number}}}}} "
+  + "closedByPullRequestsReferences(first:50,includeClosedPrs:true){totalCount nodes{number mergedAt baseRefName "
+  + "repository{nameWithOwner} headRepository{nameWithOwner} mergeCommit{oid}}}}}}}";
+
+/**
+ * Issues of `repository` closed since `since`: filterBy.since keeps Issues updated since then, which includes every
+ * Issue closed since then; newest-updated first, at most `maxPages` pages. Returns `{ issues, truncated }` with the
+ * normalized shape closedBeforeProductionCandidates reads; an unreadable page throws.
+ */
+export async function readRecentlyClosedIssues(client, repository, since, {
+  pageSize = CLOSED_SCAN_PAGE_SIZE,
+  maxPages = CLOSED_SCAN_MAX_PAGES,
+} = {}) {
+  const { owner, repo } = splitRepository(repository);
+  const issues = [];
+  let after = null;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const data = await client.graphql(RECENTLY_CLOSED_QUERY, { o: owner, r: repo, s: since, n: pageSize, a: after });
+    const connection = data?.repository?.issues;
+    if (!connection?.pageInfo || !Array.isArray(connection.nodes)) throw new Error("closed Issues of " + repository + " unreadable");
+    for (const node of connection.nodes) {
+      const linked = node.closedByPullRequestsReferences;
+      if (!linked || !Array.isArray(linked.nodes)) {
+        throw new Error("Development-linked PRs of " + repository + "#" + node.number + " are unreadable");
+      }
+      const closed = node.timelineItems?.nodes?.at(-1);
+      const closer = closed?.closer;
+      issues.push({
+        number: node.number,
+        closedAt: node.closedAt,
+        stateReason: node.stateReason,
+        closedBy: closed?.actor?.login ?? null,
+        closedViaPullRequest: closer?.__typename === "PullRequest" ? closer.number : null,
+        linkageIncomplete: linked.totalCount !== linked.nodes.length,
+        linkedPullRequests: linked.nodes.map((pr) => ({
+          number: pr.number,
+          repository: pr.repository?.nameWithOwner ?? null,
+          headRepository: pr.headRepository?.nameWithOwner ?? null,
+          mergedAt: pr.mergedAt,
+          baseRefName: pr.baseRefName,
+          mergeCommitSha: pr.mergeCommit?.oid ?? null,
+        })),
+      });
+    }
+    if (!connection.pageInfo.hasNextPage) return { issues, truncated: false };
+    if (!connection.pageInfo.endCursor) throw new Error("closed Issues of " + repository + ": pagination cursor is missing");
+    after = connection.pageInfo.endCursor;
+  }
+  return { issues, truncated: true };
+}
+
+/**
+ * production-merge evidence, the rule of the frontend engine (findProductionRelease of the policy): the head of a
+ * merged integration -> promotion release PR, merged at or after the PR, contains the merge commit. The promotion
+ * head itself is not evidence because release PRs may be squashed. Only dev/main is implemented, so another layout
+ * answers `{ skipped }`.
+ */
+export async function readProductionMergeContainment(client, profile) {
+  const repository = profile.repository;
+  const { integration, promotion } = profile.branches;
+  if (integration !== FRONTEND_INTEGRATION_BRANCH || promotion !== FRONTEND_PRODUCTION_BRANCH) {
+    return {
+      skipped: "production-merge is implemented for " + FRONTEND_INTEGRATION_BRANCH + " -> " + FRONTEND_PRODUCTION_BRANCH
+        + "; " + repository + " declares " + integration + " -> " + (promotion ?? "none") + ".",
+    };
+  }
+  const releases = await readProductionReleases(client, repository);
+  return {
+    label: "a merged " + integration + " -> " + promotion + " release PR",
+    contains: async ({ mergeCommitSha, mergedAt }) => {
+      for (const release of releases) {
+        if (Date.parse(release.mergedAt) < Date.parse(mergedAt)) continue;
+        if (await compareContainsCommit(client, repository, mergeCommitSha, release.headSha)) return true;
+      }
+      return false;
+    },
+  };
+}
+
+export const EARLY_CLOSE_COMMENT_MARKER = "<!-- chipin-completion:closed-before-production -->";
+export const COMPLETION_DOCS_URL = "https://github.com/ChipIn-one/.github/blob/master/docs/workflow/completion.md";
+
+/**
+ * Body of the explanatory comment on one early-closed Issue. Only facts that identify the early close are in it
+ * (pending PRs with short merge SHAs, integration branch, evidence label), so a rerun with the same facts renders the
+ * same text and writes nothing.
+ */
+export function renderEarlyCloseComment(profile, row, label) {
+  const prs = row.pending.map((pr) => "#" + pr.number + " (" + pr.mergeCommitSha.slice(0, 7) + ")").join(", ");
+  return [
+    EARLY_CLOSE_COMMENT_MARKER,
+    "**Closed before production.** This Issue was closed as completed while the linked PR(s) " + prs
+      + " merged into `" + profile.branches.integration + "` are not yet in production (" + label + ")."
+      + " The completion engine does not track a closed Issue, so it no longer tracks this one.",
+    "",
+    "What to do:",
+    "- Leave this Issue closed if the work is done. Nothing else is needed.",
+    "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine,"
+      + " so the reopened Issue then needs a fresh linked PR.",
+    "- Close Issues of " + profile.repository + " by hand only after production ([completion rules](" + COMPLETION_DOCS_URL + ")).",
+    "",
+    "Written by the completion engine. It updates this comment only if these facts change and never reopens or edits the Issue.",
+  ].join("\n");
+}
+
+/**
+ * Body that replaces the engine's comment once every linked merge of the Issue is in production (still in the scan
+ * window). Same marker, so the next run finds and compares it.
+ */
+export function renderEarlyCloseResolvedComment(profile, row, label) {
+  const prs = row.prs.map((pr) => "#" + pr.number + " (" + pr.mergeCommitSha.slice(0, 7) + ")").join(", ");
+  return [
+    EARLY_CLOSE_COMMENT_MARKER,
+    "**Now in production.** This Issue was closed before production; the linked PR(s) " + prs + " merged into `"
+      + profile.branches.integration + "` are now in production (" + label + "). Nothing else is needed.",
+    "",
+    "Written by the completion engine. It does not reopen or edit the Issue.",
+  ].join("\n");
+}
+
+/**
+ * The login the engine writes comments as: the token's user (an organization PAT acts as its owner), or
+ * `github-actions[bot]` for the Actions GITHUB_TOKEN, which answers /user with 403 "Resource not accessible by
+ * integration". Any other error, another 403 (rate limit, SAML) included, throws.
+ */
+export async function readCommentAuthor(client) {
+  try {
+    const user = await client.request("/user");
+    if (typeof user?.login === "string" && user.login) return user.login;
+    throw new Error("the authenticated user has no login");
+  } catch (error) {
+    if (/Resource not accessible by integration/u.test(String(error?.message ?? error))) return "github-actions[bot]";
+    throw error;
+  }
+}
+
+/**
+ * Upsert the engine's comment on one Issue. Own = carries the marker and was written by `author`; comments of
+ * anyone else are never touched, even with the same marker text. Same body -> no write. With `create: false` an
+ * Issue without an own comment is left alone ("absent").
+ */
+export async function upsertEarlyCloseComment(client, repository, number, body, author, { create = true } = {}) {
+  const { owner, repo } = splitRepository(repository);
+  const root = "/repos/" + owner + "/" + repo + "/issues";
+  const comments = await client.listAll(root + "/" + number + "/comments");
+  const own = comments.filter((comment) => comment?.user?.login === author
+    && String(comment?.body ?? "").includes(EARLY_CLOSE_COMMENT_MARKER));
+  if (own.length > 1) {
+    throw new Error(own.length + " engine comments carry the early close marker; reconcile them by hand");
+  }
+  if (own.length === 1) {
+    if (own[0].body === body) return "unchanged";
+    await client.request(root + "/comments/" + own[0].id, { method: "PATCH", body: { body } });
+    return "updated";
+  }
+  if (!create) return "absent";
+  await client.request(root + "/" + number + "/comments", { method: "POST", body: { body } });
+  return "created";
+}
+
+const earlyCloseReceipt = (enabled) => ({
+  enabled, created: [], updated: [], unchanged: 0, failed: [], truncated: false, skipped: null,
+});
+
+/**
+ * Engine writer of the early close comment (.github#263). Scans the closes of the window, judges them with
+ * `production` (the evidence of this run's strategy) and upserts one comment per early-closed Issue; closes through a
+ * PR's closing keyword are skipped. A commented Issue whose merges reached production (still in the window) gets the
+ * "now in production" body in place; no comment is created for it.
+ * Fail safe: an unreadable scan or evidence read, unverifiable evidence or a skipped layout writes nothing and is
+ * recorded in `skipped`; a full window is processed as read and flagged `truncated`; a failed comment read or
+ * write on one Issue is recorded in `failed` ({ number, detail }) and the others continue. Never throws.
+ * Returns `{ enabled, created, updated, unchanged, failed, truncated, skipped }`.
+ */
+export async function reconcileEarlyCloseComments(client, profile, {
+  production,
+  now = Date.now(),
+  readCommentAuthor: readAuthor = () => readCommentAuthor(client),
+  pageSize = CLOSED_SCAN_PAGE_SIZE,
+  maxPages = CLOSED_SCAN_MAX_PAGES,
+} = {}) {
+  const receipt = earlyCloseReceipt(true);
+  const since = new Date(now - CLOSED_BEFORE_PRODUCTION_DAYS * 86_400_000).toISOString();
+  let found;
+  try {
+    const scan = { since, ...await readRecentlyClosedIssues(client, profile.repository, since, { pageSize, maxPages }) };
+    receipt.truncated = scan.truncated;
+    found = await findClosedBeforeProduction(profile, scan, production);
+  } catch (error) {
+    receipt.skipped = "unreadable: " + String(error instanceof Error ? error.message : error).slice(0, 200);
+    return receipt;
+  }
+  if (!found) {
+    receipt.skipped = "strategy " + profile.completion + " has no production step";
+    return receipt;
+  }
+  if (found.unverifiable) {
+    receipt.skipped = "unverifiable production evidence: " + found.unverifiable;
+    return receipt;
+  }
+  if (found.skipped) {
+    receipt.skipped = "not checked: " + found.skipped;
+    return receipt;
+  }
+  // A close through a PR's closing keyword is the normal flow where the integration branch is the default branch
+  // (FE master), not a hand close: no comment (the conformance note still lists it).
+  const handClosed = (row) => !row.closedViaPullRequest;
+  const writes = [
+    ...found.early.filter(handClosed).map((row) => ({ row, body: renderEarlyCloseComment(profile, row, found.label), create: true })),
+    // once the merge is in production, an existing comment is corrected in place; none is created
+    ...found.inProduction.filter(handClosed)
+      .map((row) => ({ row, body: renderEarlyCloseResolvedComment(profile, row, found.label), create: false })),
+  ];
+  if (!writes.length) return receipt;
+  let author;
+  try {
+    author = await readAuthor();
+  } catch (error) {
+    receipt.skipped = "comment author unreadable: " + String(error instanceof Error ? error.message : error).slice(0, 200);
+    return receipt;
+  }
+  for (const { row, body, create } of writes) {
+    try {
+      const outcome = await upsertEarlyCloseComment(client, profile.repository, row.number, body, author, { create });
+      if (outcome === "created") receipt.created.push(row.number);
+      else if (outcome === "updated") receipt.updated.push(row.number);
+      else if (outcome === "unchanged") receipt.unchanged += 1;
+    } catch (error) {
+      receipt.failed.push({ number: row.number, detail: String(error instanceof Error ? error.message : error).slice(0, 200) });
+    }
+  }
+  return receipt;
+}
+
 /**
  * Run the strategy of one registry repository. Returns the receipt; throws CompletionBlocked when the
  * registry says the repository is not automatic or the strategy is not implemented.
@@ -1358,6 +1738,7 @@ export async function runCompletion(client, {
   registry = loadRegistry(),
   reconcileProjectStatus = true,
   awaitingRelease = false,
+  earlyCloseComment = false,
   skipWhenManual = false,
 } = {}) {
   const profile = requireRepositoryProfile(repository, registry);
@@ -1370,6 +1751,7 @@ export async function runCompletion(client, {
       projectNumber: registry.project.number,
       projectReconciliation: false,
       awaitingRelease: { enabled: false, updated: [], skipped: 0, failed: [] },
+      earlyCloseComments: earlyCloseReceipt(false),
       skipped: {
         code: "COMPLETION_NOT_AUTOMATIC",
         detail: profile.repository + " has capabilities.completion \"manual\" in workflow-registry.yaml;"
@@ -1399,6 +1781,10 @@ export async function runCompletion(client, {
   const awaitingReleaseEnabled = awaitingRelease === true
     && (strategy === "production-merge" || strategy === "deployment-receipt");
   let awaitingReleaseReceipt = { enabled: false, updated: [], skipped: 0, failed: [] };
+  // The early close comment (.github#263) runs only where completion waits for production; the engine already
+  // holds the Issue-write token it closes with. Off unless asked for (the CLI turns it on by default).
+  const earlyCloseEnabled = earlyCloseComment === true && CLOSED_BEFORE_PRODUCTION_STRATEGIES.includes(strategy);
+  let production = null;
 
   let results;
   let productionEvidence = null;
@@ -1410,6 +1796,7 @@ export async function runCompletion(client, {
         + " declares " + profile.branches.integration + " / " + (profile.branches.promotion ?? "none") + ".");
     }
     results = await runProductionMergeSweep(client, profile.repository, { reconcileProjectStatus });
+    production = () => readProductionMergeContainment(client, profile);
     if (awaitingReleaseEnabled) {
       const reconciled = await reconcileAwaitingRelease(client, results, { repository: profile.repository, projectConfig });
       results = reconciled.results;
@@ -1419,6 +1806,7 @@ export async function runCompletion(client, {
     const sweep = await runDeploymentReceiptCompletionSweep(client, profile, { reconcileProjectStatus, projectConfig });
     results = sweep.results;
     productionEvidence = sweep.productionEvidence;
+    production = sweep.productionContainment;
     if (awaitingReleaseEnabled) {
       const reconciled = await reconcileAwaitingRelease(client, results, {
         repository: profile.repository,
@@ -1431,6 +1819,9 @@ export async function runCompletion(client, {
   } else {
     results = await runIntegrationCompletionSweep(client, profile, { reconcileProjectStatus, projectConfig });
   }
+  const earlyCloseComments = earlyCloseEnabled
+    ? await reconcileEarlyCloseComments(client, profile, { production })
+    : earlyCloseReceipt(false);
 
   return {
     contract: COMPLETION_CONTRACT,
@@ -1440,6 +1831,7 @@ export async function runCompletion(client, {
     projectNumber: registry.project.number,
     projectReconciliation: reconcileProjectStatus,
     awaitingRelease: awaitingReleaseReceipt,
+    earlyCloseComments,
     // deployment-receipt only: which Deployments were read and validated (audit trail of the run)
     ...(productionEvidence ? { productionEvidence } : {}),
     results,
@@ -1458,6 +1850,17 @@ function formatProductionEvidence(evidence) {
       ? "; verifier " + evidence.verifier + " (" + evidence.workflow + " on " + evidence.branch + ", job " + evidence.job
         + "), only the latest receipt counts"
       : "");
+}
+
+function formatEarlyCloseComments(block) {
+  if (!block?.enabled) return "- Early close comments: off";
+  const failed = block.failed ?? [];
+  return "- Early close comments: on (created " + block.created.length + ", updated " + block.updated.length
+    + ", unchanged " + block.unchanged + ", failed " + failed.length + ")"
+    + (block.truncated ? "; scan window full, only the newest " + CLOSED_SCAN_PAGE_SIZE * CLOSED_SCAN_MAX_PAGES
+      + " updated Issues were checked" : "")
+    + (block.skipped ? "; nothing written: " + block.skipped : "")
+    + failed.map((entry) => "; #" + entry.number + " failed: " + entry.detail).join("");
 }
 
 // GitHub Actions annotation for a skipped run, so the green no-op is visible on the run page (null otherwise)
@@ -1485,6 +1888,7 @@ export function formatCompletionSummary(receipt) {
       ? "on (set " + receipt.awaitingRelease.updated.length + ", unchanged " + receipt.awaitingRelease.skipped
         + ", failed " + (receipt.awaitingRelease.failed ?? []).length + ")"
       : "off"),
+    formatEarlyCloseComments(receipt.earlyCloseComments),
     ...(receipt.productionEvidence ? [formatProductionEvidence(receipt.productionEvidence)] : []),
     "",
     "| Issue | Result | Diagnostic |",
@@ -1513,6 +1917,19 @@ function parseArgs(argv) {
   return args;
 }
 
+/** runCompletion switches of the CLI, read from the environment. */
+export function completionOptionsFromEnv(env) {
+  return {
+    reconcileProjectStatus: env.CHIPIN_COMPLETION_PROJECT_RECONCILE !== "0",
+    awaitingRelease: env.CHIPIN_COMPLETION_AWAITING_RELEASE === "1",
+    // on by default (.github#263); "0" turns the early close comment off. It runs only for production-merge and
+    // deployment-receipt; integration-merge never reads closed Issues.
+    earlyCloseComment: env.CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT !== "0",
+    // org sweeps set it: a registry record switched to `capabilities.completion: manual` is a green no-op there
+    skipWhenManual: env.CHIPIN_COMPLETION_SKIP_MANUAL === "1",
+  };
+}
+
 async function main() {
   if (process.env.CHIPIN_COMPLETION_WRITE !== "1") {
     throw new Error("CHIPIN_COMPLETION_WRITE=1 is required");
@@ -1523,12 +1940,11 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repository = args.get("--repository") ?? process.env.GITHUB_REPOSITORY ?? null;
   if (!repository) throw new Error("--repository owner/name (or GITHUB_REPOSITORY) is required");
-  const reconcileProjectStatus = process.env.CHIPIN_COMPLETION_PROJECT_RECONCILE !== "0";
-  const awaitingRelease = process.env.CHIPIN_COMPLETION_AWAITING_RELEASE === "1";
-  // org sweeps set it: a registry record switched to `capabilities.completion: manual` is a green no-op there
-  const skipWhenManual = process.env.CHIPIN_COMPLETION_SKIP_MANUAL === "1";
+  const { reconcileProjectStatus, awaitingRelease, earlyCloseComment, skipWhenManual } = completionOptionsFromEnv(process.env);
 
-  const receipt = await runCompletion(new GitHubClient(token), { repository, reconcileProjectStatus, awaitingRelease, skipWhenManual });
+  const receipt = await runCompletion(new GitHubClient(token), {
+    repository, reconcileProjectStatus, awaitingRelease, earlyCloseComment, skipWhenManual,
+  });
   const summary = formatCompletionSummary(receipt);
   const notice = completionSkipNotice(receipt);
   if (notice) process.stdout.write(notice + "\n");
@@ -1539,6 +1955,11 @@ async function main() {
   if (failed.length > 0) {
     process.stderr.write("Awaiting release write failed for Issue(s) " + failed.map((number) => "#" + number).join(", ") + "\n");
     process.exitCode = 1;
+  }
+  // a failed early close comment never fails the run (the closes are done); it is annotated for the run page
+  for (const entry of receipt.earlyCloseComments?.failed ?? []) {
+    process.stdout.write("::warning title=Early close comment failed::#" + entry.number + ": "
+      + entry.detail.replaceAll("\n", " ") + "\n");
   }
 }
 

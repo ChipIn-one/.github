@@ -12,17 +12,21 @@ import {
   JOB_LOG_MAX_CHARS,
   createReceiptResolver,
   deploymentReceiptAwaitingVerifier,
+  EARLY_CLOSE_COMMENT_MARKER,
   evaluateAwaitingReleaseCandidate,
   evaluateIssueForDeploymentReceiptCompletion,
   evaluateIssueForIntegrationCompletion,
   formatCompletionSummary,
   projectStatusCoordinates,
   readBranchHead,
+  readCommentAuthor,
+  completionOptionsFromEnv,
   readDeclaredTargetStates,
   readIssueRecord,
   productionEnvironments,
   readProductionDeployments,
   reconcileAwaitingRelease,
+  renderEarlyCloseComment,
   runCompletion,
   runIntegrationCompletionSweep,
   setAwaitingReleaseStatus,
@@ -2408,4 +2412,333 @@ test("frontend deployment-receipt is unchanged by the workflow-run verifier: no 
     ancestry: [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, MERGE + "..." + OLD_RECEIPT_SHA],
   });
   assert.equal((await receiptRun(both)).results[0].decision.code, "closed-completed");
+});
+
+// ---- early close comment (.github#263) ----
+
+const MERGE_3 = "4444444444444444444444444444444444444444";
+const daysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
+
+function closedNode(number, { merges = [MERGE_2], closedBy = "syllik", repository = FE, base = "master", closedAt = daysAgo(2) } = {}) {
+  return {
+    number, closedAt, stateReason: "COMPLETED",
+    timelineItems: { nodes: [{ actor: { login: closedBy }, closer: null }] },
+    closedByPullRequestsReferences: {
+      totalCount: merges.length,
+      nodes: merges.map((oid, index) => ({
+        number: 200 + index, mergedAt: daysAgo(5), baseRefName: base,
+        repository: { nameWithOwner: repository }, headRepository: { nameWithOwner: repository }, mergeCommit: { oid },
+      })),
+    },
+  };
+}
+
+/**
+ * Wraps a fake engine client with the early close reads and writes: the closed-Issue scan (`closed` nodes or an
+ * Error), GET /user (`user`, or an Error), and Issue comments kept in `comments` (number -> list) so reruns see them.
+ * `failPost` lists Issue numbers whose comment POST fails.
+ */
+function withEarlyClose(client, { closed = [], user = "syllik", comments = {}, failPost = [] } = {}) {
+  const store = Object.fromEntries(Object.entries(comments).map(([number, list]) => [number, list.map((entry) => ({ ...entry }))]));
+  let nextId = 5000;
+  const graphql = client.graphql;
+  const listAll = client.listAll;
+  const request = client.request;
+  client.comments = store;
+  client.graphql = async (query, variables = {}) => {
+    if (query.includes("filterBy:{since:$s}")) {
+      client.log.push("query ClosedScan");
+      if (closed instanceof Error) throw closed;
+      return { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: closed } } };
+    }
+    return graphql(query, variables);
+  };
+  client.listAll = async (path) => {
+    const match = /\/issues\/(\d+)\/comments$/u.exec(path);
+    if (match) {
+      client.log.push("LIST " + path);
+      return (store[match[1]] ?? []).map((entry) => ({ ...entry }));
+    }
+    return listAll(path);
+  };
+  client.request = async (path, options = {}) => {
+    if (path === "/user") {
+      client.log.push("GET /user");
+      if (user instanceof Error) throw user;
+      return { login: user };
+    }
+    const create = /\/issues\/(\d+)\/comments$/u.exec(path);
+    if (create && options.method === "POST") {
+      client.log.push("POST " + path);
+      if (failPost.includes(Number(create[1]))) throw new Error("POST " + path + " -> 502: Bad Gateway");
+      const entry = { id: nextId++, user: { login: user }, body: options.body.body };
+      (store[create[1]] ??= []).push(entry);
+      return entry;
+    }
+    const edit = /\/issues\/comments\/(\d+)$/u.exec(path);
+    if (edit && options.method === "PATCH") {
+      client.log.push("PATCH " + path);
+      const entry = Object.values(store).flat().find((candidate) => candidate.id === Number(edit[1]));
+      entry.body = options.body.body;
+      return entry;
+    }
+    return request(path, options);
+  };
+  return client;
+}
+
+const commentWrites = (client) => client.log.filter((entry) => /^(POST|PATCH) .*comments/u.test(entry));
+const earlyRun = async (client, options = {}) => runCompletion(client, {
+  repository: FE, registry: await receiptRegistry(), reconcileProjectStatus: false, earlyCloseComment: true, ...options,
+});
+
+test("early close: one comment on an Issue closed before its merge reached production; a rerun writes nothing", async () => {
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)] });
+  const receipt = await earlyRun(client);
+  assert.deepEqual(receipt.earlyCloseComments, {
+    enabled: true, created: [7], updated: [], unchanged: 0, failed: [], truncated: false, skipped: null,
+  });
+  assert.equal(commentWrites(client).length, 1);
+  const [comment] = client.comments[7];
+  const feProfile = (await receiptRegistry()).repositories.find((candidate) => candidate.repository === FE);
+  assert.equal(comment.body, renderEarlyCloseComment(feProfile, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] },
+    "a valid Production or Production – chipin-frontend receipt by vercel[bot]"));
+  assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
+  assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
+  assert.match(comment.body, /Reopen it only if the work is not done\. .* needs a fresh linked PR\./u);
+  assert.match(comment.body, /docs\/workflow\/completion\.md/u);
+  assert.match(formatCompletionSummary(receipt), /- Early close comments: on \(created 1, updated 0, unchanged 0, failed 0\)/u);
+  // the Issue itself is never touched: no Issue PATCH, no reopen
+  assert.ok(!client.log.some((entry) => /^PATCH .*\/issues\/\d+$/u.test(entry)));
+
+  const rerun = await earlyRun(client);
+  assert.equal(commentWrites(client).length, 1, "same facts: no second write");
+  assert.equal(rerun.earlyCloseComments.unchanged, 1);
+  assert.deepEqual(rerun.earlyCloseComments.created, []);
+  assert.equal(client.comments[7].length, 1);
+});
+
+test("early close: changed facts update the same comment in place", async () => {
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)] });
+  await earlyRun(client);
+  const id = client.comments[7][0].id;
+  const changed = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7, { merges: [MERGE_2, MERGE_3] })], comments: client.comments });
+  const receipt = await earlyRun(changed);
+  assert.deepEqual(receipt.earlyCloseComments.updated, [7]);
+  assert.deepEqual(commentWrites(changed), ["PATCH /repos/ChipIn-one/chipin-frontend/issues/comments/" + id]);
+  assert.equal(changed.comments[7].length, 1);
+  assert.match(changed.comments[7][0].body, /#200 \(3333333\), #201 \(4444444\)/u);
+});
+
+test("early close: comments of others carrying the marker are never touched", async () => {
+  const foreign = { id: 77, user: { login: "someone" }, body: EARLY_CLOSE_COMMENT_MARKER + "\nquoted by a human" };
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)], comments: { 7: [foreign] } });
+  const receipt = await earlyRun(client);
+  assert.deepEqual(receipt.earlyCloseComments.created, [7]);
+  assert.deepEqual(commentWrites(client), ["POST /repos/ChipIn-one/chipin-frontend/issues/7/comments"]);
+  assert.equal(client.comments[7][0].body, foreign.body, "the foreign comment is unchanged");
+  assert.equal(client.comments[7].length, 2);
+});
+
+test("early close: the engine author is the PAT owner, or github-actions[bot] only for the Actions token's 403", async () => {
+  assert.equal(await readCommentAuthor({ request: async () => ({ login: "syllik" }) }), "syllik");
+  assert.equal(await readCommentAuthor({ request: async () => { throw new Error("GET /user -> 403: Resource not accessible by integration"); } }),
+    "github-actions[bot]");
+  await assert.rejects(() => readCommentAuthor({ request: async () => { throw new Error("GET /user -> 502"); } }), /502/u);
+  await assert.rejects(() => readCommentAuthor({ request: async () => { throw new Error("GET /user -> 403: API rate limit exceeded"); } }), /rate limit/u);
+  // an unreadable author writes nothing
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)], user: new Error("GET /user -> 502") });
+  const receipt = await earlyRun(client);
+  assert.deepEqual(commentWrites(client), []);
+  assert.match(receipt.earlyCloseComments.skipped, /^comment author unreadable: GET \/user -> 502/u);
+
+  // a PAT answering another 403 (SAML) is never mistaken for github-actions[bot]: no duplicate of the owner's comment
+  const previous = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)] });
+  await earlyRun(previous);
+  assert.equal(previous.comments[7][0].user.login, "syllik");
+  const saml = withEarlyClose(receiptClient({ nodes: [] }), {
+    closed: [closedNode(7, { merges: [MERGE_2, MERGE_3] })], comments: previous.comments,
+    user: new Error("GET /user -> 403: Resource protected by organization SAML enforcement"),
+  });
+  const samlReceipt = await earlyRun(saml);
+  assert.deepEqual(commentWrites(saml), []);
+  assert.equal(saml.comments[7].length, 1);
+  assert.match(samlReceipt.earlyCloseComments.skipped, /^comment author unreadable: .*403: Resource protected by organization SAML/u);
+
+  // the Actions token: its 403 maps to github-actions[bot], which then owns its comment
+  const actions = withEarlyClose(receiptClient({ nodes: [] }), {
+    closed: [closedNode(7)], user: new Error("GET /user -> 403: Resource not accessible by integration"),
+  });
+  actions.request = ((request) => async (path, options = {}) => {
+    const answer = await request(path, options);
+    if (options.method === "POST") answer.user = { login: "github-actions[bot]" };
+    return answer;
+  })(actions.request);
+  const actionsReceipt = await earlyRun(actions);
+  assert.deepEqual(actionsReceipt.earlyCloseComments.created, [7]);
+  assert.equal(actions.comments[7][0].user.login, "github-actions[bot]");
+});
+
+test("early close: unverifiable or unreadable evidence and an unreadable scan write nothing and are recorded", async () => {
+  // no valid receipt in the window: unverifiable, never "nothing reached production"
+  const invalid = withEarlyClose(receiptClient({ nodes: [], deploymentStatuses: { 900: [deploymentStatus({ state: "failure" })] } }),
+    { closed: [closedNode(7)] });
+  const unverifiable = await earlyRun(invalid);
+  assert.deepEqual(commentWrites(invalid), []);
+  assert.ok(!invalid.log.includes("GET /user"));
+  assert.match(unverifiable.earlyCloseComments.skipped, /^unverifiable production evidence: no valid Production or Production – chipin-frontend receipt/u);
+  assert.match(formatCompletionSummary(unverifiable), /Early close comments: on \(created 0, .*\); nothing written: unverifiable/u);
+
+  const compare = withEarlyClose(receiptClient({ nodes: [], compareErrors: { [MERGE_2 + "..." + RECEIPT_SHA]: "GET compare -> 502" } }),
+    { closed: [closedNode(7)] });
+  const unreadable = await earlyRun(compare);
+  assert.deepEqual(commentWrites(compare), []);
+  assert.match(unreadable.earlyCloseComments.skipped, /^unreadable: GET compare -> 502/u);
+
+  const scan = withEarlyClose(receiptClient({ nodes: [] }), { closed: new Error("GraphQL -> 502") });
+  const unreadableScan = await earlyRun(scan);
+  assert.deepEqual(commentWrites(scan), []);
+  assert.match(unreadableScan.earlyCloseComments.skipped, /^unreadable: GraphQL -> 502/u);
+  // the completion sweep itself still ran
+  assert.deepEqual(unreadableScan.results, []);
+});
+
+test("early close: a merge already in production, an engine close, a keyword close or an old close gets no comment", async () => {
+  const keyword = closedNode(11);
+  keyword.timelineItems.nodes[0].closer = { __typename: "PullRequest", number: 200 };
+  const client = withEarlyClose(receiptClient({ nodes: [] }), {
+    closed: [
+      closedNode(7, { merges: [MERGE] }),
+      closedNode(8, { closedBy: "github-actions" }),
+      closedNode(9, { closedBy: "github-actions[bot]" }),
+      closedNode(10, { closedAt: daysAgo(40) }),
+      keyword,
+    ],
+  });
+  const receipt = await earlyRun(client);
+  assert.deepEqual(commentWrites(client), []);
+  assert.ok(!client.log.some((entry) => /issues\/(8|9|10|11)\/comments/u.test(entry)), "no comment read for skipped closes");
+  assert.deepEqual(receipt.earlyCloseComments, {
+    enabled: true, created: [], updated: [], unchanged: 0, failed: [], truncated: false, skipped: null,
+  });
+
+  // only engine and keyword closes: nothing to write, so the author is not even read
+  const none = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(8, { closedBy: "github-actions" }), keyword] });
+  await earlyRun(none);
+  assert.ok(!none.log.includes("GET /user"), "no author read when nothing can be written");
+});
+
+test("early close: once the merge reaches production the comment is updated in place to the short body", async () => {
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)] });
+  await earlyRun(client);
+  const id = client.comments[7][0].id;
+  const shipped = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7, { merges: [MERGE] })], comments: client.comments });
+  const receipt = await earlyRun(shipped);
+  assert.deepEqual(receipt.earlyCloseComments.updated, [7]);
+  assert.deepEqual(commentWrites(shipped), ["PATCH /repos/ChipIn-one/chipin-frontend/issues/comments/" + id]);
+  const body = shipped.comments[7][0].body;
+  assert.ok(body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n**Now in production.**"));
+  assert.match(body, /the linked PR\(s\) #200 \(1111111\) merged into `master` are now in production \(a valid Production/u);
+  assert.match(body, /Nothing else is needed\./u);
+  assert.match(body, /It does not reopen or edit the Issue\./u);
+  // a rerun with the same facts writes nothing
+  const again = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7, { merges: [MERGE] })], comments: shipped.comments });
+  const rerun = await earlyRun(again);
+  assert.deepEqual(commentWrites(again), []);
+  assert.equal(rerun.earlyCloseComments.unchanged, 1);
+  // an Issue in production without an engine comment gets none
+  const fresh = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7, { merges: [MERGE] })] });
+  const freshReceipt = await earlyRun(fresh);
+  assert.deepEqual(commentWrites(fresh), []);
+  assert.deepEqual(freshReceipt.earlyCloseComments.created, []);
+});
+
+test("early close: an evidence read that fails on the second Issue writes nothing for either", async () => {
+  const client = withEarlyClose(receiptClient({ nodes: [], compareErrors: { [MERGE_3 + "..." + RECEIPT_SHA]: "GET compare -> 502" } }),
+    { closed: [closedNode(7), closedNode(8, { merges: [MERGE_3] })] });
+  const receipt = await earlyRun(client);
+  assert.deepEqual(commentWrites(client), []);
+  assert.ok(!client.log.some((entry) => entry.startsWith("LIST ")), "no comment read before every evidence read finished");
+  assert.match(receipt.earlyCloseComments.skipped, /^unreadable: GET compare -> 502/u);
+  assert.deepEqual(receipt.earlyCloseComments.created, []);
+});
+
+test("early close: more than one own comment, or an unreadable comment list, is a failed item and the run continues", async () => {
+  const own = (id) => ({ id, user: { login: "syllik" }, body: EARLY_CLOSE_COMMENT_MARKER + "\nold " + id });
+  const client = withEarlyClose(receiptClient({ nodes: [] }), {
+    closed: [closedNode(7), closedNode(8), closedNode(9)], comments: { 7: [own(1), own(2)] },
+  });
+  const listAll = client.listAll;
+  client.listAll = async (path) => {
+    if (path.endsWith("/issues/8/comments")) throw new Error("GET " + path + " -> 502: Bad Gateway");
+    return listAll(path);
+  };
+  const receipt = await earlyRun(client);
+  assert.deepEqual(receipt.earlyCloseComments.failed.map((entry) => entry.number), [7, 8]);
+  assert.match(receipt.earlyCloseComments.failed[0].detail, /2 engine comments carry the early close marker/u);
+  assert.match(receipt.earlyCloseComments.failed[1].detail, /502/u);
+  assert.deepEqual(receipt.earlyCloseComments.created, [9]);
+  assert.deepEqual(commentWrites(client), ["POST /repos/ChipIn-one/chipin-frontend/issues/9/comments"]);
+  assert.deepEqual(client.comments[7].map((entry) => entry.body), [own(1).body, own(2).body]);
+});
+
+test("early close: a failed comment write is recorded and the run continues", async () => {
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7), closedNode(8)], failPost: [7] });
+  const receipt = await earlyRun(client);
+  assert.deepEqual(receipt.earlyCloseComments.created, [8]);
+  assert.equal(receipt.earlyCloseComments.failed.length, 1);
+  assert.equal(receipt.earlyCloseComments.failed[0].number, 7);
+  assert.match(receipt.earlyCloseComments.failed[0].detail, /502/u);
+  assert.match(formatCompletionSummary(receipt), /failed 1\).*; #7 failed: POST .* 502/u);
+});
+
+test("early close: a full scan window is processed as read and flagged", async () => {
+  const client = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)] });
+  const graphql = client.graphql;
+  client.graphql = async (query, variables) => {
+    const data = await graphql(query, variables);
+    if (query.includes("filterBy:{since:$s}")) data.repository.issues.pageInfo = { hasNextPage: true, endCursor: "c" + (variables.a ?? "0") };
+    return data;
+  };
+  const receipt = await earlyRun(client);
+  assert.equal(receipt.earlyCloseComments.truncated, true);
+  assert.deepEqual(receipt.earlyCloseComments.created, [7]);
+  assert.match(formatCompletionSummary(receipt), /scan window full/u);
+});
+
+test("early close: production-merge uses the release PR rule; integration-merge never runs it; off by default", async () => {
+  const fe = withEarlyClose(projectClient({ nodes: [] }), { closed: [closedNode(7, { base: "dev" })] });
+  const receipt = await runCompletion(fe, {
+    repository: FE, registry: legacyFrontendRegistry(), reconcileProjectStatus: false, earlyCloseComment: true,
+  });
+  assert.deepEqual(receipt.earlyCloseComments.created, [7]);
+  assert.match(fe.comments[7][0].body, /merged into `dev` are not yet in production \(a merged dev -> main release PR\)/u);
+
+  // integration-merge: no closed-Issue scan, no comment (fakeClient throws on any unexpected GraphQL)
+  const org = withEarlyClose(fakeClient(), { closed: [closedNode(7, { repository: ORG })] });
+  const integration = await runCompletion(org, { repository: ORG, reconcileProjectStatus: false, earlyCloseComment: true });
+  assert.equal(integration.earlyCloseComments.enabled, false);
+  assert.ok(!org.log.includes("query ClosedScan"));
+  assert.deepEqual(commentWrites(org), []);
+  assert.match(formatCompletionSummary(integration), /- Early close comments: off/u);
+
+  // without the option the engine never scans closed Issues
+  const off = withEarlyClose(receiptClient({ nodes: [] }), { closed: [closedNode(7)] });
+  const offReceipt = await receiptRun(off);
+  assert.equal(offReceipt.earlyCloseComments.enabled, false);
+  assert.ok(!off.log.includes("query ClosedScan"));
+});
+
+test("early close: the CLI turns the comment on by default and the composite action passes the input", async () => {
+  assert.deepEqual(completionOptionsFromEnv({}), {
+    reconcileProjectStatus: true, awaitingRelease: false, earlyCloseComment: true, skipWhenManual: false,
+  });
+  assert.equal(completionOptionsFromEnv({ CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT: "0" }).earlyCloseComment, false);
+  assert.equal(completionOptionsFromEnv({ CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT: "1" }).earlyCloseComment, true);
+  assert.deepEqual(completionOptionsFromEnv({
+    CHIPIN_COMPLETION_PROJECT_RECONCILE: "0", CHIPIN_COMPLETION_AWAITING_RELEASE: "1", CHIPIN_COMPLETION_SKIP_MANUAL: "1",
+  }), { reconcileProjectStatus: false, awaitingRelease: true, earlyCloseComment: true, skipWhenManual: true });
+  const action = await readFile(new URL("./completion-action/action.yml", import.meta.url), "utf8");
+  assert.match(action, /early-close-comment:\n(?:.*\n)*? {4}default: "true"/u);
+  assert.match(action, /false\) export CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT=0 ;;/u);
 });

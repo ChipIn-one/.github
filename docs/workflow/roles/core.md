@@ -4,11 +4,21 @@
 
 - GitHub is the project registry. Select one exact record from [`workspace.yaml`](../workspace.yaml); do not discover or infer repositories.
 - Resolve repository instructions and work against the selected record's `integrationBranch`. Every record is `access: managed` and may receive approved work within the task scope.
-- `contextDependencies` are explicit, task-scoped, `read-only` sources: read them on their own integration branch and never write to them as part of the task. Missing required context blocks work.
+- `contextDependencies` are explicit, task-scoped, `read-only` sources: read them on their own integration branch and never write to them as part of the task. Missing required context blocks work. The one exception is the companion knowledge-base PR under [knowledge-base sync](#knowledge-base-sync).
 - Preserve target repository rules and the approved task scope. Shared workflow policy does not define product behavior, APIs, build, deployment, or repository-specific engineering rules.
 - Admission, task approval, and context completeness are separate gates. None substitutes for another. Project #5 Status is workflow state, not authorization.
 - Planner, Architect, Executor, Reviewer, and Auditor do not inherit Trusted Publisher authority. Executor implements and validates but never reviews its own changes. Executor does not commit, push, or publish without explicit human authorization naming the Trusted Publisher. Reviewer is independent and read-only.
 - Required checks must be green for the exact current head before review. A head change makes prior CI and review evidence stale. Only a human merges.
+
+## Knowledge-base sync
+
+This is the only statement of the rule; other files link here. `ChipIn-one/chipin-knowledge-base` owns the domain language, the behaviour specs and the HTTP contract change rules. When a task in `chipin-frontend` or `chipin-backend` adds or changes domain language, user-visible behaviour, or the HTTP contract:
+
+- **Decision.** The Planner records one line in the handoff, and the Executor carries it into the PR body: `Knowledge base: ChipIn-one/chipin-knowledge-base#<n>` or `Knowledge base: not needed — <reason>`. Valid reasons: internal refactor, observability, test-only, tooling or CI, docs-only, or a fix that restores behaviour the spec already states.
+- **Specify first.** A new product decision gets a knowledge-base Issue and a PR that adds `planned` requirements (knowledge-base `common/conventions/docs.md`, "Planned requirements") before or together with the code PR. Product rules kept only in a code-repository Issue, a design doc, or chat do not count as specified.
+- **Second target.** For that companion PR the knowledge base is a second managed target of the same approved task, not a context dependency: the Executor drafts it under the knowledge base's own `AGENTS.md`, and the Trusted Publisher publishes it under the same human authorization. The task changes nothing else there.
+- **Reconcile.** After the implementation merges, a linked knowledge-base PR drops the `planned` marker and matches the text to the verified behaviour. The implementation task opens it, or its handoff names the follow-up Issue that will.
+- **Review.** The Reviewer checks the decision against the diff. A missing line, or `not needed` on a diff that changes behaviour, domain language, or the contract, is a finding.
 
 ## Never
 

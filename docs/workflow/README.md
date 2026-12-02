@@ -211,7 +211,7 @@ A weekly org workflow reports one `conformance-<repo>.json` artifact per registr
 `github-issue-schema.md` and `automation/*.md` stay and link here.
 
 Routing: the managed `ai-workflow:agents-routing` block in each registry repository's `AGENTS.md` is copied byte-for-byte from this repository's [`AGENTS.md`](../../AGENTS.md) and points agents at [FLOW.md](FLOW.md).
-Every repository in [`workspace.yaml`](workspace.yaml) is `access: managed`, including backend and knowledge base; `read-only` applies only to declared context dependencies. Publication still needs explicit human authorization and only a human merges ([FLOW.md](FLOW.md#roles-and-publication)).
+Every repository in [`workspace.yaml`](workspace.yaml) is `access: managed`, including backend and knowledge base; `read-only` applies only to declared context dependencies, with one exception: the companion knowledge-base PR under [knowledge-base sync](roles/core.md#knowledge-base-sync). Publication still needs explicit human authorization and only a human merges ([FLOW.md](FLOW.md#roles-and-publication)).
 
 ## 8. Onboarding a repository
 

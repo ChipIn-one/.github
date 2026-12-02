@@ -280,6 +280,19 @@ test('core invariants state the safety rules', () => {
   for (const rule of rules) assert.match(core, rule);
 });
 
+test('knowledge-base sync is stated once in core.md and linked from the roles that apply it', () => {
+  const sync = section(readText(coreUrl, 'core.md'), 'Knowledge-base sync');
+  assert.match(sync, /`Knowledge base: ChipIn-one\/chipin-knowledge-base#<n>` or `Knowledge base: not needed — <reason>`/);
+  assert.match(sync, /`planned` requirements/);
+  assert.match(sync, /second managed target of the same approved task/);
+  assert.match(sync, /drops the `planned` marker/);
+  assert.ok(markdownLinks(readText(flowUrl, 'FLOW.md')).some(({ target }) => target === 'roles/core.md#knowledge-base-sync'), 'FLOW.md must link the knowledge-base sync exception');
+  for (const name of ['planner.md', 'executor.md', 'reviewer.md', 'documentation.md']) {
+    const links = markdownLinks(readText(new URL(name, rolesRoot), `roles/${name}`));
+    assert.ok(links.some(({ target }) => target === 'core.md#knowledge-base-sync'), `roles/${name} must link core.md#knowledge-base-sync`);
+  }
+});
+
 test('admission semantics are stated once in core.md and referenced elsewhere', () => {
   const admission = section(readText(coreUrl, 'core.md'), 'Issue admission');
   assert.match(admission, /`required`[^\n]*INTAKE_COMPLETE[^\n]*blocks/);
