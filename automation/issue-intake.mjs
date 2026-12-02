@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   GitHubClient,
+  partitionIssueProjectItems,
   readIssueProjectItems,
   readIssueSnapshot,
   readProjectSnapshot,
@@ -106,8 +107,23 @@ export function observedMetadata(config, snapshot) {
   return { issueType: snapshot?.issue?.type?.name || null, fields, blockers };
 }
 
-export function projectItemsFor(project, repository, number) {
-  return (project?.items || []).filter((item) => item?.repository === repository && item?.number === number);
+/**
+ * Project #5 membership of one Issue from its Issue-side items (readIssueProjectItems), the membership and
+ * Status authority since .github#326/#328: the organization items listing was observed to omit every item
+ * added for hours. Returns the live (non-archived) and archived items of exactly this Issue; throws when the
+ * rows are unreadable (non-array, or an item without a boolean archived state).
+ */
+export function issueMembership(issueItems, repository, number) {
+  const { live, archived } = partitionIssueProjectItems(issueItems);
+  const ofIssue = (item) => item?.repository === repository && item?.number === number;
+  return { live: live.filter(ofIssue), archived: archived.filter(ofIssue) };
+}
+
+// An Issue whose only Project #5 items are archived is never re-added: a second item would leave a hidden
+// duplicate next to the archived one. The owner unarchives (or deletes) it by hand.
+function archivedOnlyReason(config, repository, number, count) {
+  return 'Project #' + config.project.number + ' item of ' + key(repository, number) + ' is archived (' + count
+    + ' archived, none live); unarchive it manually in Project #' + config.project.number + ' and retry. Intake does not add a second item.';
 }
 
 function projectStatusConsistencyBlockers(config, snapshot, status, prefix = '') {
@@ -122,7 +138,7 @@ function projectStatusConsistencyBlockers(config, snapshot, status, prefix = '')
   return [prefix + 'Project Status Done is derived from Issue closed/completed; observed Issue state=' + (state || 'unreadable') + ', state_reason=' + (reason || 'unreadable') + '.'];
 }
 
-export function buildReconcilePlan({ config, repository, number, classification, snapshot, project, selectedOwner = null, initialStatus = INITIAL_STATUS }) {
+export function buildReconcilePlan({ config, repository, number, classification, snapshot, project, issueItems = null, selectedOwner = null, initialStatus = INITIAL_STATUS }) {
   const operations = [];
   const blockers = [];
   // GitHub /issues/{number} also returns PR-shaped resources. Verify exact
@@ -161,9 +177,21 @@ export function buildReconcilePlan({ config, repository, number, classification,
   }
   if (observed.issueType === null && writable) operations.push({ kind: 'setIssueType', value: classification.issueType });
   else if (observed.issueType !== classification.issueType) blockers.push('Issue Type already has human value ' + observed.issueType + '; refusing to overwrite it with ' + classification.issueType + '.');
-  const memberships = projectItemsFor(project, repository, number);
-  if (memberships.length === 0) {
-    if (writable) operations.push({ kind: 'addProjectMembership' });
+  // Membership and Status from the Issue side (`issueItems`), never from `project.items` (.github#328).
+  let memberships = [];
+  let archivedCount = 0;
+  let membershipReadable = true;
+  try {
+    const membership = issueMembership(issueItems, repository, number);
+    memberships = membership.live;
+    archivedCount = membership.archived.length;
+  } catch (error) {
+    membershipReadable = false;
+    blockers.push('Project #' + config.project.number + ' membership is unreadable: ' + error.message + '; refusing Project writes.');
+  }
+  if (!membershipReadable) { /* blocked above */ } else if (memberships.length === 0) {
+    if (archivedCount) blockers.push(archivedOnlyReason(config, repository, number, archivedCount));
+    else if (writable) operations.push({ kind: 'addProjectMembership' });
   } else if (memberships.length > 1) blockers.push('Project #' + config.project.number + ' has duplicate membership (' + memberships.length + ' items); manual reconciliation is required.');
   else if (!memberships[0].status && writable) operations.push({ kind: 'initializeStatus', itemId: memberships[0].id, value: initialStatus });
   else blockers.push(...projectStatusConsistencyBlockers(config, snapshot, memberships[0].status));
@@ -260,11 +288,12 @@ export async function initializeProjectStatus(client, config, project, itemId, s
   if (data?.updateProjectV2ItemFieldValue?.projectV2Item?.id !== itemId) throw new Error('Status mutation did not return the expected item id.');
 }
 
-export function verifyFinalState({ config, repository, number, classification, snapshot, project, selectedOwner = null }) {
+export function verifyFinalState({ config, repository, number, classification, snapshot, project, issueItems = null, selectedOwner = null }) {
   const observed = observedMetadata(config, snapshot);
   // This is a canonical writer read-back, not permission to execute a closed task.
   // Only the read-only admission preflight uses the default open-Issue requirement.
-  const admission = verifyAdmission({ config, repository, number, selectedOwner, snapshot, project, membershipSource: 'listing', allowTerminalReconciliation: true });
+  // Membership and Status come from the Issue-side items (`issueItems`), as in admission (.github#328).
+  const admission = verifyAdmission({ config, repository, number, selectedOwner, snapshot, project, issueItems, membershipSource: 'issue', allowTerminalReconciliation: true });
   const blockers = [...admission.blockers];
   if (observed.issueType !== classification.issueType) blockers.push('Read-back Issue Type is ' + (observed.issueType || 'missing') + ', expected ' + classification.issueType + '.');
   const expected = {
@@ -274,7 +303,8 @@ export function verifyFinalState({ config, repository, number, classification, s
   for (const [name, value] of Object.entries(expected)) {
     if (observed.fields[name] !== value) blockers.push('Read-back ' + name + ' is ' + (observed.fields[name] || 'missing') + ', expected ' + value + '.');
   }
-  const memberships = projectItemsFor(project, repository, number);
+  const memberships = (Array.isArray(issueItems) ? issueItems : [])
+    .filter((item) => item?.archived === false && item.repository === repository && item.number === number);
   if (memberships.length !== 1) blockers.push('Read-back Project membership count is ' + memberships.length + ', expected exactly 1.');
   const status = memberships.length === 1 ? memberships[0].status || null : null;
   if (!status) blockers.push('Read-back Project Status is missing.');
@@ -504,11 +534,18 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
     result.issue = key(target.repository, target.number);
     const readIssue = overrides.readIssueSnapshot || readIssueSnapshot;
     const readProject = overrides.readProjectSnapshot || readProjectSnapshot;
+    const readIssueItems = overrides.readIssueProjectItems || readIssueProjectItems;
+    // Project #5 membership and Status authority (.github#328): the Issue's own projectItems. The full Project
+    // read (readProject) supplies only the Project identity, field schema and mutation coordinates.
+    const readIssueRows = () => readIssueItems(client, target.repository, target.number, config.project.number, config.organization);
     try {
       let snapshot = await readIssue(client, target.repository, target.number);
       let project = global.project;
+      let issueItems = null;
+      try { issueItems = await readIssueRows(); }
+      catch (error) { result.blockers.push('Project #' + config.project.number + ' Issue-side items unreadable: ' + error.message); }
       let statusWritten = false; // this run wrote the initial Status (checked again at the final read-back)
-      const plan = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, selectedOwner: args.owner, initialStatus: args.initialStatus });
+      const plan = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, issueItems, selectedOwner: args.owner, initialStatus: args.initialStatus });
       result.plan = plan;
       result.blockers.push(...plan.blockers);
       if (!result.blockers.length && args.mode === 'plan') result.action = plan.action;
@@ -528,7 +565,7 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
         if (!result.blockers.length) {
           try {
             snapshot = await readIssue(client, target.repository, target.number);
-            const check = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, selectedOwner: args.owner, initialStatus: args.initialStatus });
+            const check = buildReconcilePlan({ config, repository: target.repository, number: target.number, classification: checked.classification, snapshot, project, issueItems, selectedOwner: args.owner, initialStatus: args.initialStatus });
             const remaining = check.operations.filter((op) => op.kind === 'setIssueField' || op.kind === 'setIssueType');
             if (remaining.length || check.operations.some(op => op.kind === 'addAssignee') || check.blockers.length) result.blockers.push('Issue metadata/assignee read-back did not confirm canonical state: ' + check.blockers.join(' '));
           } catch (error) { result.blockers.push('Issue metadata read-back failed: ' + error.message); }
@@ -538,8 +575,12 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
             project = await readProject(client, config);
             const projectBlockers = verifyProjectSnapshot(config, project);
             if (projectBlockers.length) throw new Error(projectBlockers.join(' '));
-            let memberships = projectItemsFor(project, target.repository, target.number);
-            if (memberships.length > 1) throw new Error('Project #' + config.project.number + ' has duplicate membership (' + memberships.length + ' items).');
+            // Every membership/Status read below is Issue-side and counts only non-archived items.
+            const readMembership = async () => issueMembership(await readIssueRows(), target.repository, target.number);
+            const initial = await readMembership();
+            let memberships = initial.live;
+            if (memberships.length > 1) throw new Error('Project #' + config.project.number + ' has duplicate membership (' + memberships.length + ' items on the Issue).');
+            if (!memberships.length && initial.archived.length) throw new Error(archivedOnlyReason(config, target.repository, target.number, initial.archived.length));
 
             const membershipAttempts = overrides.projectMembershipReadAttempts ?? MEMBERSHIP_READ_ATTEMPTS;
             const membershipBudgetMs = overrides.projectMembershipReadBudgetMs ?? MEMBERSHIP_READ_BUDGET_MS;
@@ -547,9 +588,7 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
             const delayMs = overrides.projectMembershipReadDelayMs ?? 2000;
             const sleep = overrides.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
             const now = overrides.now || (() => Date.now());
-            const readIssueItems = overrides.readIssueProjectItems || readIssueProjectItems;
             let statusInitialized = false;
-            let knownStatus = null; // Status already visible on the Issue side (human-owned, never re-initialised)
             // Todo override (#236). The item id this create added comes from the checkpoint (a resume) or the add
             // below; an older checkpoint has none, so such an item is never treated as ours and never overridden.
             let ourItemId = args.operation === 'create' ? checkpoint?.addedItemId || null : null;
@@ -585,38 +624,28 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
               return result;
             };
 
-            if (!memberships.length) {
-              // The Project items listing can lag behind an earlier add (2026-10-20: more than 60 s).
-              // The Issue's own projectItems view is read first so a retry never adds a second item.
-              const issueSide = await readIssueItems(client, target.repository, target.number, config.project.number, config.organization);
-              if (issueSide.length > 1) throw new Error('Project #' + config.project.number + ' has duplicate membership (' + issueSide.length + ' items on the Issue).');
-              let knownItemId = null;
-              if (!issueSide.length) {
-                if (args.operation === 'create') {
-                  // Persisted BEFORE the add: a kill between the add and the id checkpoint must not lose "we added it".
-                  try { await persistCheckpoint({ addRequestedAt: new Date(now()).toISOString() }); }
-                  catch (error) { throw new Error('Create checkpoint could not record the Project add request: ' + error.message); }
-                }
-                knownItemId = (await (overrides.addProjectMembership || addProjectMembership)(client, project, snapshot)) || null;
-                result.applied.push('project-membership');
-                if (knownItemId && args.operation === 'create') {
-                  // Persisted before anything else so a resume can still tell this create added the item.
-                  try {
-                    await persistCheckpoint({ addedItemId: knownItemId });
-                  } catch (error) { throw new Error('Create checkpoint could not record the added Project item ' + knownItemId + ': ' + error.message); }
-                  ourItemId = knownItemId;
-                }
-              } else {
-                knownItemId = issueSide[0].id || null;
-                await adoptRequestedAdd(knownItemId);
-                knownStatus = issueSide[0].status || null;
-                result.applied.push('project-membership:already-present');
+            if (memberships.length) {
+              result.applied.push('project-membership:already-present');
+            } else {
+              // No live item on the Issue side (archived-only was refused above): add one.
+              if (args.operation === 'create') {
+                // Persisted BEFORE the add: a kill between the add and the id checkpoint must not lose "we added it".
+                try { await persistCheckpoint({ addRequestedAt: new Date(now()).toISOString() }); }
+                catch (error) { throw new Error('Create checkpoint could not record the Project add request: ' + error.message); }
               }
-              // Status is initialised on the item id we already know, so a lagging listing cannot turn
-              // the Status step into a blocker later; the listing wait below only confirms visibility.
+              const knownItemId = (await (overrides.addProjectMembership || addProjectMembership)(client, project, snapshot)) || null;
+              result.applied.push('project-membership');
+              if (knownItemId && args.operation === 'create') {
+                // Persisted before anything else so a resume can still tell this create added the item.
+                try {
+                  await persistCheckpoint({ addedItemId: knownItemId });
+                } catch (error) { throw new Error('Create checkpoint could not record the added Project item ' + knownItemId + ': ' + error.message); }
+                ourItemId = knownItemId;
+              }
+              // Status is initialised on the item id the add returned, before the Issue side shows it.
               // A Todo on an item this create added is written later, after the built-in Backlog was awaited.
               const deferTodo = args.initialStatus === 'Todo' && ourItemId && knownItemId === ourItemId;
-              if (knownItemId && !knownStatus && !deferTodo) {
+              if (knownItemId && !deferTodo) {
                 await (overrides.initializeProjectStatus || initializeProjectStatus)(client, config, project, knownItemId, args.initialStatus);
                 result.applied.push('status:' + args.initialStatus);
                 statusInitialized = true;
@@ -625,23 +654,19 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
 
               const startedAt = now();
               for (let attempt = 0; attempt < membershipAttempts; attempt += 1) {
-                project = await readProject(client, config);
-                memberships = projectItemsFor(project, target.repository, target.number);
+                memberships = (await readMembership()).live;
                 if (memberships.length !== 0) break;
                 if (attempt + 1 >= membershipAttempts || now() - startedAt + delayMs > membershipBudgetMs) break;
                 await sleep(delayMs);
               }
 
               if (!memberships.length) {
-                // The add succeeded (or was already present on the Issue) but the Project listing has not
-                // caught up within the budget. The next drain skips the add once the membership is visible.
-                let issueSideCount = 'unknown';
-                try { issueSideCount = String((await readIssueItems(client, target.repository, target.number, config.project.number, config.organization)).length); }
-                catch { /* diagnostic only; the pending state does not depend on it */ }
+                // The add succeeded but the Issue side has not shown the item within the budget. The next
+                // drain re-reads the Issue side first and never adds a second item once it is visible there.
                 return pendingReturn(PENDING_READBACK_CODE,
                   'Project #' + config.project.number + ' membership for ' + key(target.repository, target.number)
-                    + ' is not visible in the Project items listing after ' + Math.round((now() - startedAt) / 1000)
-                    + ' s (' + issueSideCount + ' item(s) visible on the Issue side). Retry the same intake later; nothing is re-added while the Issue shows the item.');
+                    + ' is not visible on the Issue side after ' + Math.round((now() - startedAt) / 1000)
+                    + ' s. Retry the same intake later; nothing is re-added once the Issue shows the item.');
               }
             }
 
@@ -657,18 +682,17 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
               const waitStartedAt = now();
               for (let waits = 0; !memberships[0]?.status && waits < MEMBERSHIP_READ_ATTEMPTS && now() - waitStartedAt + delayMs <= waitBudgetMs; waits += 1) {
                 await sleep(delayMs);
-                project = await readProject(client, config);
-                memberships = projectItemsFor(project, target.repository, target.number);
+                memberships = (await readMembership()).live;
                 if (memberships.length > 1) throw new Error('Project membership changed while waiting for the built-in Status (' + memberships.length + ' items).');
-                // An item briefly missing from the listing is tolerated: keep polling within the budget.
+                // An item briefly missing from the Issue side is tolerated: keep polling within the budget.
               }
               if (!memberships.length) {
                 return pendingReturn(PENDING_READBACK_CODE,
                   'Project #' + config.project.number + ' item ' + ourItemId + ' for ' + key(target.repository, target.number)
-                    + ' is missing from the Project items listing after waiting for the built-in Status. Retry the same intake later; nothing is re-added while the Issue shows the item.');
+                    + ' is missing from the Issue side after waiting for the built-in Status. Retry the same intake later; nothing is re-added once the Issue shows the item.');
               }
             }
-            if (ours && !memberships[0].status && !statusInitialized && !knownStatus && !todoWrittenBefore) {
+            if (ours && !memberships[0].status && !statusInitialized && !todoWrittenBefore) {
               // Still empty after the wait: the built-in did not (yet) fire, so Todo is written directly.
               todoSettle = true;
               await writeTodo(memberships[0].id, 'status:Todo');
@@ -678,9 +702,8 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
                 throw new Error('Project Status is Backlog after this intake already wrote Todo on item ' + ourItemId + '; the built-in workflow landed again and is not overridden twice. Set the Status manually.');
               }
               {
-                // Stale guard: the listing may lag, so confirm on a fresh read right before the one override write.
-                project = await readProject(client, config);
-                const fresh = projectItemsFor(project, target.repository, target.number);
+                // Stale guard: confirm on a fresh Issue-side read right before the one override write.
+                const fresh = (await readMembership()).live;
                 if (fresh.length !== 1) throw new Error('Project membership changed before the Backlog -> Todo override (' + fresh.length + ' items).');
                 memberships = fresh;
                 if (fresh[0].status === 'Backlog') {
@@ -690,7 +713,7 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
                 }
               }
             }
-            if (memberships.length === 1 && !memberships[0].status && !statusInitialized && !knownStatus && !ours) {
+            if (memberships.length === 1 && !memberships[0].status && !statusInitialized && !ours) {
               await (overrides.initializeProjectStatus || initializeProjectStatus)(client, config, project, memberships[0].id, args.initialStatus);
               result.applied.push('status:' + args.initialStatus);
               statusInitialized = true;
@@ -699,24 +722,22 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
 
             if (statusInitialized) {
               for (let attempt = 0; attempt < statusAttempts; attempt += 1) {
-                project = await readProject(client, config);
-                memberships = projectItemsFor(project, target.repository, target.number);
+                memberships = (await readMembership()).live;
                 if (memberships.length > 1) break;
-                // After an override the listing can still show the old Backlog: wait for the written value.
+                // After an override the Issue side can still show the old Backlog: wait for the written value.
                 if (memberships.length === 1 && memberships[0].status && (!todoSettle || memberships[0].status === 'Todo')) break;
                 if (attempt + 1 < statusAttempts) await sleep(delayMs);
               }
             }
             if (todoSettle && memberships.length === 1 && memberships[0].status && memberships[0].status !== 'Todo' && statusWritten) {
-              // The listing kept showing the old value for every read-back attempt after this run's write.
+              // The Issue side kept showing the old value for every read-back attempt after this run's write.
               result.initialStatusNote = 'Todo override blocked: this run wrote Todo but the read-back still shows ' + memberships[0].status + '; it is not overridden twice.';
               throw new Error('Project Status is ' + memberships[0].status + ' after the Todo write; the Todo was not confirmed and is not overridden twice.');
             }
             if (todoSettle && memberships.length === 1 && memberships[0].status === 'Todo') {
               // Final settle: the built-in may still land late, so pause and confirm Todo once more. No retry loop.
               await sleep(overrides.todoSettleDelayMs ?? TODO_SETTLE_DELAY_MS);
-              project = await readProject(client, config);
-              memberships = projectItemsFor(project, target.repository, target.number);
+              memberships = (await readMembership()).live;
               if (memberships.length === 1 && memberships[0].status !== 'Todo' && (statusWritten || memberships[0].status === 'Backlog')) {
                 result.initialStatusNote = 'Todo override blocked: the item is ' + (memberships[0].status || 'empty') + ' after this intake wrote Todo; it is not overridden twice.';
                 throw new Error('Project Status is ' + (memberships[0].status || 'empty') + ' after the Todo write and settle re-read; the built-in workflow landed again and is not overridden twice.');
@@ -726,34 +747,36 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
 
             if (memberships.length !== 1) throw new Error('Project membership read-back count is ' + memberships.length + ', expected exactly 1.');
             if (!memberships[0].status) {
-              if (!statusInitialized && !knownStatus && !todoWrittenBefore) throw new Error('Project Status read-back is missing after mutation.');
+              if (!statusInitialized && !todoWrittenBefore) throw new Error('Project Status read-back is missing after mutation.');
               return pendingReturn(PENDING_STATUS_READBACK_CODE,
-                'Project #' + config.project.number + ' Status ' + (knownStatus ?? args.initialStatus) + ' is ' + (knownStatus ? 'visible on the Issue side' : 'set on item ' + memberships[0].id)
-                  + ' but the Project listing does not show it yet. Retry the same intake later; Status is initialised only when still absent.');
+                'Project #' + config.project.number + ' Status ' + args.initialStatus + ' is set on item ' + memberships[0].id
+                  + ' but the Issue side does not show it yet. Retry the same intake later; Status is initialised only when still absent.');
             }
           } catch (error) { result.blockers.push('Project reconciliation failed: ' + error.message); }
         }
         if (!result.blockers.length) {
           try {
             snapshot = await readIssue(client, target.repository, target.number);
+            const finalItems = await readIssueRows();
             const first = verifyFinalState({
               config, repository: target.repository, number: target.number,
-              classification: checked.classification, snapshot, project, selectedOwner: args.owner,
+              classification: checked.classification, snapshot, project, issueItems: finalItems, selectedOwner: args.owner,
             });
             result.receipt = first.receipt;
             result.blockers.push(...first.blockers);
             if (!result.blockers.length) {
               // A Project read performed before the final Issue fetch can become stale.
-              // Re-read BOTH authorities and require one unchanged combined revision.
+              // Re-read every authority (Issue, Project, Issue-side items) and require one unchanged combined revision.
               // Never expose an INTAKE_COMPLETE writer receipt on divergent read-back.
-              const [latestIssue, latestProject] = await Promise.all([
+              const [latestIssue, latestProject, latestItems] = await Promise.all([
                 readIssue(client, target.repository, target.number),
                 readProject(client, config),
+                readIssueRows(),
               ]);
               const confirmed = verifyFinalState({
                 config, repository: target.repository, number: target.number,
                 classification: checked.classification, snapshot: latestIssue,
-                project: latestProject, selectedOwner: args.owner,
+                project: latestProject, issueItems: latestItems, selectedOwner: args.owner,
               });
               const blockers = [
                 ...verifyProjectSnapshot(config, latestProject),
