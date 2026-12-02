@@ -63,7 +63,7 @@ test('FE/BE missing required native owner never admits, but writer adds without 
     const snap = snapshot(repo, 'Task', ['another-human']);
     assert.match(check(repo, snap, project(repo)).blockers.join('\n'), new RegExp(owner + ' is missing'));
     const plan = buildReconcilePlan({ config, repository: repo, number: 71,
-      classification: { issueType: 'Task', priority: 'P1', severity: null }, snapshot: snap, project: project(repo) });
+      classification: { issueType: 'Task', priority: 'P1', severity: null }, snapshot: snap, project: project(repo), issueItems: issueSide(repo) });
     assert.deepEqual(plan.operations, [{ kind: 'addAssignee', login: owner }]);
     assert.equal(plan.blockers.length, 0);
     assert.throws(() => requiredOwner(repo, 'incorrect'), /Owner policy conflict/);
@@ -126,7 +126,7 @@ test('Milestone is optional; human metadata conflicts are not overwritten', () =
   assert.equal(check(FE, snap).receipt.milestone, '1.2 Telegram TMA');
   snap.issueFieldValues[0].single_select_option.name = 'P0';
   const plan = buildReconcilePlan({ config, repository: FE, number: 71,
-    classification: { issueType: 'Task', priority: 'P1', severity: null }, snapshot: snap, project: project() });
+    classification: { issueType: 'Task', priority: 'P1', severity: null }, snapshot: snap, project: project(), issueItems: issueSide() });
   assert.match(plan.blockers.join('\n'), /human value/);
 });
 test('writer create request includes native owner and read-back remains authority', async () => {
@@ -162,9 +162,16 @@ test('fresh reader blocks an Issue changed between API reads', async () => {
 test('final writer receipt is only complete after positive final read-back', () => {
   const r = verifyFinalState({ config, repository: FE, number: 71,
     classification: { issueType: 'Task', priority: 'P1', severity: null },
-    snapshot: snapshot(), project: project() });
+    snapshot: snapshot(), project: project(FE, 'Backlog', 0), issueItems: issueSide() });
   assert.deepEqual(r.blockers, []);
   assert.equal(r.receipt.status, 'INTAKE_COMPLETE');
+  // The listing is never read-back evidence (.github#328): Issue-side items are required.
+  const listingOnly = verifyFinalState({ config, repository: FE, number: 71,
+    classification: { issueType: 'Task', priority: 'P1', severity: null },
+    snapshot: snapshot(), project: project() });
+  assert.equal(listingOnly.receipt.status, 'BLOCKED');
+  assert.ok(listingOnly.blockers.includes('Project #5 membership count 0, expected one.'));
+  assert.equal(check(FE, snapshot(), project(), null, { membershipSource: 'listing' }).receipt.status, 'BLOCKED');
 });
 
 test('full final read-back rejects Issue Fields, Project Status and native relationship drift', async () => {

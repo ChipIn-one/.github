@@ -518,15 +518,16 @@ test("issue-side Project items are read for one org Project and fail closed when
       assert.match(query, /MetadataIssueProjectItems/);
       assert.match(query, /owner \{ __typename \.\.\. on Organization \{ login \} \}/);
       assert.match(query, /projectItems\(first: 50, includeArchived: true\)[\s\S]*isArchived/);
+      assert.match(query, /project \{ id number owner/);
       assert.deepEqual(variables, { owner: "ChipIn-one", repo: "chipin-frontend", number: 466 });
       return { repository: { issue: { number: 466, projectItems: { totalCount: 2, nodes: [
-        { id: "PVTI_5", isArchived: false, project: { number: 5, owner: ORG_OWNER }, fieldValueByName: { name: "Todo" } },
+        { id: "PVTI_5", isArchived: false, project: { id: "PVT_5", number: 5, owner: ORG_OWNER }, fieldValueByName: { name: "Todo" } },
         { id: "PVTI_9", isArchived: false, project: { number: 9, owner: ORG_OWNER }, fieldValueByName: null },
       ] } } } };
     },
   };
   assert.deepEqual(await readIssueProjectItems(client, "ChipIn-one/chipin-frontend", 466, 5, "ChipIn-one"), [
-    { id: "PVTI_5", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Todo", archived: false },
+    { id: "PVTI_5", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Todo", archived: false, projectId: "PVT_5" },
   ]);
   const incomplete = { graphql: async () => ({ repository: { issue: { number: 466, projectItems: { totalCount: 3, nodes: [] } } } }) };
   await assert.rejects(readIssueProjectItems(incomplete, "ChipIn-one/chipin-frontend", 466, 5, "ChipIn-one"), /incomplete: read 0 of 3/);
@@ -543,9 +544,9 @@ test("issue-side Project items keep archived items and mark them (.github#326)",
   ];
   const client = { graphql: async () => ({ repository: { issue: { number: 466, projectItems: { totalCount: nodes.length, nodes } } } }) };
   assert.deepEqual(await readIssueProjectItems(client, "ChipIn-one/chipin-frontend", 466, 5, "ChipIn-one"), [
-    { id: "PVTI_OLD", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Done", archived: true },
-    { id: "PVTI_NEW", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Todo", archived: false },
-    { id: "PVTI_UNKNOWN", repository: "ChipIn-one/chipin-frontend", number: 466, status: null, archived: null },
+    { id: "PVTI_OLD", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Done", archived: true, projectId: null },
+    { id: "PVTI_NEW", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Todo", archived: false, projectId: null },
+    { id: "PVTI_UNKNOWN", repository: "ChipIn-one/chipin-frontend", number: 466, status: null, archived: null, projectId: null },
   ]);
 });
 
@@ -557,7 +558,7 @@ test("issue-side Project items ignore a user-owned or other-org Project with the
   ];
   const client = { graphql: async () => ({ repository: { issue: { number: 466, projectItems: { totalCount: nodes.length, nodes } } } }) };
   assert.deepEqual(await readIssueProjectItems(client, "ChipIn-one/chipin-frontend", 466, 5, "ChipIn-one"), [
-    { id: "PVTI_ORG", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Backlog", archived: false },
+    { id: "PVTI_ORG", repository: "ChipIn-one/chipin-frontend", number: 466, status: "Backlog", archived: false, projectId: null },
   ]);
   const onlyUser = { graphql: async () => ({ repository: { issue: { number: 466, projectItems: { totalCount: 1, nodes: [nodes[0]] } } } }) };
   assert.deepEqual(await readIssueProjectItems(onlyUser, "ChipIn-one/chipin-frontend", 466, 5, "ChipIn-one"), []);

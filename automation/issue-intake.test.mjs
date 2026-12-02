@@ -78,6 +78,17 @@ function project({ items = [] } = {}) {
   };
 }
 
+// Issue-side Project rows (readIssueProjectItems shape, the membership authority since .github#328).
+function side(items = []) {
+  return items.map((row) => ({ archived: false, ...row }));
+}
+
+// Issue-side reads served in order from `sequence` (arrays of listing-style items); the last one repeats.
+function issueSideSequence(sequence) {
+  let reads = 0;
+  return async () => side(sequence[Math.min(reads++, sequence.length - 1)]);
+}
+
 function fullIssue() {
   return issueSnapshot({ type: 'Bug', priority: 'P1', severity: 'Major' });
 }
@@ -102,14 +113,15 @@ async function withoutExitLeak(fn) {
 
 test('fully explicit intake writes missing metadata, membership and Status, then returns a receipt', async () => {
   let issueReads = 0;
-  let projectReads = 0;
   let metadataWrites = 0;
   let membershipWrites = 0;
   let statusWrites = 0;
-  const projects = [
-    project(),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
+  // Issue-side reads: plan, reconcile, membership wait, Status read-back, final read-backs.
+  const sides = [
+    [],
+    [],
+    [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+    [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
   ];
 
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
@@ -120,9 +132,10 @@ test('fully explicit intake writes missing metadata, membership and Status, then
       issueReads += 1;
       return issueReads === 1 ? issueSnapshot() : fullIssue();
     },
-    readProjectSnapshot: async () => projects[Math.min(projectReads++, projects.length - 1)],
+    // The organization listing stays stale (never shows the Issue): it is not a membership authority.
+    readProjectSnapshot: async () => project(),
     writeIssueMetadata: async () => { metadataWrites += 1; },
-    readIssueProjectItems: async () => [],
+    readIssueProjectItems: issueSideSequence(sides),
     addProjectMembership: async () => { membershipWrites += 1; return 'ITEM'; },
     initializeProjectStatus: async () => { statusWrites += 1; },
     projectMembershipReadDelayMs: 0,
@@ -131,6 +144,8 @@ test('fully explicit intake writes missing metadata, membership and Status, then
   }));
 
   assert.equal(result.action, 'complete');
+  assert.equal(result.pending, undefined, 'a stale listing never turns a visible Issue-side item into pending-readback');
+  assert.equal(result.receipt.status, 'INTAKE_COMPLETE');
   assert.deepEqual(result.blockers, []);
   assert.equal(metadataWrites, 1);
   assert.equal(membershipWrites, 1);
@@ -143,16 +158,16 @@ test('fully explicit intake writes missing metadata, membership and Status, then
 
 test('project read-back tolerates indexing beyond the legacy six-read window and waits for Status', async () => {
   let issueReads = 0;
-  let projectReads = 0;
   let membershipWrites = 0;
   let statusWrites = 0;
   let sleeps = 0;
-  const delayedProjects = Array.from({ length: 6 }, () => project());
-  const projects = [
-    project(),
-    ...delayedProjects,
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
+  const delayed = Array.from({ length: 6 }, () => []);
+  const sides = [
+    [],
+    [],
+    ...delayed,
+    [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+    [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
   ];
 
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
@@ -163,9 +178,9 @@ test('project read-back tolerates indexing beyond the legacy six-read window and
       issueReads += 1;
       return issueReads === 1 ? issueSnapshot() : fullIssue();
     },
-    readProjectSnapshot: async () => projects[Math.min(projectReads++, projects.length - 1)],
+    readProjectSnapshot: async () => project(),
     writeIssueMetadata: async () => {},
-    readIssueProjectItems: async () => [],
+    readIssueProjectItems: issueSideSequence(sides),
     addProjectMembership: async () => { membershipWrites += 1; return 'ITEM'; },
     initializeProjectStatus: async (_client, _config, _project, itemId) => {
       statusWrites += 1;
@@ -188,14 +203,14 @@ test('project read-back tolerates indexing beyond the legacy six-read window and
 
 test('late Status initialization gets its own read-back after the final membership attempt', async () => {
   let issueReads = 0;
-  let projectReads = 0;
   let statusWrites = 0;
-  const projects = [
-    project(),
-    project(),
-    project(),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
+  const sides = [
+    [],
+    [],
+    [],
+    [],
+    [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+    [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
   ];
 
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
@@ -206,9 +221,9 @@ test('late Status initialization gets its own read-back after the final membersh
       issueReads += 1;
       return issueReads === 1 ? issueSnapshot() : fullIssue();
     },
-    readProjectSnapshot: async () => projects[Math.min(projectReads++, projects.length - 1)],
+    readProjectSnapshot: async () => project(),
     writeIssueMetadata: async () => {},
-    readIssueProjectItems: async () => [],
+    readIssueProjectItems: issueSideSequence(sides),
     addProjectMembership: async () => 'ITEM',
     initializeProjectStatus: async () => { statusWrites += 1; },
     projectMembershipReadAttempts: 3,
@@ -227,15 +242,8 @@ test('late Status initialization gets its own read-back after the final membersh
 
 test('stale Project snapshot never overwrites an existing human-owned Status', async () => {
   let issueReads = 0;
-  let projectReads = 0;
   let membershipWrites = 0;
   let statusWrites = 0;
-  const projects = [
-    project(),
-    project(),
-    project(),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'In Progress' }] }),
-  ];
 
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
     config,
@@ -245,10 +253,10 @@ test('stale Project snapshot never overwrites an existing human-owned Status', a
       issueReads += 1;
       return issueReads === 1 ? issueSnapshot() : fullIssue();
     },
-    readProjectSnapshot: async () => projects[Math.min(projectReads++, projects.length - 1)],
+    // the organization listing is stale: the Issue side already shows the item with a human Status
+    readProjectSnapshot: async () => project(),
     writeIssueMetadata: async () => {},
-    // the global snapshot is stale: the Issue side already shows the item with a human Status
-    readIssueProjectItems: async () => [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'In Progress' }],
+    readIssueProjectItems: async () => side([{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'In Progress' }]),
     addProjectMembership: async () => { membershipWrites += 1; return 'ITEM'; },
     initializeProjectStatus: async () => { statusWrites += 1; },
     projectMembershipReadDelayMs: 0,
@@ -257,10 +265,12 @@ test('stale Project snapshot never overwrites an existing human-owned Status', a
   }));
 
   assert.equal(result.action, 'complete');
+  assert.equal(result.pending, undefined);
   assert.deepEqual(result.blockers, []);
   assert.equal(membershipWrites, 0);
   assert.equal(statusWrites, 0);
   assert.ok(result.applied.includes('project-membership:already-present'));
+  assert.equal(result.receipt.status, 'INTAKE_COMPLETE');
   assert.equal(result.receipt.project.membershipCount, 1);
   assert.equal(result.receipt.project.status, 'In Progress');
 });
@@ -285,14 +295,14 @@ test('Done is accepted only as a mirror of closed/completed Issue state', () => 
   });
   const plan = buildReconcilePlan({
     config, repository: 'ChipIn-one/chipin-frontend', number: 999,
-    classification, snapshot: completed, project: doneProject,
+    classification, snapshot: completed, project: doneProject, issueItems: side(doneProject.items),
   });
   assert.equal(plan.action, 'noop');
   assert.deepEqual(plan.blockers, []);
 
   const final = verifyFinalState({
     config, repository: 'ChipIn-one/chipin-frontend', number: 999,
-    classification, snapshot: completed, project: doneProject,
+    classification, snapshot: completed, project: doneProject, issueItems: side(doneProject.items),
   });
   assert.deepEqual(final.blockers, []);
   assert.equal(final.receipt.project.status, 'Done');
@@ -313,7 +323,7 @@ test('Done on an open or not-planned Issue fails closed', () => {
   for (const snapshot of snapshots) {
     const plan = buildReconcilePlan({
       config, repository: 'ChipIn-one/chipin-frontend', number: 999,
-      classification, snapshot, project: doneProject,
+      classification, snapshot, project: doneProject, issueItems: side(doneProject.items),
     });
     assert.equal(plan.action, 'incomplete');
     assert.match(plan.blockers.join('\n'), /Project Status Done is derived from Issue closed\/completed/);
@@ -326,7 +336,7 @@ test('retired DEV status still fails closed', () => {
   });
   const plan = buildReconcilePlan({
     config, repository: 'ChipIn-one/chipin-frontend', number: 999,
-    classification, snapshot: fullIssue(), project: legacyProject,
+    classification, snapshot: fullIssue(), project: legacyProject, issueItems: side(legacyProject.items),
   });
   assert.equal(plan.action, 'incomplete');
   assert.match(plan.blockers.join('\n'), /Project Status DEV is retired or unsupported/);
@@ -339,7 +349,8 @@ test('existing human values are preserved and mismatches block overwrite', () =>
     number: 999,
     classification,
     snapshot: fullIssue(),
-    project: project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }] }),
+    project: project(),
+    issueItems: side([{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }]),
   });
   assert.equal(same.action, 'noop');
   assert.deepEqual(same.operations, []);
@@ -350,7 +361,8 @@ test('existing human values are preserved and mismatches block overwrite', () =>
     number: 999,
     classification,
     snapshot: issueSnapshot({ type: 'Bug', priority: 'P0', severity: 'Major' }),
-    project: project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }] }),
+    project: project(),
+    issueItems: side([{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }]),
   });
   assert.equal(conflict.action, 'incomplete');
   assert.match(conflict.blockers.join('\n'), /refusing to overwrite/);
@@ -367,29 +379,51 @@ test('Severity is type-specific: Bug requires it while Task can omit it', () => 
 });
 
 test('missing membership is planned for add; duplicate membership is fail-closed', () => {
-  const missing = buildReconcilePlan({
+  const plan = (issueItems, listing = project()) => buildReconcilePlan({
     config,
     repository: 'ChipIn-one/chipin-frontend',
     number: 999,
     classification,
     snapshot: fullIssue(),
-    project: project(),
+    project: listing,
+    issueItems,
   });
+  const missing = plan([]);
   assert.equal(missing.operations.some((operation) => operation.kind === 'addProjectMembership'), true);
 
-  const duplicate = buildReconcilePlan({
-    config,
-    repository: 'ChipIn-one/chipin-frontend',
-    number: 999,
-    classification,
-    snapshot: fullIssue(),
-    project: project({ items: [
-      { id: 'A', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' },
-      { id: 'B', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' },
-    ] }),
-  });
+  const duplicate = plan(side([
+    { id: 'A', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' },
+    { id: 'B', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' },
+  ]));
   assert.equal(duplicate.action, 'incomplete');
   assert.match(duplicate.blockers.join('\n'), /duplicate membership/);
+
+  // .github#328: the listing never decides membership; a stale listing without the item plans no add.
+  const stale = plan(side([{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }]));
+  assert.equal(stale.action, 'noop');
+  assert.equal(stale.observed.membershipCount, 1);
+  const listingOnly = plan([], project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }] }));
+  assert.equal(listingOnly.operations.some((operation) => operation.kind === 'addProjectMembership'), true);
+
+  // Archived items never count: archived plus live is one membership, archived-only blocks instead of a second add.
+  const mixed = plan([
+    { id: 'OLD', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Done', archived: true },
+    { id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo', archived: false },
+  ]);
+  assert.equal(mixed.action, 'noop');
+  assert.equal(mixed.observed.status, 'Todo');
+  const archivedOnly = plan([{ id: 'OLD', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo', archived: true }]);
+  assert.equal(archivedOnly.action, 'incomplete');
+  assert.deepEqual(archivedOnly.operations.filter((operation) => operation.kind === 'addProjectMembership'), []);
+  assert.match(archivedOnly.blockers.join('\n'), /is archived \(1 archived, none live\); unarchive it manually/);
+
+  // Unreadable Issue-side items (not an array, or a non-boolean archived state) block every Project write.
+  for (const unreadable of [null, undefined, [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo', archived: null }]]) {
+    const blocked = plan(unreadable);
+    assert.equal(blocked.action, 'incomplete');
+    assert.deepEqual(blocked.operations.filter((operation) => operation.kind === 'addProjectMembership' || operation.kind === 'initializeStatus'), []);
+    assert.match(blocked.blockers.join('\n'), /membership is unreadable/);
+  }
 });
 
 test('retry after partial create uses persisted issue identity and never creates a duplicate issue', async () => {
@@ -418,6 +452,7 @@ test('retry after partial create uses persisted issue identity and never creates
       projectReads += 1;
       return project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] });
     },
+    readIssueProjectItems: async () => side([{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }]),
     writeFile: async () => {},
   }));
   assert.equal(createCalls, 0);
@@ -590,6 +625,7 @@ test('read-back failure after a write is incomplete, never false success', async
       if (issueReads === 1) return issueSnapshot();
       throw new Error('simulated read-back outage');
     },
+    readIssueProjectItems: async () => [],
     writeIssueMetadata: async () => {},
     writeFile: async () => {},
   }));
@@ -604,9 +640,19 @@ test('final verification requires exactly one membership and a readable Status',
     number: 999,
     classification,
     snapshot: fullIssue(),
-    project: project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
+    project: project(),
+    issueItems: side([{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }]),
   });
   assert.match(result.blockers.join('\n'), /Status is missing/);
+  // The listing alone is never read-back evidence, and archived items never count.
+  for (const issueItems of [[], null, [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog', archived: true }]]) {
+    const listingOnly = verifyFinalState({
+      config, repository: 'ChipIn-one/chipin-frontend', number: 999, classification, snapshot: fullIssue(),
+      project: project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }), issueItems,
+    });
+    assert.equal(listingOnly.receipt.status, 'BLOCKED');
+    assert.match(listingOnly.blockers.join('\n'), /membership count is 0/);
+  }
 });
 
 
@@ -623,7 +669,7 @@ test('cancelled or unreadable Issues never plan canonical metadata or Project wr
     snapshot.issue.assignees = [];
     const plan = buildReconcilePlan({
       config, repository: 'ChipIn-one/chipin-frontend', number: 999,
-      classification, snapshot, project: project(),
+      classification, snapshot, project: project(), issueItems: [],
     });
     assert.equal(plan.action, 'incomplete');
     assert.deepEqual(plan.operations, []);
@@ -639,9 +685,10 @@ test('closed/completed keeps its separate terminal Project Done reconciliation p
   const plan = buildReconcilePlan({
     config, repository: 'ChipIn-one/chipin-frontend', number: 999,
     classification, snapshot,
-    project: project({ items: [{
+    project: project(),
+    issueItems: side([{
       id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Done',
-    }] }),
+    }]),
   });
   assert.deepEqual(plan.operations, []);
   assert.equal(plan.action, 'noop');
@@ -660,7 +707,7 @@ test('PR-shaped, mismatched and unreadable native Issue identities cannot plan w
     mutate(snapshot);
     const plan = buildReconcilePlan({
       config, repository: 'ChipIn-one/chipin-frontend', number: 999,
-      classification, snapshot, project: project(),
+      classification, snapshot, project: project(), issueItems: [],
     });
     assert.equal(plan.action, 'incomplete');
     assert.deepEqual(plan.operations, []);
@@ -674,11 +721,13 @@ test('final intake read-back revalidates native Issue and Project revision befor
   }] });
   let issueReads = 0;
   let projectReads = 0;
+  let itemReads = 0;
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
     config, client: {},
     readGlobalContext: async () => ({ project: stable, blockers: [] }),
     readIssueSnapshot: async () => { issueReads++; return fullIssue(); },
     readProjectSnapshot: async () => { projectReads++; return stable; },
+    readIssueProjectItems: async () => { itemReads++; return side(stable.items); },
     writeFile: async () => {},
   }));
   assert.equal(result.action, 'complete');
@@ -686,6 +735,7 @@ test('final intake read-back revalidates native Issue and Project revision befor
   assert.equal(result.receipt.project.status, 'Backlog');
   assert.ok(issueReads >= 4, 'final confirmation must reread the native Issue');
   assert.ok(projectReads >= 2, 'final confirmation must reread Project #5');
+  assert.equal(itemReads, 4, 'plan, reconcile and both final read-backs read the Issue-side items');
 });
 
 test('Project Status change at final receipt boundary blocks stale INTAKE_COMPLETE', async () => {
@@ -695,12 +745,14 @@ test('Project Status change at final receipt boundary blocks stale INTAKE_COMPLE
   const changed = project({ items: [{
     id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'In Progress',
   }] });
-  let projectReads = 0;
+  let itemReads = 0;
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
     config, client: {},
     readGlobalContext: async () => ({ project: original, blockers: [] }),
     readIssueSnapshot: async () => fullIssue(),
-    readProjectSnapshot: async () => ++projectReads === 1 ? original : changed,
+    readProjectSnapshot: async () => original,
+    // plan, reconcile and the first final read see Backlog; the confirming re-read sees In Progress
+    readIssueProjectItems: async () => side((++itemReads <= 3 ? original : changed).items),
     writeFile: async () => {},
   }));
   assert.equal(result.action, 'incomplete');
@@ -717,22 +769,28 @@ test('late duplicate Project membership or missing final read denies writer comp
     { id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' },
     { id: 'ITEM2', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' },
   ] });
-  for (const failure of ['duplicate', 'unreadable']) {
+  for (const failure of ['duplicate', 'unreadable', 'issue-side-unreadable']) {
     let projectReads = 0;
+    let itemReads = 0;
     const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, {
       config, client: {},
       readGlobalContext: async () => ({ project: original, blockers: [] }),
       readIssueSnapshot: async () => fullIssue(),
       readProjectSnapshot: async () => {
-        if (++projectReads === 1) return original;
-        if (failure === 'duplicate') return duplicate;
+        if (++projectReads === 1 || failure !== 'unreadable') return original;
         throw new Error('Project #5 API 403');
+      },
+      readIssueProjectItems: async () => {
+        if (++itemReads <= 3) return side(original.items);
+        if (failure === 'duplicate') return side(duplicate.items);
+        if (failure === 'issue-side-unreadable') throw new Error('Issue projectItems API 502');
+        return side(original.items);
       },
       writeFile: async () => {},
     }));
     assert.equal(result.action, 'incomplete');
     assert.notEqual(result.receipt?.status, 'INTAKE_COMPLETE');
-    assert.match(result.blockers.join(' '), failure === 'duplicate' ? /membership count 2/ : /403/);
+    assert.match(result.blockers.join(' '), { duplicate: /membership count 2/, unreadable: /403/, 'issue-side-unreadable': /502/ }[failure]);
   }
 });
 
@@ -750,6 +808,7 @@ test('Issue body drift after final Project read cannot admit older revision', as
       return issue;
     },
     readProjectSnapshot: async () => stable,
+    readIssueProjectItems: async () => side(stable.items),
     writeFile: async () => {},
   }));
   assert.equal(result.action, 'incomplete');
@@ -757,9 +816,9 @@ test('Issue body drift after final Project read cannot admit older revision', as
   assert.ok(result.blockers.some(message => message.includes('STALE: native Issue/metadata/Project')));
 });
 
-function pendingOverrides({ projects, issueSide = [], onAdd, now, extra = {} } = {}) {
+// `sides`: Issue-side reads in order (plan, reconcile, waits, read-backs); the organization listing stays stale.
+function pendingOverrides({ sides = [[]], onAdd, now, extra = {} } = {}) {
   let issueReads = 0;
-  let projectReads = 0;
   return {
     config,
     client: {},
@@ -768,8 +827,8 @@ function pendingOverrides({ projects, issueSide = [], onAdd, now, extra = {} } =
       issueReads += 1;
       return issueReads === 1 ? issueSnapshot() : fullIssue();
     },
-    readProjectSnapshot: async () => projects[Math.min(projectReads++, projects.length - 1)],
-    readIssueProjectItems: async () => issueSide,
+    readProjectSnapshot: async () => project(),
+    readIssueProjectItems: issueSideSequence(sides),
     writeIssueMetadata: async () => {},
     addProjectMembership: async () => { onAdd?.(); return 'ITEM'; },
     initializeProjectStatus: async () => {},
@@ -781,12 +840,11 @@ function pendingOverrides({ projects, issueSide = [], onAdd, now, extra = {} } =
   };
 }
 
-test('2026-10-20 replay: membership add succeeds but the Project listing lags past the budget -> pending-readback, not BLOCKED', async () => {
+test('membership add succeeds but the Issue side lags past the budget -> pending-readback, not BLOCKED', async () => {
   let adds = 0;
   let clock = 0;
-  const projects = [project()];
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects,
+    sides: [[]],
     onAdd: () => { adds += 1; },
     now: () => { clock += 20000; return clock; },
     extra: { projectMembershipReadBudgetMs: 100000 },
@@ -796,36 +854,34 @@ test('2026-10-20 replay: membership add succeeds but the Project listing lags pa
   assert.deepEqual(result.blockers, []);
   assert.equal(result.receipt, null);
   assert.equal(result.pending.code, 'PROJECT_MEMBERSHIP_READBACK_PENDING');
-  assert.match(result.pending.detail, /not visible in the Project items listing/u);
+  assert.match(result.pending.detail, /not visible on the Issue side/u);
   assert.equal(adds, 1);
-  // Status is initialised on the returned item id before the listing wait
+  // Status is initialised on the returned item id before the membership wait
   assert.deepEqual(result.applied, ['issue-metadata', 'project-membership', 'status:Backlog']);
 
-  // next drain: the listing has caught up -> the add is skipped and the intake completes
+  // next drain: the Issue side shows the item -> the add is skipped and the intake completes
   let laterAdds = 0;
   const later = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects: [
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
+    sides: [
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
     ],
     onAdd: () => { laterAdds += 1; },
   })));
   assert.equal(later.action, 'complete');
   assert.equal(laterAdds, 0);
-  assert.deepEqual(later.applied, ['issue-metadata', 'status:Backlog']);
+  assert.deepEqual(later.applied, ['issue-metadata', 'project-membership:already-present', 'status:Backlog']);
 });
 
-test('the Issue-side Project view prevents a second add while the listing lags, and duplicates stay rejected', async () => {
+test('the Issue-side Project view prevents a second add while the listing is stale, and duplicates stay rejected', async () => {
   let adds = 0;
-  const projects = [
-    project(),
-    project(),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-    project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
-  ];
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects,
-    issueSide: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+    sides: [
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
+    ],
     onAdd: () => { adds += 1; },
   })));
   assert.equal(result.action, 'complete');
@@ -833,42 +889,52 @@ test('the Issue-side Project view prevents a second add while the listing lags, 
   assert.ok(result.applied.includes('project-membership:already-present'));
 
   const duplicate = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects: [project()],
-    issueSide: [
+    sides: [[
       { id: 'A', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null },
       { id: 'B', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null },
-    ],
+    ]],
     onAdd: () => { adds += 1; },
   })));
   assert.equal(duplicate.action, 'incomplete');
-  assert.match(duplicate.blockers.join(' '), /duplicate membership \(2 items on the Issue\)/u);
+  assert.match(duplicate.blockers.join(' '), /duplicate membership \(2 items/u);
+  assert.equal(adds, 0);
+
+  // A duplicate that appears between the plan and the reconcile read is still refused before any add.
+  const late = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
+    sides: [[], [
+      { id: 'A', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null },
+      { id: 'B', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null },
+    ]],
+    onAdd: () => { adds += 1; },
+  })));
+  assert.match(late.blockers.join(' '), /duplicate membership \(2 items on the Issue\)/u);
   assert.equal(adds, 0);
 });
 
 test('membership wait is a time budget: reads stop when the next delay would exceed it, and succeed within it', async () => {
   let clock = 0;
   let reads = 0;
-  const projects = [project()];
   const counting = pendingOverrides({
-    projects,
+    sides: [[]],
     now: () => { clock += 30000; return clock; },
     extra: { projectMembershipReadBudgetMs: 240000, projectMembershipReadAttempts: 1000 },
   });
-  const originalRead = counting.readProjectSnapshot;
-  counting.readProjectSnapshot = async (...args) => { reads += 1; return originalRead(...args); };
+  const originalRead = counting.readIssueProjectItems;
+  counting.readIssueProjectItems = async (...args) => { reads += 1; return originalRead(...args); };
   const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, counting));
   assert.equal(result.action, 'pending-readback');
-  // 1 initial read, then one read per loop iteration; now() advances 30 s per call (startedAt, then
-  // one check per iteration), so the 8th iteration sees 242 s > 240 s and stops: 1 + 8 reads.
-  assert.equal(reads, 9);
+  // 2 initial Issue-side reads (plan, reconcile), then one read per loop iteration; now() advances 30 s
+  // per call (startedAt, then one check per iteration), so the 8th iteration sees 242 s > 240 s and stops: 2 + 8 reads.
+  assert.equal(reads, 10);
 
   let fixedClock = 0;
   const within = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects: [
-      project(),
-      ...Array.from({ length: 20 }, () => project()),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
+    sides: [
+      [],
+      [],
+      ...Array.from({ length: 20 }, () => []),
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
     ],
     now: () => { fixedClock += 5000; return fixedClock; },
   })));
@@ -878,10 +944,11 @@ test('membership wait is a time budget: reads stop when the next delay would exc
 test('Status is set on the known item id right after the add; a lagging Status read-back is pending, not BLOCKED', async () => {
   const statusCalls = [];
   const complete = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects: [
-      project(),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }] }),
+    sides: [
+      [],
+      [],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog' }],
     ],
     extra: { initializeProjectStatus: async (_client, _config, _project, itemId) => { statusCalls.push(itemId); } },
   })));
@@ -889,9 +956,10 @@ test('Status is set on the known item id right after the add; a lagging Status r
   assert.deepEqual(statusCalls, ['ITEM'], 'exactly one Status write, on the id returned by the add');
 
   const lagging = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects: [
-      project(),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
+    sides: [
+      [],
+      [],
+      [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }],
     ],
     extra: { projectStatusReadAttempts: 2 },
   })));
@@ -899,25 +967,84 @@ test('Status is set on the known item id right after the add; a lagging Status r
   assert.equal(lagging.pending.code, 'PROJECT_STATUS_READBACK_PENDING');
   assert.deepEqual(lagging.blockers, []);
 
-  // without a prior Status write of ours a missing Status is still a blocker
+  // a human Status visible on the Issue side is never overwritten, and a stale listing no longer delays completion
   let writes = 0;
   const notOurs = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
-    projects: [
-      project(),
-      project({ items: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: null }] }),
-    ],
-    issueSide: [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }],
+    sides: [[{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo' }]],
     extra: { initializeProjectStatus: async () => { writes += 1; }, projectStatusReadAttempts: 1 },
   })));
   assert.equal(writes, 0, 'Issue side shows a human Status: nothing is initialised');
-  assert.equal(notOurs.action, 'pending-readback', 'a listing that lags on a human Status is retried, never overwritten');
-  assert.equal(notOurs.pending.code, 'PROJECT_STATUS_READBACK_PENDING');
+  assert.equal(notOurs.action, 'complete');
+  assert.equal(notOurs.pending, undefined);
+  assert.equal(notOurs.receipt.project.status, 'Todo');
+});
+
+// ---- Archived and unreadable Issue-side items (.github#328) ----
+
+test('archived plus live Issue-side items: the live item is the membership, nothing is added', async () => {
+  let adds = 0;
+  const statusCalls = [];
+  const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
+    sides: [[
+      { id: 'OLD', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Done', archived: true },
+      { id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog', archived: false },
+    ]],
+    onAdd: () => { adds += 1; },
+    extra: { initializeProjectStatus: async (_c, _cfg, _p, itemId, value) => { statusCalls.push({ itemId, value }); } },
+  })));
+  assert.equal(result.action, 'complete');
+  assert.equal(adds, 0);
+  assert.deepEqual(statusCalls, []);
+  assert.equal(result.receipt.status, 'INTAKE_COMPLETE');
+  assert.deepEqual(result.receipt.project, { number: 5, itemId: 'ITEM', membershipCount: 1, status: 'Backlog' });
+});
+
+test('archived-only Issue-side item: BLOCKED with a clear reason, never re-added or left at count 0 silently', async () => {
+  const archived = [{ id: 'OLD', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Todo', archived: true }];
+  for (const sides of [[archived], [[], archived]]) { // archived at plan time, or archived between plan and reconcile
+    let adds = 0;
+    let statusWrites = 0;
+    const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
+      sides,
+      onAdd: () => { adds += 1; },
+      extra: { initializeProjectStatus: async () => { statusWrites += 1; } },
+    })));
+    assert.equal(result.action, 'incomplete');
+    assert.equal(adds, 0);
+    assert.equal(statusWrites, 0);
+    assert.match(result.blockers.join('\n'), /item of ChipIn-one\/chipin-frontend#999 is archived \(1 archived, none live\); unarchive it manually/);
+    assert.notEqual(result.receipt?.status, 'INTAKE_COMPLETE');
+  }
+});
+
+test('unreadable Issue-side items block before any Project write', async () => {
+  const cases = [
+    async () => { throw new Error('Issue projectItems API 502'); },
+    async () => [{ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status: 'Backlog', archived: null }],
+    async () => null,
+  ];
+  for (const readIssueProjectItems of cases) {
+    let projectWrites = 0;
+    const result = await withoutExitLeak(() => run(argsFor(), { CHIPIN_ISSUE_WRITE: '1' }, pendingOverrides({
+      onAdd: () => { projectWrites += 1; },
+      extra: { readIssueProjectItems, initializeProjectStatus: async () => { projectWrites += 1; } },
+    })));
+    assert.equal(result.action, 'incomplete');
+    assert.equal(projectWrites, 0);
+    assert.match(result.blockers.join('\n'), /Issue-side items unreadable|membership is unreadable/);
+    assert.equal(result.blockers.filter((blocker) => /unreadable/.test(blocker)).length, 1, 'one blocker per unreadable Issue-side read');
+  }
+  // A failed read is reported once, with its own cause (not also as a non-array result).
+  const failed = await withoutExitLeak(() => run(['plan', ...argsFor().slice(1)], {}, pendingOverrides({
+    extra: { readIssueProjectItems: async () => { throw new Error('Issue projectItems API 502'); } },
+  })));
+  assert.deepEqual(failed.blockers, ['Project #5 Issue-side items unreadable: Issue projectItems API 502; refusing Project writes.']);
 });
 
 // ---- --status Backlog|Todo on create (.github#218) ----
 
-function createRun({ status = undefined, projects, issueSide = [], statusCalls, extra = {}, state = null } = {}) {
-  let projectReads = 0;
+// `sides`: Issue-side reads in order; the organization listing stays stale (never shows the Issue).
+function createRun({ status = undefined, sides = [[]], statusCalls, extra = {}, state = null } = {}) {
   let issueReads = 0;
   return withoutExitLeak(() => run([
     ...argsFor('create', 'ChipIn-one/chipin-frontend'),
@@ -933,8 +1060,8 @@ function createRun({ status = undefined, projects, issueSide = [], statusCalls, 
     writeCreateState: async () => {},
     createIssue: async () => ({ number: 999, html_url: 'https://github.com/ChipIn-one/chipin-frontend/issues/999' }),
     readIssueSnapshot: async () => { issueReads += 1; return fullIssue(); },
-    readProjectSnapshot: async () => projects[Math.min(projectReads++, projects.length - 1)],
-    readIssueProjectItems: async () => issueSide,
+    readProjectSnapshot: async () => project(),
+    readIssueProjectItems: issueSideSequence(sides),
     addProjectMembership: async () => 'ITEM',
     initializeProjectStatus: async (_client, _config, _project, itemId, value) => { statusCalls.push({ itemId, value }); },
     projectMembershipReadDelayMs: 0,
@@ -944,11 +1071,11 @@ function createRun({ status = undefined, projects, issueSide = [], statusCalls, 
   }));
 }
 
-const item = (status) => ({ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status });
+const item = (status) => ({ id: 'ITEM', repository: 'ChipIn-one/chipin-frontend', number: 999, status, archived: false });
 
 test('create without --status keeps the Backlog default', async () => {
   const statusCalls = [];
-  const result = await createRun({ statusCalls, projects: [project(), project({ items: [item('Backlog')] })] });
+  const result = await createRun({ statusCalls, sides: [[], [], [item('Backlog')]] });
   assert.equal(result.action, 'complete');
   assert.deepEqual(statusCalls, [{ itemId: 'ITEM', value: 'Backlog' }]);
   assert.equal(result.initialStatus, 'Backlog');
@@ -958,8 +1085,7 @@ test('create without --status keeps the Backlog default', async () => {
 test('create --status Todo never overwrites a Status already visible on the item', async () => {
   const statusCalls = [];
   const result = await createRun({
-    status: 'Todo', statusCalls, issueSide: [item('In Progress')],
-    projects: [project(), project({ items: [item('In Progress')] })],
+    status: 'Todo', statusCalls, sides: [[item('In Progress')]],
   });
   assert.equal(result.action, 'complete');
   assert.deepEqual(statusCalls, []);
@@ -971,7 +1097,7 @@ test('create --status Todo never overwrites a Status already visible on the item
 
 test('create --status Todo blocks when the written Status reads back as something else', async () => {
   const statusCalls = [];
-  const result = await createRun({ status: 'Todo', statusCalls, projects: [project(), project({ items: [item('Backlog')] })] });
+  const result = await createRun({ status: 'Todo', statusCalls, sides: [[], [], [item('Backlog')]] });
   assert.equal(result.action, 'incomplete');
   assert.deepEqual(statusCalls, [{ itemId: 'ITEM', value: 'Todo' }]);
   assert.match(result.blockers.join('\n'), /Project Status is Backlog after the Todo write; the Todo was not confirmed/);
@@ -980,7 +1106,7 @@ test('create --status Todo blocks when the written Status reads back as somethin
 
 test('--status accepts only Backlog or Todo and only with create', async () => {
   for (const value of ['In Progress', 'Awaiting release', 'Done', 'todo', '']) {
-    await assert.rejects(createRun({ status: value, statusCalls: [], projects: [project()] }), /Unsupported --status|Missing|expected one of/);
+    await assert.rejects(createRun({ status: value, statusCalls: [] }), /Unsupported --status|Missing|expected one of/);
   }
   await assert.rejects(withoutExitLeak(() => run([...argsFor(), '--status', 'Todo'], { CHIPIN_ISSUE_WRITE: '1' }, { config })),
     /--status is supported only with create/);
@@ -989,7 +1115,7 @@ test('--status accepts only Backlog or Todo and only with create', async () => {
 test('create retry with a different --status than the checkpoint fails closed', async () => {
   const statusCalls = [];
   const result = await createRun({
-    status: 'Todo', statusCalls, projects: [project({ items: [item('Backlog')] })],
+    status: 'Todo', statusCalls, sides: [[item('Backlog')]],
     state: { issueRef: 'ChipIn-one/chipin-frontend#999', classification, title: 'Approved plan sub-task', initialStatus: 'Backlog' },
   });
   assert.equal(result.action, 'incomplete');
@@ -1008,10 +1134,10 @@ test('plan create reports the requested initial Status', async () => {
 
 test('a legacy create checkpoint without initialStatus resumes only as Backlog', async () => {
   const legacy = { issueRef: 'ChipIn-one/chipin-frontend#999', classification, title: 'Approved plan sub-task' };
-  const todo = await createRun({ status: 'Todo', statusCalls: [], projects: [project({ items: [item('Backlog')] })], state: legacy });
+  const todo = await createRun({ status: 'Todo', statusCalls: [], sides: [[item('Backlog')]], state: legacy });
   assert.equal(todo.action, 'incomplete');
   assert.match(todo.blockers.join('\n'), /State initial Status differs from this retry/);
-  const backlog = await createRun({ statusCalls: [], projects: [project({ items: [item('Backlog')] })], state: legacy });
+  const backlog = await createRun({ statusCalls: [], sides: [[item('Backlog')]], state: legacy });
   assert.equal(backlog.action, 'complete');
   assert.ok(backlog.applied.includes('resume-existing-issue'));
   assert.equal(backlog.initialStatusApplied, false);
@@ -1024,9 +1150,11 @@ const TODO_STATE = { issueRef: 'ChipIn-one/chipin-frontend#999', classification,
 
 // A fake Project board with a clock: sleep() advances it, the built-in workflow sets Backlog when the clock reaches
 // `builtinAt` (ms after the add, null = never) and overwrites whatever Status is there, like the real one.
-function board({ builtinAt = null, humanStatus = null, added = false, status = null, updatedAt = null, listingLagReads = 0 } = {}) {
+// Membership and Status are served by the Issue side (`issueLagReads` reads after the add still show nothing);
+// the organization listing is stale and never shows the item (.github#328).
+function board({ builtinAt = null, humanStatus = null, added = false, status = null, updatedAt = null, issueLagReads = 0 } = {}) {
   const b = {
-    clock: T0, addedAt: added ? T0 : null, status, updatedAt, writes: [], adds: 0, lag: listingLagReads,
+    clock: T0, addedAt: added ? T0 : null, status, updatedAt, writes: [], adds: 0, lag: issueLagReads,
     tick() {
       if (b.addedAt !== null && builtinAt !== null && b.builtinFired !== true && b.clock >= b.addedAt + builtinAt) {
         b.builtinFired = true; b.status = 'Backlog'; b.updatedAt = new Date(b.clock).toISOString();
@@ -1040,13 +1168,13 @@ function board({ builtinAt = null, humanStatus = null, added = false, status = n
         if (humanStatus) { b.status = humanStatus; b.updatedAt = new Date(b.clock).toISOString(); }
         return 'ITEM';
       },
-      readProjectSnapshot: async () => {
+      readProjectSnapshot: async () => project(),
+      readIssueProjectItems: async () => {
         b.tick();
-        if (b.addedAt === null) return project();
-        if (b.lag > 0) { b.lag -= 1; return project(); }
-        return project({ items: [{ ...item(b.status), statusUpdatedAt: b.updatedAt }] });
+        if (b.addedAt === null) return [];
+        if (b.lag > 0) { b.lag -= 1; return []; }
+        return [item(b.status)];
       },
-      readIssueProjectItems: async () => (b.addedAt === null ? [] : [item(b.status)]),
       initializeProjectStatus: async (_c, _cfg, _p, itemId, value) => {
         b.writes.push({ itemId, value }); b.status = value; b.updatedAt = new Date(b.clock).toISOString();
       },
@@ -1057,7 +1185,7 @@ function board({ builtinAt = null, humanStatus = null, added = false, status = n
 
 function todoRun(b, { state = null, extra = {}, checkpoints = [] } = {}) {
   return createRun({
-    status: 'Todo', statusCalls: [], projects: [project()], state,
+    status: 'Todo', statusCalls: [], state,
     extra: { projectMembershipReadDelayMs: 2000, ...b.overrides, writeCreateState: async (_path, value) => { checkpoints.push(value); }, ...extra },
   });
 }
@@ -1100,7 +1228,7 @@ test('Todo, built-in Backlog lands after the direct write (inside the settle): B
 });
 
 test('Todo, resume after pending-readback still overrides the item this create added', async () => {
-  const b = board({ builtinAt: 1000, listingLagReads: 200 });
+  const b = board({ builtinAt: 1000, issueLagReads: 200 });
   const checkpoints = [];
   const first = await todoRun(b, { checkpoints, extra: { projectMembershipReadAttempts: 3 } });
   assert.equal(first.action, 'pending-readback');
@@ -1168,7 +1296,7 @@ test('Todo with an old checkpoint (no addedItemId) never overrides a Backlog', a
 
 test('Backlog requested is unchanged by the Todo override logic', async () => {
   const b = board({ builtinAt: 4000 });
-  const result = await createRun({ statusCalls: [], projects: [project()], extra: { ...b.overrides } });
+  const result = await createRun({ statusCalls: [], extra: { ...b.overrides } });
   assert.equal(result.action, 'complete');
   assert.deepEqual(b.writes, [{ itemId: 'ITEM', value: 'Backlog' }]);
   assert.equal(result.receipt.project.status, 'Backlog');
@@ -1181,7 +1309,7 @@ test('a checkpoint that cannot record the added item blocks instead of silently 
   assert.match(result.blockers.join('\n'), /Create checkpoint could not record the added Project item ITEM: disk full/);
 });
 
-test('Todo, resume with todoWritten and a listing that still shows no Status is pending again, not an error', async () => {
+test('Todo, resume with todoWritten and an Issue side that still shows no Status is pending again, not an error', async () => {
   const b = board({ added: true });
   const result = await todoRun(b, { state: { ...TODO_STATE, addedItemId: 'ITEM', todoWritten: true } });
   assert.equal(result.action, 'pending-readback');
@@ -1190,7 +1318,7 @@ test('Todo, resume with todoWritten and a listing that still shows no Status is 
   assert.deepEqual(b.writes, []);
 });
 
-test('Todo override written but the listing keeps showing Backlog: BLOCKED with an accurate note', async () => {
+test('Todo override written but the Issue side keeps showing Backlog: BLOCKED with an accurate note', async () => {
   const b = board({ builtinAt: 4000 });
   const result = await todoRun(b, { extra: { initializeProjectStatus: async (_c, _cfg, _p, itemId, value) => { b.writes.push({ itemId, value }); } } });
   assert.equal(result.action, 'incomplete');
@@ -1230,21 +1358,22 @@ test('kill between the add and the id checkpoint: resume adopts the single item 
   assert.equal(b.adds, 0);
 });
 
-test('kill between the add and the id checkpoint with a lagging listing: Issue-side item is adopted', async () => {
-  const b = board({ added: true, status: 'Backlog', updatedAt: new Date(T0).toISOString(), listingLagReads: 1 });
+test('kill between the add and the id checkpoint, item not yet on the Issue side at plan time: it is adopted, not re-added', async () => {
+  const b = board({ added: true, status: 'Backlog', updatedAt: new Date(T0).toISOString(), issueLagReads: 1 });
   const result = await todoRun(b, { state: { ...TODO_STATE, addRequestedAt: new Date(T0).toISOString() } });
   assert.equal(result.action, 'complete');
   assert.deepEqual(b.writes, [{ itemId: 'ITEM', value: 'Todo' }]);
   assert.ok(result.applied.includes('project-membership:already-present'));
+  assert.equal(b.adds, 0);
 });
 
-test('an item briefly missing from the listing during the Status wait is tolerated', async () => {
+test('an item briefly missing from the Issue side during the Status wait is tolerated', async () => {
   const b = board({ builtinAt: 6000 });
-  const real = b.overrides.readProjectSnapshot;
+  const real = b.overrides.readIssueProjectItems;
   let reads = 0;
-  const result = await todoRun(b, { extra: { readProjectSnapshot: async () => {
-    const snapshot = await real();
-    return b.addedAt !== null && ++reads === 3 ? project() : snapshot;
+  const result = await todoRun(b, { extra: { readIssueProjectItems: async () => {
+    const rows = await real();
+    return b.addedAt !== null && ++reads === 3 ? [] : rows;
   } } });
   assert.equal(result.action, 'complete');
   assert.deepEqual(b.writes, [{ itemId: 'ITEM', value: 'Todo' }]);
@@ -1253,11 +1382,11 @@ test('an item briefly missing from the listing during the Status wait is tolerat
 
 test('an item still missing at the end of the Status wait is pending, not a hard failure', async () => {
   const b = board();
-  const real = b.overrides.readProjectSnapshot;
+  const real = b.overrides.readIssueProjectItems;
   let reads = 0;
-  const result = await todoRun(b, { extra: { readProjectSnapshot: async () => {
-    const snapshot = await real();
-    return b.addedAt !== null && ++reads >= 2 ? project() : snapshot;
+  const result = await todoRun(b, { extra: { readIssueProjectItems: async () => {
+    const rows = await real();
+    return b.addedAt !== null && ++reads >= 2 ? [] : rows;
   } } });
   assert.equal(result.action, 'pending-readback');
   assert.deepEqual(b.writes, []);

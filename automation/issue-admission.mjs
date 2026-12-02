@@ -110,17 +110,12 @@ export function verifyAdmission({ config, repository, number, selectedOwner = nu
   // Membership and Status come from the Issue-side projectItems read (`issueItems`, .github#326):
   // the organization Project items listing can omit items added hours earlier while reporting
   // itself complete. Archived items never count. A missing or non-array `issueItems` fails closed
-  // (count 0). Only the intake writer read-back (verifyFinalState) passes
-  // `membershipSource: 'listing'` and keeps counting `project.items`, as before.
-  let items;
-  if (membershipSource === 'listing') {
-    items = (project?.items ?? []).filter(row => row.repository === repository && row.number === number);
-  } else {
-    if (membershipSource !== 'issue') blockers.push('Unsupported Project #5 membership source.');
-    const rows = membershipSource === 'issue' && Array.isArray(issueItems) ? issueItems : [];
-    if (rows.some(row => typeof row?.archived !== 'boolean')) blockers.push('Project #5 Issue-side item archived state unreadable.');
-    items = rows.filter(row => row?.archived === false && row.repository === repository && row.number === number);
-  }
+  // (count 0). The intake writer read-back (verifyFinalState) uses the same source (.github#328);
+  // `project.items` is never counted, and any other `membershipSource` blocks.
+  if (membershipSource !== 'issue') blockers.push('Unsupported Project #5 membership source.');
+  const rows = membershipSource === 'issue' && Array.isArray(issueItems) ? issueItems : [];
+  if (rows.some(row => typeof row?.archived !== 'boolean')) blockers.push('Project #5 Issue-side item archived state unreadable.');
+  const items = rows.filter(row => row?.archived === false && row.repository === repository && row.number === number);
   if (items.length !== 1) blockers.push('Project #5 membership count ' + items.length + ', expected one.');
   const status = items.length === 1 ? items[0].status : null;
   if (!config.project.statusValues.includes(status)) blockers.push('Project #5 Status missing or unsupported.');
