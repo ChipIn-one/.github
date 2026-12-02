@@ -274,7 +274,7 @@ test('readIssueSnapshot: transient blocker Project read failures are rethrown, n
   }
   // Through readAdmission the rethrow is the existing fail-closed, retried "Native Issue unreadable" path.
   const result = await readAdmission({ client: snapshotClient({ blockedBy: rest, graphql: () => { throw transportError; } }), config, repository: FE, number: 493,
-    overrides: { readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot() } });
+    overrides: { readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot(), readIssueProjectItems: issueSideItems } });
   assert.equal(result.receipt.status, 'BLOCKED');
   assert.ok(result.blockers.includes('Native Issue unreadable: TRANSPORT_ERROR'));
   assert.ok(!result.blockers.some(line => line.startsWith(BLOCKED_BY_DEPENDENCY)));
@@ -323,7 +323,7 @@ test('readIssueSnapshot: denied, malformed or mismatched blocker Project reads m
 test('readAdmission forwards config Project number/organization to readIssueSnapshot', async () => {
   const seen = [];
   await readAdmission({ client: {}, config: { ...config, organization: 'Org-X', project: { ...config.project, number: 9 } }, repository: FE, number: 71,
-    overrides: { readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot(),
+    overrides: { readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot(), readIssueProjectItems: issueSideItems,
       readIssueSnapshot: async (...args) => { seen.push(args.slice(1)); return snapshotWith([]); } } });
   assert.ok(seen.length >= 1);
   for (const args of seen) assert.deepEqual(args, [FE, 71, { projectNumber: 9, organization: 'Org-X' }]);
@@ -368,8 +368,11 @@ const projectSnapshot = () => ({
     { name: 'Status', isIssueField: false, options: config.project.statusValues.map(name => ({ name })) }],
   items: [{ id: 'I', repository: FE, number: 71, status: 'Todo' }],
 });
+// readAdmission takes membership/Status from the Issue-side read (.github#326).
+const issueSideItems = async () => [{ id: 'I', repository: FE, number: 71, status: 'Todo', archived: false }];
 const admit = blockedBy => readAdmission({ client: {}, config, repository: FE, number: 71, selectedOwner: null, overrides: {
-  readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot(), readIssueSnapshot: async () => snapshotWith(blockedBy) } });
+  readOrgSchema: async () => [], readProjectSnapshot: async () => projectSnapshot(), readIssueProjectItems: issueSideItems,
+  readIssueSnapshot: async () => snapshotWith(blockedBy) } });
 
 test('admission fails with BLOCKED_BY_DEPENDENCY while a blocker is open and passes once it is closed', async () => {
   const blocked = await admit([{ repository: BE, number: 143, state: 'open' }]);
