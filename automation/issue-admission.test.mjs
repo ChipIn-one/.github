@@ -39,8 +39,14 @@ function project(repo = FE, status = 'Backlog', times = 1) {
     items: Array.from({ length: times }, (_, i) => ({ id: 'ITEM_' + i, repository: repo, number: 71, status })),
   };
 }
+// Issue-side Project items as readIssueProjectItems returns them (admission authority, .github#326).
+function issueSide(repo = FE, status = 'Backlog', times = 1, archived = false) {
+  return Array.from({ length: times }, (_, i) => ({ id: 'ITEM_' + i, repository: repo, number: 71, status, archived }));
+}
 function check(repo = FE, snap = snapshot(repo), proj = project(repo), selectedOwner = null, more = {}) {
-  return verifyAdmission({ config, repository: repo, number: 71, snapshot: snap, project: proj, selectedOwner, ...more });
+  // Issue-side items mirror the fixture listing here; the listing itself is no longer the authority.
+  const issueItems = (proj?.items ?? []).map(item => ({ ...item, archived: false }));
+  return verifyAdmission({ config, repository: repo, number: 71, snapshot: snap, project: proj, issueItems, selectedOwner, ...more });
 }
 test('FE and BE positive exact owner admission and versioned receipt', () => {
   for (const [repo, owner] of [[FE, 'syllik'], [BE, 'olegbal']]) {
@@ -143,6 +149,7 @@ test('fresh reader blocks an Issue changed between API reads', async () => {
   const output = await readAdmission({ client: {}, config, repository: FE, number: 71, overrides: {
     readOrgSchema: async () => [],
     readProjectSnapshot: async () => project(),
+    readIssueProjectItems: async () => issueSide(),
     readIssueSnapshot: async () => {
       calls++;
       if (calls === 1) return first;
@@ -174,7 +181,13 @@ test('full final read-back rejects Issue Fields, Project Status and native relat
     {
       name: 'Project Status changed without Issue updated_at changing',
       lateIssue: baseline,
-      lateProject: project(FE, 'Todo'),
+      lateProject: project(),
+      lateItems: issueSide(FE, 'Todo'),
+    },
+    {
+      name: 'Project id changed',
+      lateIssue: baseline,
+      lateProject: { ...project(), id: 'OTHER_PROJECT' },
     },
     {
       name: 'native dependency changed without Issue updated_at changing',
@@ -187,21 +200,25 @@ test('full final read-back rejects Issue Fields, Project Status and native relat
     {
       name: 'Project membership became ambiguous',
       lateIssue: baseline,
-      lateProject: project(FE, 'Backlog', 2),
+      lateProject: project(),
+      lateItems: issueSide(FE, 'Backlog', 2),
     },
   ];
-  for (const { name, lateIssue, lateProject } of cases) {
+  for (const { name, lateIssue, lateProject, lateItems = issueSide() } of cases) {
     let issueReads = 0;
     let projectReads = 0;
+    let itemReads = 0;
     const result = await readAdmission({
       client: {}, config, repository: FE, number: 71, overrides: {
         readOrgSchema: async () => [],
         readIssueSnapshot: async () => (++issueReads === 1 ? baseline : lateIssue),
         readProjectSnapshot: async () => (++projectReads === 1 ? project() : lateProject),
+        readIssueProjectItems: async () => (++itemReads === 1 ? issueSide() : lateItems),
       },
     });
     assert.equal(issueReads, 2, name + ': native Issue must be read twice');
     assert.equal(projectReads, 2, name + ': Project must be read twice');
+    assert.equal(itemReads, 2, name + ': Issue-side Project items must be read twice');
     assert.equal(result.receipt.status, 'BLOCKED', name);
     assert.match(result.blockers.join('\n'), /STALE/, name);
   }
@@ -213,6 +230,7 @@ test('second Project read failures cannot reuse an earlier positive snapshot', a
     client: {}, config, repository: FE, number: 71, overrides: {
       readOrgSchema: async () => [],
       readIssueSnapshot: async () => snapshot(),
+      readIssueProjectItems: async () => issueSide(),
       readProjectSnapshot: async () => {
         if (++projectReads === 2) throw new Error('Project permission revoked');
         return project();
@@ -222,4 +240,138 @@ test('second Project read failures cannot reuse an earlier positive snapshot', a
   assert.equal(projectReads, 2);
   assert.equal(result.receipt.status, 'BLOCKED');
   assert.match(result.blockers.join('\n'), /Second canonical read-back failed: Project permission revoked/);
+});
+
+// --- Project #5 membership from the Issue side (.github#326) -----------------------------------
+// The organization Project items listing was observed to omit every item added after a point in
+// time for 19+ hours while reporting a complete totalCount; admission must not depend on it.
+const ORG = { __typename: 'Organization', login: 'ChipIn-one' };
+const node = (id, status, { archived = false, owner = ORG, projectNumber = 5 } = {}) =>
+  ({ id, isArchived: archived, project: { number: projectNumber, owner }, fieldValueByName: status ? { __typename: 'ProjectV2ItemFieldSingleSelectValue', name: status } : null });
+const graphqlItems = (...nodes) => ({ graphql: async (query, variables) => {
+  assert.match(query, /MetadataIssueProjectItems/);
+  assert.deepEqual(variables, { owner: 'ChipIn-one', repo: 'chipin-frontend', number: 71 });
+  return { repository: { issue: { number: 71, projectItems: { totalCount: nodes.length, nodes } } } };
+} });
+function admitWith({ client = {}, items, listing = project(FE, 'Backlog', 0) } = {}) {
+  const snap = snapshot();
+  return readAdmission({ client, config, repository: FE, number: 71, overrides: {
+    readOrgSchema: async () => [],
+    readIssueSnapshot: async () => snap,
+    readProjectSnapshot: async () => listing,
+    ...(items ? { readIssueProjectItems: items } : {}),
+  } });
+}
+
+test('stale org listing without the Issue: Issue-side Todo item admits', async () => {
+  let seen;
+  const result = await admitWith({ items: async (...args) => { seen = args.slice(1); return issueSide(FE, 'Todo'); } });
+  assert.deepEqual(seen, [FE, 71, 5, 'ChipIn-one']);
+  assert.deepEqual(result.blockers, []);
+  assert.equal(result.receipt.status, 'INTAKE_COMPLETE');
+  assert.deepEqual(result.receipt.project, { number: 5, itemId: 'ITEM_0', membershipCount: 1, status: 'Todo' });
+  // Same through the real Issue-side reader.
+  const real = await admitWith({ client: graphqlItems(node('PVTI_NEW', 'Todo')) });
+  assert.deepEqual(real.blockers, []);
+  assert.equal(real.receipt.project.itemId, 'PVTI_NEW');
+});
+
+test('org listing membership alone never admits: Issue-side read is the authority', async () => {
+  const result = await admitWith({ items: async () => [], listing: project(FE, 'Todo', 1) });
+  assert.equal(result.receipt.status, 'BLOCKED');
+  assert.ok(result.blockers.includes('Project #5 membership count 0, expected one.'));
+  assert.ok(result.blockers.includes('Project #5 Status missing or unsupported.'));
+});
+
+test('archived-only Issue-side items do not count', async () => {
+  const result = await admitWith({ client: graphqlItems(node('PVTI_OLD', 'Todo', { archived: true })) });
+  assert.equal(result.receipt.status, 'BLOCKED');
+  assert.ok(result.blockers.includes('Project #5 membership count 0, expected one.'));
+  assert.ok(result.blockers.includes('Project #5 Status missing or unsupported.'));
+  // One archived plus one live item is exactly one membership.
+  const mixed = await admitWith({ client: graphqlItems(node('PVTI_OLD', 'Done', { archived: true }), node('PVTI_NEW', 'Todo')) });
+  assert.deepEqual(mixed.blockers, []);
+  assert.equal(mixed.receipt.project.itemId, 'PVTI_NEW');
+  // An item without a boolean archived state fails closed.
+  const unknown = await admitWith({ items: async () => [{ id: 'X', repository: FE, number: 71, status: 'Todo', archived: null }] });
+  assert.equal(unknown.receipt.status, 'BLOCKED');
+  assert.ok(unknown.blockers.includes('Project #5 Issue-side item archived state unreadable.'));
+});
+
+test('two live Issue-side items block', async () => {
+  const result = await admitWith({ client: graphqlItems(node('PVTI_A', 'Todo'), node('PVTI_B', 'Todo')) });
+  assert.equal(result.receipt.status, 'BLOCKED');
+  assert.ok(result.blockers.includes('Project #5 membership count 2, expected one.'));
+  assert.ok(result.blockers.includes('Project #5 Status missing or unsupported.'));
+});
+
+test("another owner's Project #5 is ignored", async () => {
+  const user = { __typename: 'User', login: 'ChipIn-one' };
+  const otherOrg = { __typename: 'Organization', login: 'other-org' };
+  const ok = await admitWith({ client: graphqlItems(node('PVTI_USER', 'Done', { owner: user }), node('PVTI_OTHER', 'Done', { owner: otherOrg }), node('PVTI_ORG', 'Todo')) });
+  assert.deepEqual(ok.blockers, []);
+  assert.equal(ok.receipt.project.itemId, 'PVTI_ORG');
+  const onlyOther = await admitWith({ client: graphqlItems(node('PVTI_USER', 'Todo', { owner: user }), node('PVTI_OTHER', 'Todo', { owner: otherOrg })) });
+  assert.ok(onlyOther.blockers.includes('Project #5 membership count 0, expected one.'));
+});
+
+test('unreadable or incomplete Issue-side read blocks', async () => {
+  const thrown = await admitWith({ items: async () => { throw new Error('boom'); } });
+  assert.equal(thrown.receipt.status, 'BLOCKED');
+  assert.ok(thrown.blockers.includes('Project #5 Issue-side items unreadable: boom'));
+  assert.ok(thrown.blockers.includes('Project #5 membership count 0, expected one.'));
+  const incomplete = await admitWith({ client: { graphql: async () => ({ repository: { issue: { number: 71, projectItems: { totalCount: 3, nodes: [node('PVTI_NEW', 'Todo')] } } } }) } });
+  assert.equal(incomplete.receipt.status, 'BLOCKED');
+  assert.match(incomplete.blockers.join('\n'), /Project #5 Issue-side items unreadable: .*incomplete: read 1 of 3/);
+  const ownerless = await admitWith({ client: graphqlItems(node('PVTI_X', 'Todo', { owner: null })) });
+  assert.match(ownerless.blockers.join('\n'), /Project #5 Issue-side items unreadable: .*owner is unreadable/);
+});
+
+test('second read-back: Issue-side Status drift is STALE, Issue-side read failure blocks', async () => {
+  let reads = 0;
+  const drift = await admitWith({ items: async () => issueSide(FE, ++reads === 1 ? 'Todo' : 'In Progress') });
+  assert.equal(reads, 2);
+  assert.equal(drift.receipt.status, 'BLOCKED');
+  assert.match(drift.blockers.join('\n'), /STALE: canonical state changed during admission read-back: .*STALE: Issue\/metadata\/ownership\/Project revision changed/);
+  let fails = 0;
+  const failed = await admitWith({ items: async () => { if (++fails === 2) throw new Error('Issue-side gone'); return issueSide(FE, 'Todo'); } });
+  assert.equal(failed.receipt.status, 'BLOCKED');
+  assert.ok(failed.blockers.includes('Second canonical read-back failed: Issue-side gone'));
+});
+
+test('admission revision binds the Issue-side item id and Status', () => {
+  const snap = snapshot();
+  const revision = items => verifyAdmission({ config, repository: FE, number: 71, snapshot: snap, project: project(), issueItems: items }).receipt.revision;
+  const base = revision(issueSide(FE, 'Todo'));
+  assert.notEqual(base, revision(issueSide(FE, 'Backlog')));
+  assert.notEqual(base, revision([{ ...issueSide(FE, 'Todo')[0], id: 'OTHER_ITEM' }]));
+  assert.equal(base, revision(issueSide(FE, 'Todo')));
+});
+
+test('Issue-side reader resolving a non-array blocks, on the first read and on the second read-back', async () => {
+  const first = await admitWith({ items: async () => undefined });
+  assert.equal(first.receipt.status, 'BLOCKED');
+  assert.ok(first.blockers.includes('Project #5 Issue-side items unreadable: non-array result'));
+  assert.ok(first.blockers.includes('Project #5 membership count 0, expected one.'));
+  let reads = 0;
+  const second = await admitWith({ items: async () => (++reads === 1 ? issueSide(FE, 'Todo') : undefined) });
+  assert.equal(reads, 2);
+  assert.equal(second.receipt.status, 'BLOCKED');
+  assert.ok(second.blockers.includes('Second canonical read-back failed: non-array result'));
+  // verifyAdmission without Issue-side items never falls back to the listing.
+  const direct = verifyAdmission({ config, repository: FE, number: 71, snapshot: snapshot(), project: project(FE, 'Todo') });
+  assert.ok(direct.blockers.includes('Project #5 membership count 0, expected one.'));
+});
+
+test('listing and Issue side disagree: the Issue side wins', async () => {
+  const listing = project(FE, 'Backlog', 1); // item ITEM_0 / Backlog
+  const result = await admitWith({ listing, items: async () => [{ id: 'PVTI_ISSUE', repository: FE, number: 71, status: 'Todo', archived: false }] });
+  assert.deepEqual(result.blockers, []);
+  assert.deepEqual(result.receipt.project, { number: 5, itemId: 'PVTI_ISSUE', membershipCount: 1, status: 'Todo' });
+  const snap = snapshot();
+  const issueRevision = verifyAdmission({ config, repository: FE, number: 71, snapshot: snap, project: listing,
+    issueItems: [{ id: 'PVTI_ISSUE', repository: FE, number: 71, status: 'Todo', archived: false }] }).receipt.revision;
+  const listingLike = verifyAdmission({ config, repository: FE, number: 71, snapshot: snap, project: listing,
+    issueItems: [{ id: 'ITEM_0', repository: FE, number: 71, status: 'Backlog', archived: false }] }).receipt.revision;
+  assert.notEqual(issueRevision, listingLike);
 });
