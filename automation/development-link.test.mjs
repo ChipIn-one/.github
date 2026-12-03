@@ -657,9 +657,14 @@ function statusProject(status, { items = null } = {}) {
   };
 }
 
+// One Issue-side Project item as readIssueProjectItems returns it (live, in the configured Project).
+const issueItem = (status, { id = "ITEM_7", archived = false, projectId = "PROJECT" } = {}) =>
+  ({ id, repository: REPOSITORY, number: 7, status, archived, projectId });
+
 function statusClient({
   status = "Backlog",
   liveStatus = undefined,
+  liveArchived = false,
   readBack = "In Progress",
   prUser = "syllik",
   prState = "open",
@@ -712,9 +717,9 @@ function statusClient({
         if (written && readBackSequence) {
           const next = readBackSequence[Math.min(readBacks++, readBackSequence.length - 1)];
           if (next instanceof Error) throw next;
-          return { node: { __typename: "ProjectV2Item", id: variables.itemId, fieldValueByName: next === null ? null : { name: next } } };
+          return { node: { __typename: "ProjectV2Item", id: variables.itemId, isArchived: false, fieldValueByName: next === null ? null : { name: next } } };
         }
-        return { node: { __typename: "ProjectV2Item", id: variables.itemId, fieldValueByName: current === null ? null : { name: current } } };
+        return { node: { __typename: "ProjectV2Item", id: variables.itemId, ...(liveArchived === "missing" ? {} : { isArchived: liveArchived }), fieldValueByName: current === null ? null : { name: current } } };
       }
       if (query.includes("mutation SetDevelopmentLinkInProgress")) {
         if (mutationError) throw new Error(mutationError);
@@ -733,7 +738,7 @@ function writeStatus(client, { status = "Backlog", project = null, issueSide = n
   return setInProgressAfterLink(client, {
     repository: REPOSITORY, issueNumber: 7, pullRequestNumber: 10, config,
     readProject: async (...args) => { counts.snapshot += 1; return readProject ? readProject(...args) : project ?? statusProject(status); },
-    readIssueItems: readIssueItems ?? (async () => issueSide ?? [{ id: "ITEM_7", repository: REPOSITORY, number: 7, status }]),
+    readIssueItems: readIssueItems ?? (async () => issueSide ?? [issueItem(status)]),
     wait: async () => {},
   });
 }
@@ -796,6 +801,18 @@ test("Awaiting release race: the Status re-read returns Awaiting release, so not
   assert.equal(result.mutated, false);
   assert.equal(statusMutations(client).length, 0);
   assert.equal(inProgressOutcomeSeverity(result), "warning");
+});
+
+test("an item archived (or of unreadable archived state) at the mutation boundary blocks before the write", async () => {
+  for (const liveArchived of [true, null, "missing"]) {
+    const client = statusClient({ status: "Backlog", liveArchived });
+    await assert.rejects(writeStatus(client, { status: "Backlog" }),
+      (error) => error.code === "PROJECT_MEMBERSHIP" && error.mutated === false && /at the mutation boundary/.test(error.message), String(liveArchived));
+    assert.equal(statusMutations(client).length, 0, String(liveArchived));
+  }
+  const client = statusClient({ status: "Backlog" });
+  await writeStatus(client, { status: "Backlog" });
+  assert.match(client.calls.find(({ query }) => query?.includes("query DevelopmentLinkProjectItemStatus")).query, /isArchived/);
 });
 
 test("mutation boundary order: PR/Issue eligibility re-read, then Status re-read, then the write; field name is a variable", async () => {
@@ -913,11 +930,15 @@ test("In Progress writer fails closed on unreadable, missing, duplicate or diver
     [{ config: { project: { number: 5, statusField: "Status" } } }, "PROJECT_CONFIG"],
     [{ project: { ...statusProject("Backlog"), fields: [{ id: "STATUS_FIELD", name: "Status", isIssueField: false, options: [{ id: "OPT_Backlog", name: "Backlog" }] }] } }, "PROJECT_STATUS_FIELD"],
     [{ project: statusProject("Backlog", { items: [] }), issueSide: [] }, "PROJECT_MEMBERSHIP"],
-    [{ project: statusProject("Backlog", { items: [
-      { id: "ITEM_7", repository: REPOSITORY, number: 7, status: "Backlog" },
-      { id: "ITEM_8", repository: REPOSITORY, number: 7, status: "Backlog" },
-    ] }) }, "PROJECT_MEMBERSHIP"],
-    [{ issueSide: [{ id: "OTHER", repository: REPOSITORY, number: 7, status: "Backlog" }] }, "PROJECT_MEMBERSHIP"],
+    [{ issueSide: [issueItem("Backlog"), issueItem("Backlog", { id: "ITEM_8" })] }, "PROJECT_MEMBERSHIP"],
+    [{ issueSide: [issueItem("Backlog", { archived: true })] }, "PROJECT_MEMBERSHIP"],
+    [{ issueSide: [issueItem("Backlog", { archived: null })] }, "PROJECT_MEMBERSHIP"],
+    [{ issueSide: [issueItem("Done", { id: "OLD", archived: "false" }), issueItem("Backlog")] }, "PROJECT_MEMBERSHIP"],
+    [{ readIssueItems: async () => null }, "PROJECT_MEMBERSHIP"],
+    [{ readIssueItems: async () => { throw new Error("GraphQL -> 502: bad gateway"); } }, "PROJECT_UNREADABLE"],
+    [{ issueSide: [issueItem("Backlog", { projectId: "OTHER_PROJECT" })] }, "PROJECT_MEMBERSHIP"],
+    [{ issueSide: [issueItem("Backlog", { projectId: null })] }, "PROJECT_MEMBERSHIP"],
+    [{ project: { ...statusProject("Backlog"), id: null } }, "PROJECT_MEMBERSHIP"],
     [{ project: { ...statusProject("Backlog"), fields: [] } }, "PROJECT_STATUS_FIELD"],
   ];
   for (const [options, code] of cases) {
@@ -927,6 +948,34 @@ test("In Progress writer fails closed on unreadable, missing, duplicate or diver
   }
   assert.equal(inProgressOutcomeSeverity({ result: "blocked", code: "PROJECT_ACCESS" }), "error");
   assert.equal(inProgressOutcomeSeverity({ result: "blocked", code: "PROJECT_UNREADABLE" }), "warning");
+});
+
+// .github#328: the organization items listing stopped showing new items; membership comes from the Issue side only.
+test("stale Project listing without the Issue: the single live Issue-side item moves to In Progress", async () => {
+  const client = statusClient({ status: "Todo" });
+  const counts = {};
+  const result = await writeStatus(client, { status: "Todo", project: statusProject("Todo", { items: [] }), counts });
+  assert.equal(result.code, "in-progress-set");
+  assert.equal(result.itemId, "ITEM_7");
+  assert.equal(counts.snapshot, 1);
+  assert.equal(statusMutations(client).length, 1);
+  assert.equal(client.statusReads, 2, "the mutation-boundary re-read and the read-back stay");
+  // A listing that shows a different or duplicated item is ignored as well.
+  const divergent = statusClient({ status: "Backlog" });
+  const listed = statusProject("Backlog", { items: [{ id: "ITEM_X", repository: REPOSITORY, number: 7, status: "Done" }, { id: "ITEM_Y", repository: REPOSITORY, number: 7, status: "Done" }] });
+  assert.equal((await writeStatus(divergent, { status: "Backlog", project: listed })).code, "in-progress-set");
+});
+
+test("archived Issue-side items never count: archived plus live writes the live item, archived-only blocks", async () => {
+  const client = statusClient({ status: "Backlog" });
+  const result = await writeStatus(client, { issueSide: [issueItem("Done", { id: "OLD", archived: true }), issueItem("Backlog")] });
+  assert.equal(result.code, "in-progress-set");
+  assert.equal(statusMutations(client)[0].variables.itemId, "ITEM_7");
+  // An archived In Progress item does not settle the live Backlog one, and vice versa.
+  const archivedOnly = statusClient({ status: "Backlog" });
+  await assert.rejects(writeStatus(archivedOnly, { issueSide: [issueItem("Backlog", { archived: true })] }),
+    (error) => error.code === "PROJECT_MEMBERSHIP" && /0 non-archived Issue-side item\(s\), 1 in all/.test(error.message));
+  assert.equal(statusMutations(archivedOnly).length, 0);
 });
 
 test("In Progress writer is off by default: the link flow makes no Project read or write", async () => {
@@ -1058,7 +1107,7 @@ test("the Status write always requires the PR body's own Task identity marker", 
   const result = await setInProgressAfterLink(client, {
     repository: REPOSITORY, issueNumber: 7, pullRequestNumber: 10, config: PROJECT_CONFIG, allowMissingMarker: true,
     readProject: async () => statusProject("Backlog"),
-    readIssueItems: async () => [{ id: "ITEM_7", repository: REPOSITORY, number: 7, status: "Backlog" }],
+    readIssueItems: async () => [issueItem("Backlog")],
     wait: async () => {},
   });
   assert.equal(result.code, "pr-task-identity-changed");
@@ -1071,7 +1120,7 @@ test("the Issue-side read is scoped to the configured organization", async () =>
   await setInProgressAfterLink(client, {
     repository: REPOSITORY, issueNumber: 7, pullRequestNumber: 10, config: PROJECT_CONFIG,
     readProject: async () => statusProject("Backlog"),
-    readIssueItems: async (...args) => { seen.push(args.slice(1)); return [{ id: "ITEM_7", repository: REPOSITORY, number: 7, status: "Backlog" }]; },
+    readIssueItems: async (...args) => { seen.push(args.slice(1)); return [issueItem("Backlog")]; },
     wait: async () => {},
   });
   assert.deepEqual(seen, [[REPOSITORY, 7, 5, "ChipIn-one"]]);

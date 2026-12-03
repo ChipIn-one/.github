@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { GitHubClient, readIssueSnapshot, readProjectSnapshot, verifyOrgSchema, verifyProjectSnapshot } from './github-metadata.mjs';
+import { GitHubClient, readIssueProjectItems, readIssueSnapshot, readProjectSnapshot, verifyOrgSchema, verifyProjectSnapshot } from './github-metadata.mjs';
 import { dependencyBlockers } from './relationships.mjs';
 import { getRepositoryProfile, listRepositories } from './registry.mjs';
 
@@ -75,7 +75,7 @@ function observedFields(config, snapshot) {
   return { fields, blockers };
 }
 
-export function verifyAdmission({ config, repository, number, selectedOwner = null, snapshot, project, checkedAt = new Date().toISOString(), expectedRevision = null, allowTerminalReconciliation = false, enforceDependencies = false }) {
+export function verifyAdmission({ config, repository, number, selectedOwner = null, snapshot, project, issueItems = null, membershipSource = 'issue', checkedAt = new Date().toISOString(), expectedRevision = null, allowTerminalReconciliation = false, enforceDependencies = false }) {
   const blockers = [];
   let owner = null;
   try { owner = requiredOwner(repository, selectedOwner); } catch (error) { blockers.push(error.message); }
@@ -107,7 +107,15 @@ export function verifyAdmission({ config, repository, number, selectedOwner = nu
     }
   }
   blockers.push(...verifyProjectSnapshot(config, project));
-  const items = (project?.items ?? []).filter(row => row.repository === repository && row.number === number);
+  // Membership and Status come from the Issue-side projectItems read (`issueItems`, .github#326):
+  // the organization Project items listing can omit items added hours earlier while reporting
+  // itself complete. Archived items never count. A missing or non-array `issueItems` fails closed
+  // (count 0). The intake writer read-back (verifyFinalState) uses the same source (.github#328);
+  // `project.items` is never counted, and any other `membershipSource` blocks.
+  if (membershipSource !== 'issue') blockers.push('Unsupported Project #5 membership source.');
+  const rows = membershipSource === 'issue' && Array.isArray(issueItems) ? issueItems : [];
+  if (rows.some(row => typeof row?.archived !== 'boolean')) blockers.push('Project #5 Issue-side item archived state unreadable.');
+  const items = rows.filter(row => row?.archived === false && row.repository === repository && row.number === number);
   if (items.length !== 1) blockers.push('Project #5 membership count ' + items.length + ', expected one.');
   const status = items.length === 1 ? items[0].status : null;
   if (!config.project.statusValues.includes(status)) blockers.push('Project #5 Status missing or unsupported.');
@@ -153,26 +161,35 @@ export async function readAdmission({ client, config, repository, number, select
   const blockers = [];
   // Blocker Project Status is read from the canonical Project (.github#307); see dependencyBlockers().
   const blockerProject = { projectNumber: config.project.number, organization: config.organization };
-  let project, snapshot;
+  // Project #5 membership/Status authority (.github#326): the Issue's own projectItems, not the org listing.
+  const readItems = async () => {
+    const rows = await (overrides.readIssueProjectItems ?? readIssueProjectItems)(client, repository, number, config.project.number, config.organization);
+    if (!Array.isArray(rows)) throw new Error('non-array result');
+    return rows;
+  };
+  let project, snapshot, issueItems = null;
   try { blockers.push(...await (overrides.readOrgSchema ?? readOrgSchema)(client, config)); }
   catch (error) { blockers.push('Organization schema unreadable: ' + error.message); }
   try { project = await (overrides.readProjectSnapshot ?? readProjectSnapshot)(client, config); }
   catch (error) { blockers.push('Project #5 unreadable: ' + error.message); }
+  try { issueItems = await readItems(); }
+  catch (error) { blockers.push('Project #5 Issue-side items unreadable: ' + error.message); }
   try { snapshot = await (overrides.readIssueSnapshot ?? readIssueSnapshot)(client, repository, number, blockerProject); }
   catch (error) { blockers.push('Native Issue unreadable: ' + error.message); }
-  const result = verifyAdmission({ config, repository, number, selectedOwner, snapshot, project, expectedRevision, enforceDependencies: true });
+  const result = verifyAdmission({ config, repository, number, selectedOwner, snapshot, project, issueItems, expectedRevision, enforceDependencies: true });
   blockers.push(...result.blockers);
   if (!blockers.length) {
     try {
       // A second native Issue GET alone misses field, relationship and Project Status drift.
-      // Re-read both authorities and compare the full exact-Issue revision before admission.
-      const [latest, latestProject] = await Promise.all([
+      // Re-read every authority (Issue, Project, Issue-side items) and compare the full exact-Issue revision.
+      const [latest, latestProject, latestItems] = await Promise.all([
         (overrides.readIssueSnapshot ?? readIssueSnapshot)(client, repository, number, blockerProject),
         (overrides.readProjectSnapshot ?? readProjectSnapshot)(client, config),
+        readItems(),
       ]);
       const confirmed = verifyAdmission({
         config, repository, number, selectedOwner,
-        snapshot: latest, project: latestProject, checkedAt: result.receipt.checkedAt,
+        snapshot: latest, project: latestProject, issueItems: latestItems, checkedAt: result.receipt.checkedAt,
         expectedRevision: result.receipt.revision,
         enforceDependencies: true,
       });

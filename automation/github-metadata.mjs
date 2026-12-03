@@ -189,7 +189,8 @@ query MetadataIssueProjectItems($owner: String!, $repo: String!, $number: Int!) 
         totalCount
         nodes {
           id
-          project { number owner { __typename ... on Organization { login } } }
+          isArchived
+          project { id number owner { __typename ... on Organization { login } } }
           fieldValueByName(name: "Status") {
             __typename
             ... on ProjectV2ItemFieldSingleSelectValue { name }
@@ -202,8 +203,14 @@ query MetadataIssueProjectItems($owner: String!, $repo: String!, $number: Int!) 
 
 /**
  * Issue-side read of the Project memberships of one Issue. The organization Project items listing
- * (readProjectSnapshot) can lag behind a fresh addProjectV2ItemById for more than a minute; the
- * Issue's own projectItems connection is a second, independent view used to avoid a duplicate add.
+ * (readProjectSnapshot) can lag behind a fresh addProjectV2ItemById for minutes and was observed
+ * (.github#326) to omit every item added in the previous 19+ hours while still reporting a complete
+ * totalCount; the Issue's own projectItems connection is an independent view used to avoid a
+ * duplicate add and as the admission authority for membership and Status.
+ * Archived items are included (includeArchived: true) and marked `archived` (null when GitHub does
+ * not report a boolean); admission, intake and the In Progress writer count only `archived === false`.
+ * `projectId` is the item's Project node id (null when unreadable), so a writer can check it against
+ * the Project it mutates.
  * Only items of `organization`'s Project `projectNumber` count (.github#218): a user-owned or another
  * organization's Project with the same number is ignored. A same-numbered item whose owner is unreadable fails closed.
  */
@@ -225,7 +232,21 @@ export async function readIssueProjectItems(client, repository, number, projectN
   }
   return sameNumber
     .filter((item) => item.project.owner.__typename === "Organization" && item.project.owner.login === organization)
-    .map((item) => ({ id: item.id, repository, number, status: item.fieldValueByName?.name ?? null }));
+    .map((item) => ({
+      id: item.id, repository, number, status: item.fieldValueByName?.name ?? null,
+      archived: typeof item.isArchived === "boolean" ? item.isArchived : null,
+      projectId: typeof item.project.id === "string" && item.project.id ? item.project.id : null,
+    }));
+}
+
+/**
+ * Splits readIssueProjectItems rows into live (`archived === false`) and archived items. Fails closed:
+ * a non-array result or any row without a boolean archived state throws.
+ */
+export function partitionIssueProjectItems(rows) {
+  if (!Array.isArray(rows)) throw new Error("Issue-side Project items are unreadable (non-array result)");
+  if (rows.some((row) => typeof row?.archived !== "boolean")) throw new Error("Issue-side Project item archived state is unreadable");
+  return { live: rows.filter((row) => row.archived === false), archived: rows.filter((row) => row.archived === true) };
 }
 
 const PROJECT_GROWTH_REREADS = 2;
