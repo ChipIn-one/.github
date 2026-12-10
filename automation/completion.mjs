@@ -810,8 +810,12 @@ export async function readProductionDeployments(client, repository, {
   const deployments = [];
   let read = 0;
   let truncated = false;
+  // per cut-off environment name, the oldest created_at read (null when unreadable): a merge newer than it cannot be
+  // in any Deployment beyond the window (.github#334)
+  const truncatedOldest = [];
   for (const name of environments) {
     let full = true;
+    let oldest;
     for (let page = 1; page <= maxPages; page += 1) {
       let batch;
       try {
@@ -827,12 +831,19 @@ export async function readProductionDeployments(client, repository, {
       }
       deployments.push(...batch);
       read += batch.length;
+      for (const deployment of batch) {
+        const at = deployment?.created_at;
+        if (oldest === null) continue;
+        if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) oldest = null;
+        else if (oldest === undefined || Date.parse(at) < Date.parse(oldest)) oldest = at;
+      }
       if (batch.length < pageSize) {
         full = false;
         break;
       }
     }
     truncated ||= full;
+    if (full) truncatedOldest.push(oldest ?? null);
   }
   // one record per deployment id (the first one read); records without a readable id are kept and fail validation
   const seen = new Set();
@@ -843,7 +854,7 @@ export async function readProductionDeployments(client, repository, {
     seen.add(id);
     return true;
   });
-  return { deployments: unique.sort(newestFirst), read, truncated };
+  return { deployments: unique.sort(newestFirst), read, truncated, truncatedOldest };
 }
 
 /**
@@ -915,14 +926,17 @@ export async function validateProductionReceipt(deployment, {
  * contains a merge commit (compare `merge...receiptSha` is `ahead`, or the SHAs are equal). `checked()` lists
  * every Deployment validated so far with its verdict, for the run receipt.
  *
- * `findEarliestReceipt(mergeCommitSha)` (.github#334) answers when the merge first reached production: the valid
- * receipt with the oldest success status that contains it, over the whole window (it validates every Deployment and
- * compares each valid one, so the evaluator calls it only when a reopen would otherwise be ignored). Answers
- * `{ receipt, complete }`; `complete` is false when the Deployment window was cut off (`truncated`), because an
- * older receipt beyond the window could contain the merge.
+ * `findEarliestReceipt(mergeCommitSha, mergedAt)` (.github#334) answers when the merge first reached production: the
+ * valid receipt with the oldest Deployment `created_at` that contains it. The Deployment time, not a status time, is
+ * production time: it never moves later (a later success status on an older Deployment cannot shift it), and it errs
+ * early, so a close between Deployment and status counts the reopen. Deployments created before `mergedAt` cannot
+ * contain the merge and are neither validated nor compared. Answers `{ receipt, complete }`; `complete` is false when
+ * a containing receipt has no readable created_at, or when the window was cut off (`truncated`) unless, for every
+ * cut-off environment name, the oldest Deployment read (`truncatedOldest`) was created before the merge. Cached per
+ * merge; the evaluator calls it only when a reopen would otherwise be ignored.
  */
 export function createReceiptResolver({
-  deployments, environment, creator, integrationHeadSha, readStatuses, containsCommit, truncated = false,
+  deployments, environment, creator, integrationHeadSha, readStatuses, containsCommit, truncated = false, truncatedOldest = [],
 }) {
   if (!Array.isArray(deployments)) throw new Error("deployments are required");
   if (typeof readStatuses !== "function" || typeof containsCommit !== "function") {
@@ -947,17 +961,30 @@ export function createReceiptResolver({
       }
       return null;
     },
-    async findEarliestReceipt(mergeCommitSha) {
+    async findEarliestReceipt(mergeCommitSha, mergedAt) {
       if (!earliest.has(mergeCommitSha)) {
         earliest.set(mergeCommitSha, (async () => {
+          const mergedTime = Date.parse(mergedAt ?? "");
+          const bounded = Number.isFinite(mergedTime);
           let found = null;
+          let readable = true;
           for (const deployment of deployments) {
+            const createdTime = Date.parse(deployment?.created_at ?? "");
+            // created before the merge: it cannot contain the merge commit
+            if (bounded && Number.isFinite(createdTime) && createdTime < mergedTime) continue;
+            if (found !== null && Number.isFinite(createdTime) && !(createdTime < Date.parse(found.createdAt))) continue;
             const verdict = await verdictOf(deployment);
             if (!verdict.valid) continue;
-            if (found !== null && !(Date.parse(verdict.receipt.statusCreatedAt) < Date.parse(found.statusCreatedAt))) continue;
-            if (await containsCommit(mergeCommitSha, verdict.receipt.sha)) found = verdict.receipt;
+            if (!(await containsCommit(mergeCommitSha, verdict.receipt.sha))) continue;
+            if (!Number.isFinite(Date.parse(verdict.receipt.createdAt ?? ""))) {
+              readable = false;
+              continue;
+            }
+            if (found === null || Date.parse(verdict.receipt.createdAt) < Date.parse(found.createdAt)) found = verdict.receipt;
           }
-          return { receipt: found, complete: truncated !== true };
+          const windowComplete = truncated !== true || (bounded && truncatedOldest.length > 0
+            && truncatedOldest.every((at) => Number.isFinite(Date.parse(at ?? "")) && Date.parse(at) < mergedTime));
+          return { receipt: found, complete: readable && windowComplete };
         })());
       }
       return earliest.get(mergeCommitSha);
@@ -1270,8 +1297,8 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
 
 /**
  * .github#334: a reopen the #178 rule ignored (the close it undoes came after every merge) is ignored only when
- * that close came before production, i.e. strictly before the success status of the earliest valid receipt that
- * contains every linked merge (per merge the earliest containing receipt; production time is the latest of
+ * that close came before production, i.e. strictly before the Deployment created_at of the earliest valid receipt
+ * that contains every linked merge (per merge the earliest containing receipt; production time is the latest of
  * those). A close at or after that time (the engine's own close, or a human close after the release) means the
  * reopen says "not done": it counts. Production time unknown (no findEarliestReceipt, as for the workflow-run
  * verifier; a cut-off Deployment window; no containing receipt) fails closed: the reopen counts.
@@ -1283,8 +1310,8 @@ async function judgeIgnoredReopens(ignoredReopens, linkedPullRequests, findEarli
   if (typeof findEarliestReceipt === "function") {
     productionAt = "";
     for (const pullRequest of linkedPullRequests) {
-      const earliest = await findEarliestReceipt(pullRequest.mergeCommitSha);
-      const at = earliest?.complete === true ? earliest.receipt?.statusCreatedAt : null;
+      const earliest = await findEarliestReceipt(pullRequest.mergeCommitSha, pullRequest.mergedAt);
+      const at = earliest?.complete === true ? earliest.receipt?.createdAt : null;
       if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) {
         productionAt = null;
         break;
@@ -1415,6 +1442,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     : createReceiptResolver({
       deployments: candidates, environment, creator, integrationHeadSha, readStatuses, containsCommit,
       truncated: deploymentWindow.truncated,
+      truncatedOldest: deploymentWindow.truncatedOldest,
     }));
 
   let resolver = null;

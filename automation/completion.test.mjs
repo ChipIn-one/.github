@@ -1612,8 +1612,105 @@ test("deployment-receipt: Deployments are read with bounded pagination, newest f
   const short = await readProductionDeployments({ request: async (path) => (path.endsWith("page=1") ? page([1]) : assert.fail("no page 2")) },
     FE, { environment: "Production", pageSize: 2, maxPages: 3 });
   assert.deepEqual([short.read, short.truncated], [1, false]);
+  // per cut-off environment name, the oldest created_at read (.github#334); none when nothing was cut off
+  assert.deepEqual(full.truncatedOldest, [new Date(Date.UTC(2026, 9, 1, 0, 1)).toISOString()]);
+  assert.deepEqual(short.truncatedOldest, []);
   assert.equal(RECEIPT_PAGE_SIZE * RECEIPT_MAX_PAGES, 100);
   await assert.rejects(() => readProductionDeployments(client, FE, {}), /environment is required/u);
+});
+
+test("findEarliestReceipt: oldest containing Deployment by created_at, bounded by mergedAt, cached per merge, window completeness (.github#334)", async () => {
+  const [A, B, C] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+  const [M1, M2] = ["1".repeat(40), "2".repeat(40)];
+  // contained: M1 in A, B and C; M2 only in C
+  const containment = new Set([M1 + "..." + A, M1 + "..." + B, M1 + "..." + C, M2 + "..." + C]);
+  let compares = 0;
+  let statusReads = [];
+  const make = (options = {}) => createReceiptResolver({
+    deployments: [
+      deployment({ id: 3, sha: C, createdAt: "2026-10-20T10:00:00Z" }),
+      deployment({ id: 2, sha: B, createdAt: "2026-10-08T10:00:00Z" }),
+      deployment({ id: 1, sha: A, createdAt: "2026-09-25T10:00:00Z" }),
+    ],
+    environment: "Production", creator: "vercel[bot]", integrationHeadSha: HEAD,
+    readStatuses: async (id) => {
+      statusReads.push(id);
+      // out of order: the older Deployment 2 got a second success status after Deployment 3 was created
+      return {
+        3: [deploymentStatus({ id: 30, createdAt: "2026-10-20T10:01:00Z" })],
+        2: [deploymentStatus({ id: 22, createdAt: "2026-10-25T10:00:00Z" }), deploymentStatus({ id: 21, createdAt: "2026-10-08T10:01:00Z" })],
+        1: [deploymentStatus({ id: 10, createdAt: "2026-09-25T10:01:00Z" })],
+      }[id];
+    },
+    containsCommit: async (base, head) => {
+      if (head === HEAD) return true;
+      compares += 1;
+      return containment.has(base + "..." + head);
+    },
+    ...options,
+  });
+
+  // M1 merged 2026-10-01: Deployment 1 (2026-09-25) is before the merge, never validated or compared;
+  // production time is Deployment 2's created_at, not its later second success status
+  const resolver = make();
+  const m1 = await resolver.findEarliestReceipt(M1, "2026-10-01T10:00:00Z");
+  assert.equal(m1.complete, true);
+  assert.equal(m1.receipt.deploymentId, 2);
+  assert.equal(m1.receipt.createdAt, "2026-10-08T10:00:00Z");
+  assert.equal(m1.receipt.statusCreatedAt, "2026-10-25T10:00:00Z", "the newest status is not production time");
+  assert.ok(!statusReads.includes(1), "a Deployment created before the merge is not validated");
+  assert.equal(compares, 2);
+  // cached per merge: no new compare
+  assert.equal(await resolver.findEarliestReceipt(M1, "2026-10-01T10:00:00Z"), m1);
+  assert.equal(compares, 2);
+  // another merge has its own entry
+  const m2 = await resolver.findEarliestReceipt(M2, "2026-10-15T10:00:00Z");
+  assert.equal(m2.receipt.deploymentId, 3);
+  assert.equal(compares, 3, "only Deployment 3 is created after the second merge");
+  // without a readable mergedAt nothing is skipped
+  compares = 0;
+  statusReads = [];
+  const unbounded = await make().findEarliestReceipt(M1, null);
+  assert.equal(unbounded.receipt.deploymentId, 1);
+  assert.equal(unbounded.complete, true);
+
+  // a cut-off window is complete only when, for every cut-off name, the oldest Deployment read is before the merge
+  assert.equal((await make({ truncated: true, truncatedOldest: ["2026-09-25T10:00:00Z"] })
+    .findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, true);
+  assert.equal((await make({ truncated: true, truncatedOldest: ["2026-09-25T10:00:00Z", "2026-10-02T10:00:00Z"] })
+    .findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, false);
+  assert.equal((await make({ truncated: true, truncatedOldest: [null] })
+    .findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, false);
+  assert.equal((await make({ truncated: true }).findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, false);
+  assert.equal((await make({ truncated: true, truncatedOldest: ["2026-09-25T10:00:00Z"] }).findEarliestReceipt(M1, null)).complete, false);
+});
+
+test("deployment-receipt: several PRs with different earliest receipts; production time is the latest of them (.github#334)", async () => {
+  const [A, B] = ["a".repeat(40), "b".repeat(40)];
+  const containment = new Set([MERGE + "..." + A, MERGE + "..." + B, MERGE_2 + "..." + B]);
+  const containsCommit = async (base, head) => head === HEAD || base === head || containment.has(base + "..." + head);
+  const resolver = () => createReceiptResolver({
+    deployments: [deployment({ id: 2, sha: B, createdAt: "2026-10-12T10:00:00Z" }), deployment({ id: 1, sha: A, createdAt: "2026-10-08T10:00:00Z" })],
+    environment: "Production", creator: "vercel[bot]", integrationHeadSha: HEAD,
+    readStatuses: async (id) => [deploymentStatus({ id: id * 10, createdAt: id === 2 ? "2026-10-12T10:01:00Z" : "2026-10-08T10:01:00Z" })],
+    containsCommit,
+  });
+  const evaluate = (closedAt, reopenedAt) => {
+    const active = resolver();
+    return evaluateIssueForDeploymentReceiptCompletion(issue({
+      linkedPullRequests: [
+        linkedPr({ number: 10, repository: FE, headRepository: FE }),
+        linkedPr({ number: 11, mergedAt: "2026-10-09T10:00:00Z", mergeCommitSha: MERGE_2, repository: FE, headRepository: FE }),
+      ],
+      scopeHistory: { readable: true, closedAt: [closedAt], reopenedAt: [reopenedAt], renamedAt: [], bodyRevisions: [] },
+    }), context({ repository: FE, containsCommit, findReceipt: active.findReceipt, findEarliestReceipt: active.findEarliestReceipt }));
+  };
+  // PR #10 first in production 2026-10-08, PR #11 only 2026-10-12: a close on 2026-10-10 is before production of all
+  assert.equal((await evaluate("2026-10-10T10:00:00Z", "2026-10-11T10:00:00Z")).code, "production-receipt-complete");
+  // a close after the later receipt counts
+  const late = await evaluate("2026-10-12T11:00:00Z", "2026-10-13T10:00:00Z");
+  assert.equal(late.code, "scope-changed-after-implementation");
+  assert.match(late.detail, /production \(2026-10-12T10:00:00Z\)/u);
 });
 
 test("deployment-receipt: the shared integration-merge gates run first and are unchanged", async () => {
@@ -1772,7 +1869,8 @@ test("deployment-receipt sweep: the earliest valid receipt containing the merge 
   const engine = twoReceipts("2026-10-08T11:00:00Z", "2026-10-21T10:00:00Z");
   const [engineResult] = (await receiptRun(engine)).results;
   assert.equal(engineResult.decision.code, "scope-changed-after-implementation");
-  assert.match(engineResult.decision.detail, /production \(2026-10-08T10:01:00Z\)/u);
+  // production time is the Deployment created_at of the earliest containing receipt (900), not a status time
+  assert.match(engineResult.decision.detail, /production \(2026-10-08T10:00:00Z\)/u);
   assert.equal(mutations(engine).filter((entry) => entry.startsWith("PATCH ")).length, 0);
   // the Deployment window was cut off -> production time unknown -> stays open
   const cut = twoReceipts("2026-10-05T10:00:00Z", "2026-10-21T10:00:00Z", {
