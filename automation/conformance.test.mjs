@@ -1178,8 +1178,13 @@ test('CLOSED_BEFORE_PRODUCTION: a human close before the merge reached productio
   assert.match(findings[0].message, /#464 \(closed \d{4}-\d{2}-\d{2} by syllik; PR #1464 2222222 not in production\)/);
   assert.doesNotMatch(findings[0].message, /#470/);
   assert.match(findings[0].remediation, /^Leave the Issue closed/);
-  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change; a title or body text change is\)/);
+  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\)\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./);
   assert.doesNotMatch(findings[0].remediation, /fresh linked PR/);
+  // backend (workflow-run verifier, only the newest receipt trusted): a reopen after the merge counts (.github#334)
+  assert.equal(profile(BE).productionEvidence?.verifier, 'workflow-run');
+  const workflowRun = { ...profile(FE), productionEvidence: { ...profile(FE).productionEvidence, verifier: 'workflow-run' } };
+  const backend = await checkClosedBeforeProduction(workflowRun, scanOf([closedIssue(464, { merge: M2 })]), inProduction(M1));
+  assert.match(backend[0].remediation, /Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository \(only the newest production receipt is trusted\), so the Issue then needs a fresh linked PR\./);
 });
 
 test('CLOSED_BEFORE_PRODUCTION: an engine close is ignored and evidence is not read', async () => {
