@@ -136,6 +136,7 @@ export async function evaluateIssueForIntegrationCompletion(issue, {
   integrationHeadSha,
   containsCommit,
   readScopeHistory: readHistory,
+  countEveryReopenAfterMerge = true,
 } = {}) {
   if (typeof repository !== "string" || typeof integrationBranch !== "string" || !integrationBranch) {
     throw new Error("repository and integrationBranch are required");
@@ -248,10 +249,15 @@ export async function evaluateIssueForIntegrationCompletion(issue, {
   // itself is terminal evidence and the integration branch is the default branch, so GitHub's native
   // auto-close (or the engine) closes right after the merge; a human reopen after that means "not done":
   // every reopen after the last merge counts, and the Issue stays open until a fresh linked PR merges.
+  // deployment-receipt passes countEveryReopenAfterMerge: false (.github#334): its completion waits for a
+  // production receipt, so the #178 refinement in resolveScopeFreshnessFloor decides alone.
   const lastMergedAt = latestTimestamp(mergedAtValues);
-  const lateReopens = (issue.scopeHistory?.reopenedAt ?? [])
+  const lateReopens = (countEveryReopenAfterMerge ? (issue.scopeHistory?.reopenedAt ?? []) : [])
     .filter((reopenedAt) => isAfter(reopenedAt, lastMergedAt))
     .map((reopenedAt) => ({ at: reopenedAt, kind: "reopened" }));
+  // Without the strict rule the caller still has to judge each reopen the #178 rule ignored: the close it undoes
+  // came after every merge, but was that close before production? (.github#334; deployment-receipt decides.)
+  const ignoredReopens = countEveryReopenAfterMerge ? [] : ignoredLateReopens(issue.scopeHistory, lastMergedAt);
   const reasons = [...(freshness.reasons ?? []), ...lateReopens]
     .filter((reason) => lastMergedAt === null || isAfter(reason.at, lastMergedAt));
   const hasFreshImplementationEvidence = reasons.length === 0
@@ -268,7 +274,26 @@ export async function evaluateIssueForIntegrationCompletion(issue, {
     );
   }
 
-  return { action: "close-completed", code: "integration-complete", detail: receipts.join(" ") };
+  const decision = { action: "close-completed", code: "integration-complete", detail: receipts.join(" ") };
+  return countEveryReopenAfterMerge ? decision : { ...decision, ignoredReopens };
+}
+
+/**
+ * Reopens after the last merge that the #178 rule of resolveScopeFreshnessFloor ignored (a preceding close and no
+ * merge between that close and the reopen), each with the close it undoes: `[{ reopenedAt, closedAt }]`.
+ */
+function ignoredLateReopens(history, lastMergedAt) {
+  if (!history || history.readable !== true || lastMergedAt === null) return [];
+  const closes = (history.closedAt ?? []).filter((value) => typeof value === "string");
+  return (history.reopenedAt ?? [])
+    .filter((reopenedAt) => isAfter(reopenedAt, lastMergedAt))
+    .map((reopenedAt) => ({
+      reopenedAt,
+      closedAt: closes.filter((closedAt) => !isAfter(closedAt, reopenedAt))
+        .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null,
+    }))
+    // the floor rule already counted a reopen without a preceding close or with a merge after that close
+    .filter((entry) => entry.closedAt !== null && !isAfter(lastMergedAt, entry.closedAt));
 }
 
 /**
@@ -785,8 +810,12 @@ export async function readProductionDeployments(client, repository, {
   const deployments = [];
   let read = 0;
   let truncated = false;
+  // per cut-off environment name, the oldest created_at read (null when unreadable): a merge newer than it cannot be
+  // in any Deployment beyond the window (.github#334)
+  const truncatedOldest = [];
   for (const name of environments) {
     let full = true;
+    let oldest;
     for (let page = 1; page <= maxPages; page += 1) {
       let batch;
       try {
@@ -802,12 +831,19 @@ export async function readProductionDeployments(client, repository, {
       }
       deployments.push(...batch);
       read += batch.length;
+      for (const deployment of batch) {
+        const at = deployment?.created_at;
+        if (oldest === null) continue;
+        if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) oldest = null;
+        else if (oldest === undefined || Date.parse(at) < Date.parse(oldest)) oldest = at;
+      }
       if (batch.length < pageSize) {
         full = false;
         break;
       }
     }
     truncated ||= full;
+    if (full) truncatedOldest.push(oldest ?? null);
   }
   // one record per deployment id (the first one read); records without a readable id are kept and fail validation
   const seen = new Set();
@@ -818,7 +854,7 @@ export async function readProductionDeployments(client, repository, {
     seen.add(id);
     return true;
   });
-  return { deployments: unique.sort(newestFirst), read, truncated };
+  return { deployments: unique.sort(newestFirst), read, truncated, truncatedOldest };
 }
 
 /**
@@ -889,8 +925,19 @@ export async function validateProductionReceipt(deployment, {
  * Lazily validates the Deployments (newest first, each at most once per run) and answers which valid receipt
  * contains a merge commit (compare `merge...receiptSha` is `ahead`, or the SHAs are equal). `checked()` lists
  * every Deployment validated so far with its verdict, for the run receipt.
+ *
+ * `findEarliestReceipt(mergeCommitSha, mergedAt)` (.github#334) answers when the merge first reached production: the
+ * valid receipt with the oldest Deployment `created_at` that contains it. The Deployment time, not a status time, is
+ * production time: it never moves later (a later success status on an older Deployment cannot shift it), and it errs
+ * early, so a close between Deployment and status counts the reopen. Deployments created before `mergedAt` cannot
+ * contain the merge and are neither validated nor compared. Answers `{ receipt, complete }`; `complete` is false when
+ * a containing receipt has no readable created_at, or when the window was cut off (`truncated`) unless, for every
+ * cut-off environment name, the oldest Deployment read (`truncatedOldest`) was created before the merge. Cached per
+ * merge; the evaluator calls it only when a reopen would otherwise be ignored.
  */
-export function createReceiptResolver({ deployments, environment, creator, integrationHeadSha, readStatuses, containsCommit }) {
+export function createReceiptResolver({
+  deployments, environment, creator, integrationHeadSha, readStatuses, containsCommit, truncated = false, truncatedOldest = [],
+}) {
   if (!Array.isArray(deployments)) throw new Error("deployments are required");
   if (typeof readStatuses !== "function" || typeof containsCommit !== "function") {
     throw new Error("readStatuses and containsCommit callbacks are required");
@@ -904,6 +951,7 @@ export function createReceiptResolver({ deployments, environment, creator, integ
     }
     return verdicts.get(deployment);
   };
+  const earliest = new Map();
   return {
     async findReceipt(mergeCommitSha) {
       for (const deployment of deployments) {
@@ -912,6 +960,34 @@ export function createReceiptResolver({ deployments, environment, creator, integ
         if (await containsCommit(mergeCommitSha, verdict.receipt.sha)) return verdict.receipt;
       }
       return null;
+    },
+    async findEarliestReceipt(mergeCommitSha, mergedAt) {
+      if (!earliest.has(mergeCommitSha)) {
+        earliest.set(mergeCommitSha, (async () => {
+          const mergedTime = Date.parse(mergedAt ?? "");
+          const bounded = Number.isFinite(mergedTime);
+          let found = null;
+          let readable = true;
+          for (const deployment of deployments) {
+            const createdTime = Date.parse(deployment?.created_at ?? "");
+            // created before the merge: it cannot contain the merge commit
+            if (bounded && Number.isFinite(createdTime) && createdTime < mergedTime) continue;
+            if (found !== null && Number.isFinite(createdTime) && !(createdTime < Date.parse(found.createdAt))) continue;
+            const verdict = await verdictOf(deployment);
+            if (!verdict.valid) continue;
+            if (!(await containsCommit(mergeCommitSha, verdict.receipt.sha))) continue;
+            if (!Number.isFinite(Date.parse(verdict.receipt.createdAt ?? ""))) {
+              readable = false;
+              continue;
+            }
+            if (found === null || Date.parse(verdict.receipt.createdAt) < Date.parse(found.createdAt)) found = verdict.receipt;
+          }
+          const windowComplete = truncated !== true || (bounded && truncatedOldest.length > 0
+            && truncatedOldest.every((at) => Number.isFinite(Date.parse(at ?? "")) && Date.parse(at) < mergedTime));
+          return { receipt: found, complete: readable && windowComplete };
+        })());
+      }
+      return earliest.get(mergeCommitSha);
     },
     async checked() {
       const rows = [];
@@ -1156,9 +1232,12 @@ const describeReceipt = (receipt) => "deployment " + receipt.deploymentId + " ("
  *
  * Every gate of integration-merge runs first, unchanged (evaluateIssueForIntegrationCompletion: Development
  * link identity, complete linkage, same-repository PRs, no linked branches, blockers and sub-issues, merged
- * into the integration branch and still on its head, scope freshness). Then every linked PR's merge commit must
- * be contained in some valid production receipt (findReceipt). All contained -> `close-completed`
- * (`production-receipt-complete`); otherwise `awaiting-production`. Both carry `evidence.pullRequests`.
+ * into the integration branch and still on its head, scope freshness), except that a reopen undoing a close
+ * made after every merge is not counted there (.github#334). Then every linked PR's merge commit must be
+ * contained in some valid production receipt (findReceipt). All contained -> such a reopen is ignored only when
+ * the close it undoes came before production (judgeIgnoredReopens, findEarliestReceipt), otherwise
+ * `scope-changed-after-implementation`; then `close-completed` (`production-receipt-complete`). Not all
+ * contained -> `awaiting-production`. Both carry `evidence.pullRequests`.
  */
 export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
   repository,
@@ -1167,10 +1246,12 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
   containsCommit,
   readScopeHistory: readHistory,
   findReceipt,
+  findEarliestReceipt,
 } = {}) {
   if (typeof findReceipt !== "function") throw new Error("findReceipt callback is required");
   const integration = await evaluateIssueForIntegrationCompletion(issue, {
     repository, integrationBranch, integrationHeadSha, containsCommit, readScopeHistory: readHistory,
+    countEveryReopenAfterMerge: false,
   });
   if (integration.action !== "close-completed") return integration;
 
@@ -1188,6 +1269,14 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
   const evidence = { pullRequests };
   const pending = pullRequests.filter((entry) => entry.receipt === null);
   if (pending.length === 0) {
+    let reopenBlocker;
+    try {
+      reopenBlocker = await judgeIgnoredReopens(integration.ignoredReopens ?? [], issue.linkedPullRequests, findEarliestReceipt);
+    } catch (error) {
+      if (error instanceof UntrustedProductionEvidence) return leaveOpen("production-evidence-untrusted", error.message);
+      throw error;
+    }
+    if (reopenBlocker) return reopenBlocker;
     return {
       action: "close-completed",
       code: "production-receipt-complete",
@@ -1204,6 +1293,44 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
     ),
     evidence,
   };
+}
+
+/**
+ * .github#334: a reopen the #178 rule ignored (the close it undoes came after every merge) is ignored only when
+ * that close came before production, i.e. strictly before the Deployment created_at of the earliest valid receipt
+ * that contains every linked merge (per merge the earliest containing receipt; production time is the latest of
+ * those). A close at or after that time (the engine's own close, or a human close after the release) means the
+ * reopen says "not done": it counts. Production time unknown (no findEarliestReceipt, as for the workflow-run
+ * verifier; a cut-off Deployment window; no containing receipt) fails closed: the reopen counts.
+ * Returns a `scope-changed-after-implementation` decision or null. Called only when every merge has a receipt.
+ */
+async function judgeIgnoredReopens(ignoredReopens, linkedPullRequests, findEarliestReceipt) {
+  if (ignoredReopens.length === 0) return null;
+  let productionAt = null;
+  if (typeof findEarliestReceipt === "function") {
+    productionAt = "";
+    for (const pullRequest of linkedPullRequests) {
+      const earliest = await findEarliestReceipt(pullRequest.mergeCommitSha, pullRequest.mergedAt);
+      const at = earliest?.complete === true ? earliest.receipt?.createdAt : null;
+      if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) {
+        productionAt = null;
+        break;
+      }
+      if (productionAt === "" || isAfter(at, productionAt)) productionAt = at;
+    }
+    if (productionAt === "") productionAt = null;
+  }
+  const counted = ignoredReopens.filter((entry) => productionAt === null || !isAfter(productionAt, entry.closedAt));
+  if (counted.length === 0) return null;
+  const why = productionAt === null
+    ? "the time the merges reached production is unknown, so the close they undo may have come after production"
+    : "the close they undo came at or after production (" + productionAt + ")";
+  return leaveOpen(
+    "scope-changed-after-implementation",
+    "The Issue was edited or reopened after all currently linked implementation PRs merged ("
+      + counted.map((entry) => "reopened at " + entry.reopenedAt + " after a close at " + entry.closedAt).join(", ")
+      + "; " + why + "). Link and merge fresh required implementation evidence before automatic completion.",
+  );
 }
 
 /**
@@ -1314,6 +1441,8 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     })
     : createReceiptResolver({
       deployments: candidates, environment, creator, integrationHeadSha, readStatuses, containsCommit,
+      truncated: deploymentWindow.truncated,
+      truncatedOldest: deploymentWindow.truncatedOldest,
     }));
 
   let resolver = null;
@@ -1360,6 +1489,8 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
         containsCommit,
         readScopeHistory: (scopeCandidate) => readScopeHistory(client, repository, scopeCandidate),
         findReceipt: resolver.findReceipt,
+        // absent for the workflow-run resolver (only the newest receipt is trusted): production time unknown
+        findEarliestReceipt: resolver.findEarliestReceipt,
       });
     },
   });
@@ -1589,8 +1720,14 @@ export function renderEarlyCloseComment(profile, row, label) {
     "",
     "What to do:",
     "- Leave this Issue closed if the work is done. Nothing else is needed.",
-    "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine,"
-      + " so the reopened Issue then needs a fresh linked PR.",
+    profile.productionEvidence?.verifier === "workflow-run"
+      // only the newest receipt is trusted, so the engine cannot tell when the merge reached production (.github#334)
+      ? "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine"
+        + " of this repository, so the reopened Issue then needs a fresh linked PR."
+      : "- Reopen it if it should stay open until production. The completion engine then closes it after the release:"
+        + " a reopen that undoes this close is not a scope change, unless another linked PR merged in between;"
+        + " a title or body text change is. If the work is not done, edit the Issue text or link a new branch or PR"
+        + " to keep it open.",
     "- Close Issues of " + profile.repository + " by hand only after production ([completion rules](" + COMPLETION_DOCS_URL + ")).",
     "",
     "Written by the completion engine. It updates this comment only if these facts change and never reopens or edits the Issue.",

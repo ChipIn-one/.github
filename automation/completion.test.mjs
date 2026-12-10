@@ -1612,8 +1612,105 @@ test("deployment-receipt: Deployments are read with bounded pagination, newest f
   const short = await readProductionDeployments({ request: async (path) => (path.endsWith("page=1") ? page([1]) : assert.fail("no page 2")) },
     FE, { environment: "Production", pageSize: 2, maxPages: 3 });
   assert.deepEqual([short.read, short.truncated], [1, false]);
+  // per cut-off environment name, the oldest created_at read (.github#334); none when nothing was cut off
+  assert.deepEqual(full.truncatedOldest, [new Date(Date.UTC(2026, 9, 1, 0, 1)).toISOString()]);
+  assert.deepEqual(short.truncatedOldest, []);
   assert.equal(RECEIPT_PAGE_SIZE * RECEIPT_MAX_PAGES, 100);
   await assert.rejects(() => readProductionDeployments(client, FE, {}), /environment is required/u);
+});
+
+test("findEarliestReceipt: oldest containing Deployment by created_at, bounded by mergedAt, cached per merge, window completeness (.github#334)", async () => {
+  const [A, B, C] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+  const [M1, M2] = ["1".repeat(40), "2".repeat(40)];
+  // contained: M1 in A, B and C; M2 only in C
+  const containment = new Set([M1 + "..." + A, M1 + "..." + B, M1 + "..." + C, M2 + "..." + C]);
+  let compares = 0;
+  let statusReads = [];
+  const make = (options = {}) => createReceiptResolver({
+    deployments: [
+      deployment({ id: 3, sha: C, createdAt: "2026-10-20T10:00:00Z" }),
+      deployment({ id: 2, sha: B, createdAt: "2026-10-08T10:00:00Z" }),
+      deployment({ id: 1, sha: A, createdAt: "2026-09-25T10:00:00Z" }),
+    ],
+    environment: "Production", creator: "vercel[bot]", integrationHeadSha: HEAD,
+    readStatuses: async (id) => {
+      statusReads.push(id);
+      // out of order: the older Deployment 2 got a second success status after Deployment 3 was created
+      return {
+        3: [deploymentStatus({ id: 30, createdAt: "2026-10-20T10:01:00Z" })],
+        2: [deploymentStatus({ id: 22, createdAt: "2026-10-25T10:00:00Z" }), deploymentStatus({ id: 21, createdAt: "2026-10-08T10:01:00Z" })],
+        1: [deploymentStatus({ id: 10, createdAt: "2026-09-25T10:01:00Z" })],
+      }[id];
+    },
+    containsCommit: async (base, head) => {
+      if (head === HEAD) return true;
+      compares += 1;
+      return containment.has(base + "..." + head);
+    },
+    ...options,
+  });
+
+  // M1 merged 2026-10-01: Deployment 1 (2026-09-25) is before the merge, never validated or compared;
+  // production time is Deployment 2's created_at, not its later second success status
+  const resolver = make();
+  const m1 = await resolver.findEarliestReceipt(M1, "2026-10-01T10:00:00Z");
+  assert.equal(m1.complete, true);
+  assert.equal(m1.receipt.deploymentId, 2);
+  assert.equal(m1.receipt.createdAt, "2026-10-08T10:00:00Z");
+  assert.equal(m1.receipt.statusCreatedAt, "2026-10-25T10:00:00Z", "the newest status is not production time");
+  assert.ok(!statusReads.includes(1), "a Deployment created before the merge is not validated");
+  assert.equal(compares, 2);
+  // cached per merge: no new compare
+  assert.equal(await resolver.findEarliestReceipt(M1, "2026-10-01T10:00:00Z"), m1);
+  assert.equal(compares, 2);
+  // another merge has its own entry
+  const m2 = await resolver.findEarliestReceipt(M2, "2026-10-15T10:00:00Z");
+  assert.equal(m2.receipt.deploymentId, 3);
+  assert.equal(compares, 3, "only Deployment 3 is created after the second merge");
+  // without a readable mergedAt nothing is skipped
+  compares = 0;
+  statusReads = [];
+  const unbounded = await make().findEarliestReceipt(M1, null);
+  assert.equal(unbounded.receipt.deploymentId, 1);
+  assert.equal(unbounded.complete, true);
+
+  // a cut-off window is complete only when, for every cut-off name, the oldest Deployment read is before the merge
+  assert.equal((await make({ truncated: true, truncatedOldest: ["2026-09-25T10:00:00Z"] })
+    .findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, true);
+  assert.equal((await make({ truncated: true, truncatedOldest: ["2026-09-25T10:00:00Z", "2026-10-02T10:00:00Z"] })
+    .findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, false);
+  assert.equal((await make({ truncated: true, truncatedOldest: [null] })
+    .findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, false);
+  assert.equal((await make({ truncated: true }).findEarliestReceipt(M1, "2026-10-01T10:00:00Z")).complete, false);
+  assert.equal((await make({ truncated: true, truncatedOldest: ["2026-09-25T10:00:00Z"] }).findEarliestReceipt(M1, null)).complete, false);
+});
+
+test("deployment-receipt: several PRs with different earliest receipts; production time is the latest of them (.github#334)", async () => {
+  const [A, B] = ["a".repeat(40), "b".repeat(40)];
+  const containment = new Set([MERGE + "..." + A, MERGE + "..." + B, MERGE_2 + "..." + B]);
+  const containsCommit = async (base, head) => head === HEAD || base === head || containment.has(base + "..." + head);
+  const resolver = () => createReceiptResolver({
+    deployments: [deployment({ id: 2, sha: B, createdAt: "2026-10-12T10:00:00Z" }), deployment({ id: 1, sha: A, createdAt: "2026-10-08T10:00:00Z" })],
+    environment: "Production", creator: "vercel[bot]", integrationHeadSha: HEAD,
+    readStatuses: async (id) => [deploymentStatus({ id: id * 10, createdAt: id === 2 ? "2026-10-12T10:01:00Z" : "2026-10-08T10:01:00Z" })],
+    containsCommit,
+  });
+  const evaluate = (closedAt, reopenedAt) => {
+    const active = resolver();
+    return evaluateIssueForDeploymentReceiptCompletion(issue({
+      linkedPullRequests: [
+        linkedPr({ number: 10, repository: FE, headRepository: FE }),
+        linkedPr({ number: 11, mergedAt: "2026-10-09T10:00:00Z", mergeCommitSha: MERGE_2, repository: FE, headRepository: FE }),
+      ],
+      scopeHistory: { readable: true, closedAt: [closedAt], reopenedAt: [reopenedAt], renamedAt: [], bodyRevisions: [] },
+    }), context({ repository: FE, containsCommit, findReceipt: active.findReceipt, findEarliestReceipt: active.findEarliestReceipt }));
+  };
+  // PR #10 first in production 2026-10-08, PR #11 only 2026-10-12: a close on 2026-10-10 is before production of all
+  assert.equal((await evaluate("2026-10-10T10:00:00Z", "2026-10-11T10:00:00Z")).code, "production-receipt-complete");
+  // a close after the later receipt counts
+  const late = await evaluate("2026-10-12T11:00:00Z", "2026-10-13T10:00:00Z");
+  assert.equal(late.code, "scope-changed-after-implementation");
+  assert.match(late.detail, /production \(2026-10-12T10:00:00Z\)/u);
 });
 
 test("deployment-receipt: the shared integration-merge gates run first and are unchanged", async () => {
@@ -1631,7 +1728,8 @@ test("deployment-receipt: the shared integration-merge gates run first and are u
     [issue({ linkedPullRequests: [pr({ headRepository: "evil/fork" })] }), "ambiguous-development"],
     [issue({ linkedPullRequests: [pr({ baseRefName: "dev" })] }), "ambiguous-development"],
     [issue({ linkedPullRequests: [pr({ mergedAt: null, mergeCommitSha: null })] }), "implementation-not-merged"],
-    [issue({ linkedPullRequests: [pr()], scopeHistory: { readable: true, closedAt: ["2026-10-01T10:00:02Z"], reopenedAt: ["2026-10-04T10:00:00Z"], renamedAt: [], bodyRevisions: [] } }),
+    // a close before the merge, reopened after it (.github#334: a close after the merge is covered below)
+    [issue({ linkedPullRequests: [pr()], scopeHistory: { readable: true, closedAt: ["2026-09-30T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"], renamedAt: [], bodyRevisions: [] } }),
       "scope-changed-after-implementation"],
   ];
   for (const [candidate, code] of cases) {
@@ -1643,6 +1741,148 @@ test("deployment-receipt: the shared integration-merge gates run first and are u
   assert.equal(diverged.code, "integration-history-diverged");
   assert.equal(receiptReads, 0, "no receipt is consulted before every shared gate passed");
   await assert.rejects(() => evaluateIssueForDeploymentReceiptCompletion(issue(), context({ repository: FE })), /findReceipt/u);
+});
+
+test("deployment-receipt: a reopen undoing a close after every merge is ignored only when that close came before production (.github#334)", async () => {
+  const receiptAt = (statusCreatedAt, deploymentId = 900, sha = RECEIPT_SHA) => ({
+    deploymentId, sha, environment: "Production", creator: "vercel[bot]", createdAt: statusCreatedAt,
+    statusId: deploymentId * 10, statusState: "success", statusCreatedAt,
+  });
+  // newest receipt (a later Promote) is what findReceipt returns; production time comes from the earliest one
+  const newest = receiptAt("2026-10-20T10:00:00Z", 901, OLD_RECEIPT_SHA);
+  const earliestAt = "2026-10-08T10:01:00Z";
+  let earliestReads = 0;
+  const receiptContext = (overrides = {}) => context({
+    repository: FE,
+    findReceipt: async () => newest,
+    findEarliestReceipt: async () => { earliestReads += 1; return { receipt: receiptAt(earliestAt), complete: true }; },
+    ...overrides,
+  });
+  const pr = linkedPr({ repository: FE, headRepository: FE });
+  const history = (overrides) => ({ readable: true, closedAt: [], reopenedAt: [], renamedAt: [], bodyRevisions: [], ...overrides });
+  const evaluate = (scopeHistory, overrides) => evaluateIssueForDeploymentReceiptCompletion(
+    issue({ linkedPullRequests: [pr], scopeHistory }), receiptContext(overrides));
+
+  // merged 2026-10-01T10:00:00Z, closed by hand after the merge and before production, reopened (release QA) -> closes,
+  // although the newest receipt (2026-10-20) is newer than the reopen: the earliest receipt decides
+  const humanEarly = history({ closedAt: ["2026-10-02T10:00:00Z"], reopenedAt: ["2026-10-09T10:00:00Z"] });
+  const completed = await evaluate(humanEarly);
+  assert.equal(completed.action, "close-completed");
+  assert.equal(completed.code, "production-receipt-complete");
+  assert.match(completed.detail, /PR #10 \(1111111\) is in production receipt deployment 901/u);
+  assert.equal(earliestReads, 1);
+  // the same Issue under integration-merge still blocks: every reopen after the last merge counts there
+  const strict = await evaluateIssueForIntegrationCompletion(issue({ linkedPullRequests: [pr], scopeHistory: humanEarly }), context({ repository: FE }));
+  assert.equal(strict.code, "scope-changed-after-implementation");
+  assert.match(strict.detail, /reopened at 2026-10-09T10:00:00Z/u);
+
+  // keyword close at the merge (same second), reopened -> treated like a human early close: closes
+  assert.equal((await evaluate(history({ closedAt: ["2026-10-01T10:00:00Z"], reopenedAt: ["2026-10-02T09:00:00Z"] }))).code,
+    "production-receipt-complete");
+
+  // engine-style close after the receipt, then a reopen ("not done") -> counts
+  const engineClose = await evaluate(history({ closedAt: ["2026-10-08T11:00:00Z"], reopenedAt: ["2026-10-09T09:00:00Z"] }));
+  assert.equal(engineClose.code, "scope-changed-after-implementation");
+  assert.match(engineClose.detail, /reopened at 2026-10-09T09:00:00Z after a close at 2026-10-08T11:00:00Z; the close they undo came at or after production \(2026-10-08T10:01:00Z\)/u);
+  assert.equal(engineClose.evidence, undefined);
+  // a close exactly at production time counts too
+  assert.equal((await evaluate(history({ closedAt: [earliestAt], reopenedAt: ["2026-10-09T09:00:00Z"] }))).code,
+    "scope-changed-after-implementation");
+  // an early close, reopen, then an engine close and a second reopen -> the second reopen counts
+  assert.equal((await evaluate(history({
+    closedAt: ["2026-10-02T10:00:00Z", "2026-10-08T11:00:00Z"], reopenedAt: ["2026-10-03T10:00:00Z", "2026-10-09T09:00:00Z"],
+  }))).code, "scope-changed-after-implementation");
+
+  // production time unknown -> counts: no findEarliestReceipt (workflow-run), a cut-off window, no containing receipt
+  for (const overrides of [
+    { findEarliestReceipt: undefined },
+    { findEarliestReceipt: async () => ({ receipt: receiptAt(earliestAt), complete: false }) },
+    { findEarliestReceipt: async () => ({ receipt: null, complete: true }) },
+  ]) {
+    const unknown = await evaluate(humanEarly, overrides);
+    assert.equal(unknown.code, "scope-changed-after-implementation");
+    assert.match(unknown.detail, /reopened at 2026-10-09T10:00:00Z after a close at 2026-10-02T10:00:00Z; the time the merges reached production is unknown/u);
+  }
+
+  // no ignored reopen -> the earliest receipt is never looked up
+  earliestReads = 0;
+  assert.equal((await evaluate(history({}))).code, "production-receipt-complete");
+  assert.equal(earliestReads, 0);
+
+  // a close before the merge, reopened after it (a merge between close and reopen) -> counts without any receipt lookup
+  const closedBeforeMerge = await evaluate(history({ closedAt: ["2026-09-30T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"] }));
+  assert.equal(closedBeforeMerge.code, "scope-changed-after-implementation");
+  assert.match(closedBeforeMerge.detail, /reopened at 2026-10-04T10:00:00Z/u);
+  assert.equal(earliestReads, 0);
+  // two PRs: closed after the first merge, the second merged before the reopen -> counts
+  const twoPrs = await evaluateIssueForDeploymentReceiptCompletion(issue({
+    linkedPullRequests: [pr, linkedPr({ number: 11, mergedAt: "2026-10-03T10:00:00Z", mergeCommitSha: MERGE_2, repository: FE, headRepository: FE })],
+    scopeHistory: history({ closedAt: ["2026-10-02T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"] }),
+  }), receiptContext());
+  assert.equal(twoPrs.code, "scope-changed-after-implementation");
+
+  // a title rename after the merge still blocks, even next to an ignored reopen
+  const renamed = await evaluate(history({ closedAt: ["2026-10-02T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"], renamedAt: ["2026-10-05T10:00:00Z"] }));
+  assert.equal(renamed.code, "scope-changed-after-implementation");
+  assert.match(renamed.detail, /title changed at 2026-10-05T10:00:00Z/u);
+  assert.doesNotMatch(renamed.detail, /reopened at/u);
+
+  // a real body text edit after the merge still blocks
+  const edited = await evaluateIssueForDeploymentReceiptCompletion(issue({
+    linkedPullRequests: [pr],
+    lastEditedAt: "2026-10-03T10:00:00Z",
+    scopeHistory: history({
+      bodyRevisions: [
+        { editedAt: "2026-09-01T10:00:00Z", body: "## Problem\nold" },
+        { editedAt: "2026-10-03T10:00:00Z", body: "## Problem\nnew scope" },
+      ],
+    }),
+  }), receiptContext());
+  assert.equal(edited.code, "scope-changed-after-implementation");
+  assert.match(edited.detail, /text edited at 2026-10-03T10:00:00Z/u);
+});
+
+const reopenTimeline = (closedAt, reopenedAt) => ({
+  totalCount: 2,
+  nodes: [{ __typename: "ClosedEvent", createdAt: closedAt }, { __typename: "ReopenedEvent", createdAt: reopenedAt }],
+});
+
+test("deployment-receipt sweep: the earliest valid receipt containing the merge is production time, not the newest (.github#334)", async () => {
+  const NEW_SHA = "5555555555555555555555555555555555555555";
+  const twoReceipts = (closedAt, reopenedAt, options = {}) => receiptClient({
+    nodes: [{ ...receiptNode(), timelineItems: reopenTimeline(closedAt, reopenedAt) }],
+    // newest first: a later Promote (901, status 2026-10-20) and the first receipt with the merge (900, status 2026-10-08T10:01)
+    deployments: [deployment({ id: 901, sha: NEW_SHA, createdAt: "2026-10-20T10:00:00Z" }), deployment()],
+    deploymentStatuses: {
+      901: [deploymentStatus({ id: 9010, createdAt: "2026-10-20T10:01:00Z" })],
+      900: [deploymentStatus()],
+    },
+    ancestry: [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, NEW_SHA + "..." + HEAD, MERGE + "..." + RECEIPT_SHA, MERGE + "..." + NEW_SHA],
+    ...options,
+  });
+  // human close after the merge, before the first receipt; reopened after the later Promote -> closes
+  const early = twoReceipts("2026-10-05T10:00:00Z", "2026-10-21T10:00:00Z");
+  const [earlyResult] = (await receiptRun(early)).results;
+  assert.equal(earlyResult.decision.code, "closed-completed");
+  assert.match(earlyResult.decision.detail, /production receipt deployment 901/u);
+  // engine-style close after the first receipt (before the later Promote), then a reopen -> stays open
+  const engine = twoReceipts("2026-10-08T11:00:00Z", "2026-10-21T10:00:00Z");
+  const [engineResult] = (await receiptRun(engine)).results;
+  assert.equal(engineResult.decision.code, "scope-changed-after-implementation");
+  // production time is the Deployment created_at of the earliest containing receipt (900), not a status time
+  assert.match(engineResult.decision.detail, /production \(2026-10-08T10:00:00Z\)/u);
+  assert.equal(mutations(engine).filter((entry) => entry.startsWith("PATCH ")).length, 0);
+  // the Deployment window was cut off -> production time unknown -> stays open
+  const cut = twoReceipts("2026-10-05T10:00:00Z", "2026-10-21T10:00:00Z", {
+    deploymentPages: Array.from({ length: RECEIPT_MAX_PAGES }, (_, index) => (index === 0
+      ? [deployment({ id: 901, sha: NEW_SHA, createdAt: "2026-10-20T10:00:00Z" }), deployment()]
+        .concat(Array.from({ length: RECEIPT_PAGE_SIZE - 2 }, (_, n) => deployment({ id: 2000 + n, environment: "Preview" })))
+      : Array.from({ length: RECEIPT_PAGE_SIZE }, (_, n) => deployment({ id: 3000 + index * 100 + n, environment: "Preview" })))),
+  });
+  const cutReceipt = await receiptRun(cut);
+  assert.equal(cutReceipt.productionEvidence.truncated, true);
+  assert.equal(cutReceipt.results[0].decision.code, "scope-changed-after-implementation");
+  assert.match(cutReceipt.results[0].decision.detail, /production is unknown/u);
 });
 
 test("deployment-receipt: stale snapshot and Status are never inputs of the close", async () => {
@@ -1929,6 +2169,14 @@ const beRunCompletion = async (client) => runCompletion(client, {
   repository: BE, registry: await backendReceiptRegistry(), reconcileProjectStatus: false,
 });
 const closes = (client) => client.log.filter((entry) => entry.startsWith("PATCH "));
+
+test("backend workflow-run: a reopen after a post-merge close always counts (only the newest receipt is trusted, .github#334)", async () => {
+  const client = beClient({ nodes: [{ ...beNode(), timelineItems: reopenTimeline("2026-10-02T10:00:00Z", "2026-10-09T10:00:00Z") }] });
+  const [result] = (await beRunCompletion(client)).results;
+  assert.equal(result.decision.code, "scope-changed-after-implementation");
+  assert.match(result.decision.detail, /the time the merges reached production is unknown/u);
+  assert.equal(closes(client).length, 0);
+});
 
 test("backend: the live record is switched and validates with the workflow-run verifier; the manual record is refused", async () => {
   const live = loadRegistry().repositories.find((profile) => profile.repository === BE);
@@ -2505,7 +2753,13 @@ test("early close: one comment on an Issue closed before its merge reached produ
     "a valid Production or Production – chipin-frontend receipt by vercel[bot]"));
   assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
   assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
-  assert.match(comment.body, /Reopen it only if the work is not done\. .* needs a fresh linked PR\./u);
+  assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./u);
+  assert.doesNotMatch(comment.body, /fresh linked PR/u);
+  // the backend's workflow-run verifier trusts only the newest receipt: production time is unknown, a reopen counts (.github#334)
+  const beProfile = (await backendReceiptRegistry()).repositories.find((candidate) => candidate.repository === BE);
+  const beBody = renderEarlyCloseComment(beProfile, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] }, "the latest valid receipt");
+  assert.match(beBody, /Reopen it only if the work is not done\. A reopen after the merge is a scope change for the completion engine of this repository, so the reopened Issue then needs a fresh linked PR\./u);
+  assert.doesNotMatch(beBody, /closes it after the release/u);
   assert.match(comment.body, /docs\/workflow\/completion\.md/u);
   assert.match(formatCompletionSummary(receipt), /- Early close comments: on \(created 1, updated 0, unchanged 0, failed 0\)/u);
   // the Issue itself is never touched: no Issue PATCH, no reopen
