@@ -1631,7 +1631,8 @@ test("deployment-receipt: the shared integration-merge gates run first and are u
     [issue({ linkedPullRequests: [pr({ headRepository: "evil/fork" })] }), "ambiguous-development"],
     [issue({ linkedPullRequests: [pr({ baseRefName: "dev" })] }), "ambiguous-development"],
     [issue({ linkedPullRequests: [pr({ mergedAt: null, mergeCommitSha: null })] }), "implementation-not-merged"],
-    [issue({ linkedPullRequests: [pr()], scopeHistory: { readable: true, closedAt: ["2026-10-01T10:00:02Z"], reopenedAt: ["2026-10-04T10:00:00Z"], renamedAt: [], bodyRevisions: [] } }),
+    // a close before the merge, reopened after it (.github#334: a close after the merge is covered below)
+    [issue({ linkedPullRequests: [pr()], scopeHistory: { readable: true, closedAt: ["2026-09-30T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"], renamedAt: [], bodyRevisions: [] } }),
       "scope-changed-after-implementation"],
   ];
   for (const [candidate, code] of cases) {
@@ -1643,6 +1644,62 @@ test("deployment-receipt: the shared integration-merge gates run first and are u
   assert.equal(diverged.code, "integration-history-diverged");
   assert.equal(receiptReads, 0, "no receipt is consulted before every shared gate passed");
   await assert.rejects(() => evaluateIssueForDeploymentReceiptCompletion(issue(), context({ repository: FE })), /findReceipt/u);
+});
+
+test("deployment-receipt: a reopen undoing a manual close made after the merge is ignored; other scope changes block (.github#334)", async () => {
+  const validReceipt = {
+    deploymentId: 900, sha: RECEIPT_SHA, environment: "Production", creator: "vercel[bot]", createdAt: "2026-10-08T10:00:00Z",
+    statusId: 9000, statusState: "success", statusCreatedAt: "2026-10-08T10:01:00Z",
+  };
+  const receiptContext = context({ repository: FE, findReceipt: async () => validReceipt });
+  const pr = linkedPr({ repository: FE, headRepository: FE });
+  const history = (overrides) => ({ readable: true, closedAt: [], reopenedAt: [], renamedAt: [], bodyRevisions: [], ...overrides });
+
+  // merged 2026-10-01T10:00:00Z, closed by hand after the merge, reopened (release QA admission) -> completes
+  const reopenedAfterEarlyClose = issue({
+    linkedPullRequests: [pr],
+    scopeHistory: history({ closedAt: ["2026-10-02T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"] }),
+  });
+  const completed = await evaluateIssueForDeploymentReceiptCompletion(reopenedAfterEarlyClose, receiptContext);
+  assert.equal(completed.action, "close-completed");
+  assert.equal(completed.code, "production-receipt-complete");
+  assert.match(completed.detail, /PR #10 \(1111111\) is in production receipt deployment 900/u);
+  // the same Issue under integration-merge still blocks: every reopen after the last merge counts there
+  const strict = await evaluateIssueForIntegrationCompletion(
+    reopenedAfterEarlyClose, context({ repository: FE }));
+  assert.equal(strict.code, "scope-changed-after-implementation");
+  assert.match(strict.detail, /reopened at 2026-10-04T10:00:00Z/u);
+
+  // a close before the merge, reopened after it -> the reopen still counts
+  const closedBeforeMerge = await evaluateIssueForDeploymentReceiptCompletion(issue({
+    linkedPullRequests: [pr],
+    scopeHistory: history({ closedAt: ["2026-09-30T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"] }),
+  }), receiptContext);
+  assert.equal(closedBeforeMerge.code, "scope-changed-after-implementation");
+  assert.match(closedBeforeMerge.detail, /reopened at 2026-10-04T10:00:00Z/u);
+
+  // a title rename after the merge still blocks, even next to an ignored reopen
+  const renamed = await evaluateIssueForDeploymentReceiptCompletion(issue({
+    linkedPullRequests: [pr],
+    scopeHistory: history({ closedAt: ["2026-10-02T10:00:00Z"], reopenedAt: ["2026-10-04T10:00:00Z"], renamedAt: ["2026-10-05T10:00:00Z"] }),
+  }), receiptContext);
+  assert.equal(renamed.code, "scope-changed-after-implementation");
+  assert.match(renamed.detail, /title changed at 2026-10-05T10:00:00Z/u);
+  assert.doesNotMatch(renamed.detail, /reopened at/u);
+
+  // a real body text edit after the merge still blocks
+  const edited = await evaluateIssueForDeploymentReceiptCompletion(issue({
+    linkedPullRequests: [pr],
+    lastEditedAt: "2026-10-03T10:00:00Z",
+    scopeHistory: history({
+      bodyRevisions: [
+        { editedAt: "2026-09-01T10:00:00Z", body: "## Problem\nold" },
+        { editedAt: "2026-10-03T10:00:00Z", body: "## Problem\nnew scope" },
+      ],
+    }),
+  }), receiptContext);
+  assert.equal(edited.code, "scope-changed-after-implementation");
+  assert.match(edited.detail, /text edited at 2026-10-03T10:00:00Z/u);
 });
 
 test("deployment-receipt: stale snapshot and Status are never inputs of the close", async () => {
@@ -2505,7 +2562,8 @@ test("early close: one comment on an Issue closed before its merge reached produ
     "a valid Production or Production – chipin-frontend receipt by vercel[bot]"));
   assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
   assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
-  assert.match(comment.body, /Reopen it only if the work is not done\. .* needs a fresh linked PR\./u);
+  assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change; a title or body text change is\./u);
+  assert.doesNotMatch(comment.body, /fresh linked PR/u);
   assert.match(comment.body, /docs\/workflow\/completion\.md/u);
   assert.match(formatCompletionSummary(receipt), /- Early close comments: on \(created 1, updated 0, unchanged 0, failed 0\)/u);
   // the Issue itself is never touched: no Issue PATCH, no reopen

@@ -136,6 +136,7 @@ export async function evaluateIssueForIntegrationCompletion(issue, {
   integrationHeadSha,
   containsCommit,
   readScopeHistory: readHistory,
+  countEveryReopenAfterMerge = true,
 } = {}) {
   if (typeof repository !== "string" || typeof integrationBranch !== "string" || !integrationBranch) {
     throw new Error("repository and integrationBranch are required");
@@ -248,8 +249,10 @@ export async function evaluateIssueForIntegrationCompletion(issue, {
   // itself is terminal evidence and the integration branch is the default branch, so GitHub's native
   // auto-close (or the engine) closes right after the merge; a human reopen after that means "not done":
   // every reopen after the last merge counts, and the Issue stays open until a fresh linked PR merges.
+  // deployment-receipt passes countEveryReopenAfterMerge: false (.github#334): its completion waits for a
+  // production receipt, so the #178 refinement in resolveScopeFreshnessFloor decides alone.
   const lastMergedAt = latestTimestamp(mergedAtValues);
-  const lateReopens = (issue.scopeHistory?.reopenedAt ?? [])
+  const lateReopens = (countEveryReopenAfterMerge ? (issue.scopeHistory?.reopenedAt ?? []) : [])
     .filter((reopenedAt) => isAfter(reopenedAt, lastMergedAt))
     .map((reopenedAt) => ({ at: reopenedAt, kind: "reopened" }));
   const reasons = [...(freshness.reasons ?? []), ...lateReopens]
@@ -1156,7 +1159,8 @@ const describeReceipt = (receipt) => "deployment " + receipt.deploymentId + " ("
  *
  * Every gate of integration-merge runs first, unchanged (evaluateIssueForIntegrationCompletion: Development
  * link identity, complete linkage, same-repository PRs, no linked branches, blockers and sub-issues, merged
- * into the integration branch and still on its head, scope freshness). Then every linked PR's merge commit must
+ * into the integration branch and still on its head, scope freshness), except that a reopen undoing a manual
+ * close made after every merge is ignored (the #178 refinement alone, .github#334). Then every linked PR's merge commit must
  * be contained in some valid production receipt (findReceipt). All contained -> `close-completed`
  * (`production-receipt-complete`); otherwise `awaiting-production`. Both carry `evidence.pullRequests`.
  */
@@ -1171,6 +1175,7 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
   if (typeof findReceipt !== "function") throw new Error("findReceipt callback is required");
   const integration = await evaluateIssueForIntegrationCompletion(issue, {
     repository, integrationBranch, integrationHeadSha, containsCommit, readScopeHistory: readHistory,
+    countEveryReopenAfterMerge: false,
   });
   if (integration.action !== "close-completed") return integration;
 
@@ -1589,8 +1594,8 @@ export function renderEarlyCloseComment(profile, row, label) {
     "",
     "What to do:",
     "- Leave this Issue closed if the work is done. Nothing else is needed.",
-    "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine,"
-      + " so the reopened Issue then needs a fresh linked PR.",
+    "- Reopen it if it should stay open until production. The completion engine then closes it after the release:"
+      + " a reopen that undoes this close is not a scope change; a title or body text change is.",
     "- Close Issues of " + profile.repository + " by hand only after production ([completion rules](" + COMPLETION_DOCS_URL + ")).",
     "",
     "Written by the completion engine. It updates this comment only if these facts change and never reopens or edits the Issue.",

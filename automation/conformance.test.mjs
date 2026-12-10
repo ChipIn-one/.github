@@ -1178,7 +1178,8 @@ test('CLOSED_BEFORE_PRODUCTION: a human close before the merge reached productio
   assert.match(findings[0].message, /#464 \(closed \d{4}-\d{2}-\d{2} by syllik; PR #1464 2222222 not in production\)/);
   assert.doesNotMatch(findings[0].message, /#470/);
   assert.match(findings[0].remediation, /^Leave the Issue closed/);
-  assert.match(findings[0].remediation, /fresh linked PR/);
+  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change; a title or body text change is\)/);
+  assert.doesNotMatch(findings[0].remediation, /fresh linked PR/);
 });
 
 test('CLOSED_BEFORE_PRODUCTION: an engine close is ignored and evidence is not read', async () => {
