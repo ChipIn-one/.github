@@ -221,7 +221,15 @@ const DEPLOYMENT_CREATOR = /^[a-z\d](?:[a-z\d-]{0,38})(?:\[bot\])?$/i;
 // the receipt as the jobs API reports it (the `name:` of the job, or its job id when it has no `name:`) and
 // `task` the Deployment task. Only these keys go with the verifier, and only with it.
 export const PRODUCTION_EVIDENCE_VERIFIERS = Object.freeze(['workflow-run']);
-const WORKFLOW_RUN_EVIDENCE_KEYS = Object.freeze(['task', 'verifier', 'workflow', 'branch', 'job']);
+const REQUIRED_WORKFLOW_RUN_KEYS = Object.freeze(['task', 'verifier', 'workflow', 'branch', 'job']);
+// productionEvidence.payload (.github#337, optional, only with the verifier): the payload rule of the receipt.
+// `workers-app` = the app receipt of chipin-frontend's release-after-promote.yml (`Workers Production – chipin-app`):
+// exact keys, `run_id` a decimal string, `path` the registry workflow, `sha` the Deployment SHA and the app's SHA, the
+// three Workers with their SHAs and `index_sha256` (null for chipin-www). Checked by verifyWorkflowRunReceipt.
+export const PRODUCTION_RECEIPT_PAYLOADS = Object.freeze(['workers-app']);
+const WORKFLOW_RUN_EVIDENCE_KEYS = Object.freeze([...REQUIRED_WORKFLOW_RUN_KEYS, 'payload']);
+// the login of every GITHUB_TOKEN write, from any workflow of any branch
+const WORKFLOW_CREATOR = 'github-actions[bot]';
 const WORKFLOW_PATH = /^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/;
 // a job display name: printable, no leading or trailing whitespace (e.g. `record-receipt`, `deploy / deploy`)
 const JOB_NAME = /^[^\p{Cc}\p{Cf}\s](?:[^\p{Cc}\p{Cf}]*[^\p{Cc}\p{Cf}\s])?$/u;
@@ -294,6 +302,45 @@ function productionEvidenceEnvironment(where, value) {
   return Object.freeze([...value]);
 }
 
+// One productionEvidence mapping: `{ environment, creator }`, plus the workflow-run keys only with the verifier.
+function normalizeProductionEvidence(where, value, record) {
+  assertKeys(where, value, ['environment', 'creator'], WORKFLOW_RUN_EVIDENCE_KEYS);
+  const { creator } = value;
+  const environment = productionEvidenceEnvironment(`${where}.environment`, value.environment);
+  assertString(`${where}.creator`, creator, DEPLOYMENT_CREATOR);
+  const runKeys = WORKFLOW_RUN_EVIDENCE_KEYS.filter(key => Object.hasOwn(value, key));
+  // github-actions[bot] only through the workflow-run verifier, in the list and the mapping form (.github#337):
+  // any branch workflow with `deployments: write` posts as that login
+  if (runKeys.length === 0 && creator === WORKFLOW_CREATOR) {
+    fail('REGISTRY_VALUE', `${where}: creator ${WORKFLOW_CREATOR} needs verifier ${PRODUCTION_EVIDENCE_VERIFIERS.join(' | ')}`);
+  }
+  if (runKeys.length === 0) return { environment, creator };
+  const { task, verifier, workflow, branch, job } = value;
+  if (!Object.hasOwn(value, 'verifier')) {
+    fail('REGISTRY_VALUE', `${where}: ${runKeys.join(', ')} need verifier ${PRODUCTION_EVIDENCE_VERIFIERS.join(' | ')}`);
+  }
+  // the workflow-run verifier counts only the latest receipt of one environment (.github#287): no list
+  if (Array.isArray(environment)) {
+    fail('REGISTRY_VALUE', `${where}.environment: verifier ${verifier} needs a single environment name, not a list`);
+  }
+  assertEnum(`${where}.verifier`, verifier, PRODUCTION_EVIDENCE_VERIFIERS);
+  for (const key of REQUIRED_WORKFLOW_RUN_KEYS) {
+    if (!Object.hasOwn(value, key)) fail('REGISTRY_VALUE', `${where}: verifier ${verifier} needs "${key}"`);
+  }
+  assertString(`${where}.task`, task, DEPLOYMENT_TASK);
+  assertString(`${where}.workflow`, workflow, WORKFLOW_PATH);
+  assertString(`${where}.branch`, branch, BRANCH);
+  assertString(`${where}.job`, job, JOB_NAME);
+  if (branch !== record.branches.integration) {
+    fail('REGISTRY_VALUE', `${where}.branch: "${branch}" is not the integration branch "${record.branches.integration}"`);
+  }
+  if (Object.hasOwn(value, 'payload')) {
+    assertEnum(`${where}.payload`, value.payload, PRODUCTION_RECEIPT_PAYLOADS);
+    return { environment, creator, task, verifier, workflow, branch, job, payload: value.payload };
+  }
+  return { environment, creator, task, verifier, workflow, branch, job };
+}
+
 function normalizeRepository(record, index) {
   const where = `repositories[${index}]`;
   assertKeys(where, record,
@@ -316,38 +363,26 @@ function normalizeRepository(record, index) {
     if (!Object.hasOwn(record, 'productionEvidence')) {
       fail('REGISTRY_VALUE', `${where}: completion ${PRODUCTION_EVIDENCE_STRATEGY} needs productionEvidence { environment, creator }`);
     }
-    assertKeys(`${where}.productionEvidence`, record.productionEvidence, ['environment', 'creator'], WORKFLOW_RUN_EVIDENCE_KEYS);
-    const { creator } = record.productionEvidence;
-    const environment = productionEvidenceEnvironment(`${where}.productionEvidence.environment`, record.productionEvidence.environment);
-    assertString(`${where}.productionEvidence.creator`, creator, DEPLOYMENT_CREATOR);
+    if (Array.isArray(record.productionEvidence)) {
+      // per-environment evidence (.github#337): a list of entries, each with its own environment name(s), its one creator
+      // and, for a receipt our own workflow writes, its own workflow-run verifier. A Deployment belongs to the one entry
+      // that names its environment, so names never repeat across entries. No entry may accept github-actions[bot]
+      // without the verifier: any branch workflow with `deployments: write` posts as that login.
+      if (record.productionEvidence.length === 0) fail('REGISTRY_VALUE', `${where}.productionEvidence: an empty list`);
+      const entries = record.productionEvidence.map((entry, i) => {
+        const at = `${where}.productionEvidence[${i}]`;
+        return Object.freeze(normalizeProductionEvidence(at, entry, record));
+      });
+      const names = entries.flatMap(entry => (typeof entry.environment === 'string' ? [entry.environment] : entry.environment));
+      if (new Set(names).size !== names.length) {
+        fail('REGISTRY_VALUE', `${where}.productionEvidence: an environment name is named by more than one entry`);
+      }
+      productionEvidence = entries;
+    } else {
+      productionEvidence = normalizeProductionEvidence(`${where}.productionEvidence`, record.productionEvidence, record);
+    }
     if (record.deploymentProfile !== 'production') {
       fail('REGISTRY_VALUE', `${where}: completion ${PRODUCTION_EVIDENCE_STRATEGY} needs deploymentProfile production`);
-    }
-    productionEvidence = { environment, creator };
-    const runKeys = WORKFLOW_RUN_EVIDENCE_KEYS.filter(key => Object.hasOwn(record.productionEvidence, key));
-    if (runKeys.length > 0) {
-      const { task, verifier, workflow, branch, job } = record.productionEvidence;
-      if (!Object.hasOwn(record.productionEvidence, 'verifier')) {
-        fail('REGISTRY_VALUE', `${where}.productionEvidence: ${runKeys.join(', ')} need verifier ${PRODUCTION_EVIDENCE_VERIFIERS.join(' | ')}`);
-      }
-      // the workflow-run verifier counts only the latest receipt of one environment (.github#287): no list
-      if (Array.isArray(environment)) {
-        fail('REGISTRY_VALUE', `${where}.productionEvidence.environment: verifier ${verifier} needs a single environment name, not a list`);
-      }
-      assertEnum(`${where}.productionEvidence.verifier`, verifier, PRODUCTION_EVIDENCE_VERIFIERS);
-      for (const key of WORKFLOW_RUN_EVIDENCE_KEYS) {
-        if (!Object.hasOwn(record.productionEvidence, key)) {
-          fail('REGISTRY_VALUE', `${where}.productionEvidence: verifier ${verifier} needs "${key}"`);
-        }
-      }
-      assertString(`${where}.productionEvidence.task`, task, DEPLOYMENT_TASK);
-      assertString(`${where}.productionEvidence.workflow`, workflow, WORKFLOW_PATH);
-      assertString(`${where}.productionEvidence.branch`, branch, BRANCH);
-      assertString(`${where}.productionEvidence.job`, job, JOB_NAME);
-      if (branch !== record.branches.integration) {
-        fail('REGISTRY_VALUE', `${where}.productionEvidence.branch: "${branch}" is not the integration branch "${record.branches.integration}"`);
-      }
-      productionEvidence = { environment, creator, task, verifier, workflow, branch, job };
     }
   } else if (Object.hasOwn(record, 'productionEvidence')) {
     fail('REGISTRY_VALUE', `${where}.productionEvidence: only completion ${PRODUCTION_EVIDENCE_STRATEGY} reads production evidence`);

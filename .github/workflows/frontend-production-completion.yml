@@ -3,21 +3,24 @@
 # whether the engine runs at all come from the registry record of the pinned checkout (this repository's master).
 # Since .github#217 the record says `completion: deployment-receipt`, `capabilities.completion: automatic` and
 # `completionRunner: org-sweep`: by owner decision (2026-10-22) chipin-frontend has no completion caller of its own, so
-# this run is the only FE completion writer. It closes an Issue once every linked PR's merge commit is in a valid
-# Vercel `Production` or `Production – chipin-frontend` receipt (registry names, .github#287; written by vercel[bot]
-# at Promote to Production) and moves Todo / In Progress to
+# this run is the only FE completion writer. It closes an Issue once every linked PR's merge commit is in the newest
+# production receipt across the registry's per-environment evidence (.github#337), which must be valid: a Vercel
+# `Production` or `Production – chipin-frontend` receipt (registry names, .github#287; written by vercel[bot] at Promote
+# to Production) or a `Workers Production – chipin-app` receipt of release-after-promote.yml, proven against its run
+# (chipin-frontend#1215). It moves Todo / In Progress to
 # `Awaiting release` for merged but not yet promoted work (the repository GITHUB_TOKEN cannot write the org Project).
 # Latency (.github#228): within minutes of the Promote when chipin-frontend forwards its successful vercel[bot]
-# Production deployment as repository_dispatch `frontend-production-deployed` (chipin-frontend#559); otherwise on the
+# Production deployment, or its release-followup.yml the Workers app receipt after a release, as repository_dispatch
+# `frontend-production-deployed` (chipin-frontend#559); otherwise on the
 # next push to master here or the next schedule run, which GitHub throttles (observed every ~5-6 hours, not the hourly
 # cadence the cron asks for). Conformance checks that this workflow keeps covering the repository
 # (COMPLETION_SWEEP_MISSING). Emergency switch-off: set `capabilities.completion: manual` AND drop `completionRunner`
 # in the frontend record (validation rejects org-sweep with manual); CHIPIN_COMPLETION_SKIP_MANUAL=1 then makes this run
 # a green no-op (harmless while the record is automatic). Rollback to the dev/main record needs no change here.
 # Runs only trusted master code: pushes to master, the schedule and repository_dispatch, which GitHub always runs from
-# the default branch; there is no branch-selectable workflow_dispatch. The dispatch payload (deployment id, SHA) is only
-# a hint and is never read: the engine re-reads the Vercel `Production` / `Production – chipin-frontend` receipt itself
-# (registry names, .github#287), so a forged dispatch can at most
+# the default branch; there is no branch-selectable workflow_dispatch. The dispatch payload `{ deployment_id, sha }`
+# (the Vercel Deployment, or the Workers app receipt) is only a hint and is never read: the engine re-reads every
+# receipt itself (registry names, .github#287, #337), so a forged dispatch can at most
 # start an ordinary sweep run.
 name: Frontend production completion
 

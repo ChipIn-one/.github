@@ -10,6 +10,7 @@ import {
   RECEIPT_PAGE_SIZE,
   RECEIPT_STATUS_PAGE_SIZE,
   JOB_LOG_MAX_CHARS,
+  createLatestReceiptResolver,
   createReceiptResolver,
   deploymentReceiptAwaitingVerifier,
   EARLY_CLOSE_COMMENT_MARKER,
@@ -1113,13 +1114,30 @@ const MERGE_2 = "3333333333333333333333333333333333333333";
 const FE_PRODUCTION = "Production \u2013 chipin-frontend";
 const SITE_PRODUCTION = "Production \u2013 chipin-site";
 const FE_PRODUCTION_ENVIRONMENTS = ["Production", FE_PRODUCTION];
+// the Workers app receipt environment of chipin-frontend's release-after-promote.yml (.github#337), U+2013 as well
+const WORKERS_APP = "Workers Production \u2013 chipin-app";
+const WORKERS_EVIDENCE = Object.freeze({
+  environment: WORKERS_APP, creator: "github-actions[bot]", task: "deploy:workers-production", verifier: "workflow-run",
+  workflow: ".github/workflows/release-after-promote.yml", branch: "master", job: "receipt", payload: "workers-app",
+});
 
 // the live frontend record with the engine on (.github#217)
 const ENGINE_ON = /^      completion: automatic {5}# automatic \| manual; engine on since #217 \(Promote evidence checked in cutover step 7\)$/mu;
+// the per-environment productionEvidence block of the live frontend record (.github#337), with its comment lines
+const FE_EVIDENCE_BLOCK = /^(?:    #[^\n]*\n)*    productionEvidence:\n(?:      - [^\n]*\n)+/mu;
+// The frontend record before .github#337: one productionEvidence mapping, Vercel receipts only. The mapping form stays
+// supported (any valid receipt that contains the merge counts, createReceiptResolver), so the Vercel tests below keep
+// running on it; the live per-environment record has its own tests (".github#337").
 async function receiptRegistry() {
   const live = await readFile(new URL("../workflow-registry.yaml", import.meta.url), "utf8");
   assert.match(live, ENGINE_ON, "the live frontend record has the engine on");
-  return loadRegistry({ text: live });
+  assert.match(live, FE_EVIDENCE_BLOCK, "the live frontend record has per-environment evidence");
+  return loadRegistry({ text: live.replace(FE_EVIDENCE_BLOCK,
+    '    productionEvidence: { environment: [Production, "Production \u2013 chipin-frontend"], creator: "vercel[bot]" }\n') });
+}
+// the live frontend record, per-environment evidence (.github#337)
+async function liveRegistry() {
+  return loadRegistry({ text: await readFile(new URL("../workflow-registry.yaml", import.meta.url), "utf8") });
 }
 // the frontend record switched back off (the .github#216 state, rollback of .github#217): org-sweep needs automatic,
 // so the runner returns to its default
@@ -1217,13 +1235,17 @@ test("deployment-receipt: the cutover registry record validates and runs the new
   assert.equal(profile.capabilities.completion, "automatic");
   // .github#287: the old `Production` and the per-project `Production – chipin-frontend` (U+2013), never the site's
   assert.deepEqual(profile.productionEvidence, { environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" });
+  // .github#337: the live record names both kinds, each with its own evidence; no creator list
+  const live = (await liveRegistry()).repositories.find((candidate) => candidate.repository === FE);
+  assert.deepEqual(live.productionEvidence, [{ environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" }, WORKERS_EVIDENCE]);
+  assert.ok(live.productionEvidence.every((kind) => typeof kind.creator === "string"));
   // .github#217: no FE caller, the org sweep is the only runner
   assert.equal(profile.completionRunner, "org-sweep");
   assert.deepEqual(profile.branches, { default: "master", integration: "master", promotion: null });
   // the engine-off record (.github#216, rollback of #217) keeps strategy and evidence
   const off = (await engineOffRegistry()).repositories.find((candidate) => candidate.repository === FE);
   assert.equal(off.completion, "deployment-receipt");
-  assert.deepEqual(off.productionEvidence, profile.productionEvidence);
+  assert.deepEqual(off.productionEvidence, live.productionEvidence);
   assert.equal(off.capabilities.completion, "manual");
   assert.equal(off.completionRunner, "repository");
 });
@@ -2754,6 +2776,7 @@ test("early close: one comment on an Issue closed before its merge reached produ
   assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
   assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
   assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./u);
+  assert.doesNotMatch(comment.body, /a production deployment was made between the merge and this close/u, "mapping form: no list-form clause");
   assert.doesNotMatch(comment.body, /fresh linked PR/u);
   // the backend's workflow-run verifier trusts only the newest receipt: production time is unknown, a reopen counts (.github#334)
   const beProfile = (await backendReceiptRegistry()).repositories.find((candidate) => candidate.repository === BE);
@@ -2995,4 +3018,569 @@ test("early close: the CLI turns the comment on by default and the composite act
   const action = await readFile(new URL("./completion-action/action.yml", import.meta.url), "utf8");
   assert.match(action, /early-close-comment:\n(?:.*\n)*? {4}default: "true"/u);
   assert.match(action, /false\) export CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT=0 ;;/u);
+});
+
+// ---- per-environment evidence: Workers production receipts (.github#337, chipin-frontend#1215 PR G) ----
+
+const WK_RUN = 7000;
+const WK_RUN_URL = (id) => "https://github.com/ChipIn-one/chipin-frontend/actions/runs/" + id;
+const WK_WORKFLOW = ".github/workflows/release-after-promote.yml";
+const WORKERS_SITE = "Workers Production \u2013 chipin-site";
+const WORKERS_WWW = "Workers Production \u2013 chipin-www";
+const SITE_SHA = "6666666666666666666666666666666666666666";
+const UUID = (digit) => digit.repeat(8) + "-" + digit.repeat(4) + "-" + digit.repeat(4) + "-" + digit.repeat(4) + "-" + digit.repeat(12);
+
+/** The app receipt payload of scripts/workers-receipt.mjs (chipin-frontend#1325): run_id a string, www index null. */
+function workersPayload({ runId = WK_RUN, sha = RECEIPT_SHA, targets = "app+site", kind = "release", tag = "v1.2.3" } = {}) {
+  const worker = (digit, workerSha, index) => ({
+    version_id: UUID(digit), tag, sha: workerSha, release_run_id: "6000", cloudflare_deployment_id: UUID(String(Number(digit) + 1)), index_sha256: index,
+  });
+  return {
+    run_id: String(runId), path: WK_WORKFLOW, kind, targets, tag, sha,
+    workers: { "chipin-app": worker("1", sha, "a".repeat(64)), "chipin-site": worker("3", SITE_SHA, "b".repeat(64)), "chipin-www": worker("5", SITE_SHA, null) },
+    reanchored: {},
+  };
+}
+function wkDeployment({
+  id = 800, sha = RECEIPT_SHA, runId = WK_RUN, createdAt = "2026-10-09T10:05:00Z", environment = WORKERS_APP,
+  creator = "github-actions[bot]", task = "deploy:workers-production", payload,
+} = {}) {
+  return { id, sha, ref: sha, task, environment, creator: { login: creator }, created_at: createdAt, payload: payload === undefined ? workersPayload({ runId, sha }) : payload };
+}
+function wkStatus({ id = 8000, runId = WK_RUN, createdAt = "2026-10-09T10:05:01Z", state = "success", creator = "github-actions[bot]", logUrl } = {}) {
+  return { id, state, creator: { login: creator }, created_at: createdAt, environment: WORKERS_APP, log_url: logUrl ?? WK_RUN_URL(runId) };
+}
+function wkRun({ id = WK_RUN, ...overrides } = {}) {
+  return {
+    id, path: WK_WORKFLOW, event: "workflow_dispatch", head_branch: "master", status: "completed", conclusion: "success",
+    head_sha: RUN_HEAD, run_number: id - 6900, run_attempt: 1,
+    created_at: "2026-10-09T10:00:00Z", run_started_at: "2026-10-09T10:00:00Z", updated_at: "2026-10-09T10:06:00Z",
+    html_url: WK_RUN_URL(id), repository: { full_name: FE }, head_repository: { full_name: FE }, ...overrides,
+  };
+}
+// release-after-promote.yml has exactly one job, `receipt` (chipin-frontend#1325)
+function wkJobs({ runId = WK_RUN, receiptJob = {} } = {}) {
+  const jobs = [{ id: runId * 10 + 1, name: "receipt", conclusion: "success", started_at: "2026-10-09T10:00:10Z", completed_at: "2026-10-09T10:05:30Z", ...receiptJob }];
+  return { total_count: jobs.length, jobs };
+}
+const vercelReceipt = (options = {}) => deployment({ environment: FE_PRODUCTION, ...options });
+const vercelStatus = (options = {}) => deploymentStatus({ environment: FE_PRODUCTION, ...options });
+
+/**
+ * Fake chipin-frontend for the live per-environment record: Deployments per environment name (only the registry names
+ * may be read), statuses, release-after-promote runs, jobs and job logs (missing = 404). `ancestry` as in beClient.
+ */
+function workersClient({
+  nodes = [receiptNode()],
+  deployments = { [WORKERS_APP]: [wkDeployment()] },
+  statuses = { 800: [wkStatus()] },
+  runs = { [WK_RUN]: wkRun() },
+  jobs = { [WK_RUN]: wkJobs() },
+  jobLogs = { [WK_RUN * 10 + 1]: [receiptNotice(800, RECEIPT_SHA)] },
+  ancestry = [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD, MERGE + "..." + RECEIPT_SHA],
+  newestRuns,
+  compareErrors = {},
+} = {}) {
+  const log = [];
+  const listedRuns = newestRuns ?? Object.values(runs).filter((run) => !(run instanceof Error) && run.path === WK_WORKFLOW)
+    .sort((left, right) => right.run_number - left.run_number);
+  const answer = (table, key, path) => {
+    const value = table[key];
+    if (value instanceof Error) throw value;
+    if (value === undefined) throw new Error("GET " + path + " -> 404: Not Found");
+    return value;
+  };
+  return {
+    log,
+    graphql: async (query) => {
+      if (!query.includes("query FrontendCompletionCandidates")) throw new Error("unexpected GraphQL: " + query.split("\n")[0]);
+      return { repository: { issues: { totalCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes } } };
+    },
+    listAll: async (path) => {
+      if (path.endsWith("/dependencies/blocked_by") || path.endsWith("/sub_issues")) return [];
+      throw new Error("unexpected list path: " + path);
+    },
+    requestText: async (path) => {
+      log.push("GET " + path);
+      const match = /^\/repos\/ChipIn-one\/chipin-frontend\/actions\/jobs\/(\d+)\/logs$/u.exec(path);
+      if (!match) throw new Error("unexpected text request: " + path);
+      const value = answer(jobLogs, match[1], path);
+      return Array.isArray(value) ? jobLog(value) : value;
+    },
+    request: async (path, options = {}) => {
+      log.push((options.method ?? "GET") + " " + path);
+      assert.ok(path.startsWith("/repos/" + FE + "/"), "only the frontend repository is read: " + path);
+      if (path.endsWith("/commits/heads/master")) return { sha: HEAD };
+      let match = /\/deployments\?environment=([^&]+)&per_page=(\d+)&page=(\d+)$/u.exec(path);
+      if (match) {
+        const name = decodeURIComponent(match[1]);
+        // the site and www receipts are informational: their environments are never read
+        assert.ok([...FE_PRODUCTION_ENVIRONMENTS, WORKERS_APP].includes(name), "unexpected environment " + name);
+        return (deployments[name] ?? []).slice((Number(match[3]) - 1) * Number(match[2]), Number(match[3]) * Number(match[2]));
+      }
+      if ((match = /\/deployments\/(\d+)\/statuses\?per_page=100$/u.exec(path))) return answer(statuses, match[1], path);
+      if ((match = /\/actions\/runs\/(\d+)$/u.exec(path))) return answer(runs, match[1], path);
+      if (path.endsWith("/actions/workflows/release-after-promote.yml/runs?per_page=100")) {
+        return { total_count: listedRuns.length, workflow_runs: listedRuns };
+      }
+      if ((match = /\/actions\/runs\/(\d+)\/jobs\?filter=all&per_page=100$/u.exec(path))) return answer(jobs, match[1], path);
+      if ((match = /\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/u.exec(path))) {
+        const error = compareErrors[match[1] + "..." + match[2]];
+        if (error) throw new Error(error);
+        return ancestry.includes(match[1] + "..." + match[2])
+          ? { status: "ahead", merge_base_commit: { sha: match[1] } }
+          : { status: "diverged", merge_base_commit: { sha: "ffffffffffffffffffffffffffffffffffffffff" } };
+      }
+      if (/\/issues\/\d+$/u.test(path) && (options.method ?? "GET") === "GET") {
+        return { state: "open", updated_at: "2026-10-07T10:00:00Z", sub_issues_summary: { total: 0, completed: 0, percent_completed: 0 } };
+      }
+      if (/\/issues\/\d+$/u.test(path) && options.method === "PATCH") {
+        assert.deepEqual(options.body, { state: "closed", state_reason: "completed" });
+        return { state: "closed", state_reason: "completed" };
+      }
+      throw new Error("unexpected request: " + path);
+    },
+  };
+}
+const workersRun = async (client) => runCompletion(client, { repository: FE, registry: await liveRegistry(), reconcileProjectStatus: false });
+const workersDecision = async (options) => {
+  const client = workersClient(options);
+  const receipt = await workersRun(client);
+  return { client, receipt, decision: receipt.results[0].decision };
+};
+const workersUntrusted = async (label, options, reason) => {
+  const { client, decision } = await workersDecision(options);
+  assert.equal(decision.code, "production-evidence-untrusted", label);
+  assert.match(decision.detail, new RegExp("is not trusted: " + reason + "\\. Older receipts are not used\\.", "u"), label);
+  assert.deepEqual(closes(client), [], label);
+  return { client, decision };
+};
+
+test(".github#337: a Workers app receipt proven by its release-after-promote.yml run closes the Issue", async () => {
+  const { client, receipt, decision } = await workersDecision();
+  assert.equal(decision.code, "closed-completed");
+  assert.match(decision.detail, /PR #101 \(1111111\) is in production receipt deployment 800 \(Workers Production \u2013 chipin-app, github-actions\[bot\], sha ccccccc, status 8000 success/u);
+  assert.deepEqual(decision.evidence.pullRequests[0].receipt, {
+    deploymentId: 800, sha: RECEIPT_SHA, environment: WORKERS_APP, creator: "github-actions[bot]", createdAt: "2026-10-09T10:05:00Z",
+    statusId: 8000, statusState: "success", statusCreatedAt: "2026-10-09T10:05:01Z", runId: String(WK_RUN), jobId: WK_RUN * 10 + 1,
+  });
+  assert.equal(closes(client).length, 1);
+  // every registry name is read on its own (U+2013 URL-encoded); the run, the newest runs, the jobs and the job log too
+  for (const read of [
+    "/deployments?environment=Production&per_page=50&page=1",
+    "/deployments?environment=Production%20%E2%80%93%20chipin-frontend&per_page=50&page=1",
+    "/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1",
+    "/actions/runs/7000", "/actions/workflows/release-after-promote.yml/runs?per_page=100", "/actions/runs/7000/jobs?filter=all&per_page=100",
+    "/actions/jobs/70001/logs",
+  ]) assert.ok(client.log.includes("GET /repos/" + FE + read), read);
+  assert.deepEqual(receipt.productionEvidence.kinds, [{ environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" }, WORKERS_EVIDENCE]);
+  assert.equal(Object.hasOwn(receipt.productionEvidence, "creator"), false, "no creator (list) for the record");
+  assert.match(formatCompletionSummary(receipt), new RegExp("- Production evidence: Production or Production \u2013 chipin-frontend by vercel\\[bot\\] or "
+    + "Workers Production \u2013 chipin-app by github-actions\\[bot\\] \\(verifier workflow-run: \\.github/workflows/release-after-promote\\.yml on master, job receipt\\); "
+    + "1 deployment\\(s\\) read, 1 checked, valid receipts: 800 \\(ccccccc, status 8000\\); only the newest receipt across them counts", "u"));
+});
+
+test(".github#337: both kinds; a vercel[bot] receipt that is the newest across both environments closes without any run read", async () => {
+  const { client, decision } = await workersDecision({
+    deployments: {
+      [FE_PRODUCTION]: [vercelReceipt({ createdAt: "2026-10-10T10:00:00Z" })],
+      [WORKERS_APP]: [wkDeployment({ sha: OLD_RECEIPT_SHA })],
+    },
+    statuses: { 900: [vercelStatus({ createdAt: "2026-10-10T10:01:00Z" })], 800: [wkStatus()] },
+  });
+  assert.equal(decision.code, "closed-completed");
+  assert.match(decision.detail, /production receipt deployment 900 \(Production \u2013 chipin-frontend, vercel\[bot\]/u);
+  assert.ok(!client.log.some((entry) => entry.includes("/actions/")), "a Vercel receipt is not proven against a run");
+  assert.ok(!client.log.some((entry) => entry.includes("/deployments/800/")), "the older Workers receipt is never read");
+});
+
+test(".github#337: the newest receipt across both environments counts, never an older one of the other kind", async () => {
+  // a Workers release newer than the Vercel receipt that contains the merge, for an older SHA (rollback): not in production
+  const rollback = await workersDecision({
+    deployments: {
+      [FE_PRODUCTION]: [vercelReceipt({ createdAt: "2026-10-08T10:00:00Z" })],
+      [WORKERS_APP]: [wkDeployment({ sha: OLD_RECEIPT_SHA })],
+    },
+    statuses: { 900: [vercelStatus()], 800: [wkStatus()] },
+    jobLogs: { [WK_RUN * 10 + 1]: [receiptNotice(800, OLD_RECEIPT_SHA)] },
+  });
+  assert.equal(rollback.decision.code, "awaiting-production");
+  assert.ok(!rollback.client.log.some((entry) => entry.includes("/deployments/900/")), "the older Vercel receipt is not evidence");
+  // and the other way: a newer Vercel Promote (the rollback of section 9.3) for an older SHA
+  const back = await workersDecision({
+    deployments: {
+      [FE_PRODUCTION]: [vercelReceipt({ sha: OLD_RECEIPT_SHA, createdAt: "2026-10-10T10:00:00Z" })],
+      [WORKERS_APP]: [wkDeployment()],
+    },
+    statuses: { 900: [vercelStatus({ createdAt: "2026-10-10T10:01:00Z" })], 800: [wkStatus()] },
+  });
+  assert.equal(back.decision.code, "awaiting-production");
+  assert.ok(!back.client.log.some((entry) => entry.includes("/actions/")));
+});
+
+test(".github#337: a forged newer Deployment in a Vercel environment stalls completion, no fallback to the valid Workers receipt", async () => {
+  const valid = { [WORKERS_APP]: [wkDeployment()] };
+  const forged = (creator, statusOptions = {}) => ({
+    deployments: { ...valid, [FE_PRODUCTION]: [vercelReceipt({ id: 950, creator, createdAt: "2026-10-10T10:00:00Z" })] },
+    statuses: { 800: [wkStatus()], 950: [vercelStatus({ id: 9500, creator, createdAt: "2026-10-10T10:00:01Z", ...statusOptions })] },
+  });
+  // posted by a branch workflow with deployments: write (github-actions[bot]), with a success status and on the branch
+  const { client } = await workersUntrusted("github-actions[bot] in the Vercel environment", forged("github-actions[bot]"), "creator-mismatch");
+  assert.ok(!client.log.some((entry) => entry.includes("/deployments/800/")), "the older Workers receipt is never read");
+  // also in the old `Production` name, and by any other login
+  await workersUntrusted("old Production name", {
+    deployments: { ...valid, Production: [deployment({ id: 950, creator: "github-actions[bot]", createdAt: "2026-10-10T10:00:00Z" })] },
+    statuses: { 800: [wkStatus()], 950: [deploymentStatus({ creator: "github-actions[bot]" })] },
+  }, "creator-mismatch");
+  await workersUntrusted("a person's token", forged("someone"), "creator-mismatch");
+  // a newer Vercel deploy that is still running or failed is not a receipt either (fail closed until a newer valid one)
+  await workersUntrusted("Vercel in progress", forged("vercel[bot]", { state: "in_progress" }), "newest-status-in_progress");
+  // a forged newer Deployment in the Workers environment (another creator, or another task) is the newest and stalls too
+  await workersUntrusted("Workers by a person", {
+    deployments: { [WORKERS_APP]: [wkDeployment({ id: 801, creator: "someone", createdAt: "2026-10-10T10:00:00Z" }), wkDeployment()] },
+    statuses: { 800: [wkStatus()], 801: [wkStatus({ id: 8010, creator: "someone" })] },
+  }, "creator-mismatch");
+  await workersUntrusted("Workers with another task", {
+    deployments: { [WORKERS_APP]: [wkDeployment({ id: 801, task: "deploy", createdAt: "2026-10-10T10:00:00Z" }), wkDeployment()] },
+    statuses: { 800: [wkStatus()], 801: [wkStatus({ id: 8010 })] },
+  }, "task-mismatch");
+});
+
+test(".github#337: forged Workers payloads never close (run_id a string, app SHA, www index_sha256 null)", async () => {
+  const base = workersPayload();
+  const app = base.workers["chipin-app"];
+  const www = base.workers["chipin-www"];
+  for (const [label, payload, reason] of [
+    ["run_id as a number", { ...base, run_id: WK_RUN }, "payload-run-id-not-a-string"],
+    ["run_id not decimal", { ...base, run_id: "7000x" }, "payload-run-id-not-a-string"],
+    ["no payload", null, "payload-keys-mismatch"],
+    ["payload as a string", JSON.stringify(base), "payload-keys-mismatch"],
+    ["extra key", { ...base, image: "x" }, "payload-keys-mismatch"],
+    ["missing reanchored", (({ reanchored: _r, ...rest }) => rest)(base), "payload-keys-mismatch"],
+    ["reanchored not a mapping", { ...base, reanchored: [] }, "payload-keys-mismatch"],
+    ["another workflow path", { ...base, path: ".github/workflows/forge.yml" }, "payload-path-mismatch"],
+    ["payload sha is not the Deployment sha", { ...base, sha: OLD_RECEIPT_SHA, tag: base.tag, workers: { ...base.workers, "chipin-app": { ...app, sha: OLD_RECEIPT_SHA } } }, "payload-sha-mismatch"],
+    ["the site's SHA as the app SHA", { ...base, workers: { ...base.workers, "chipin-app": { ...app, sha: SITE_SHA } } }, "payload-app-sha-mismatch"],
+    ["the app's tag differs", { ...base, workers: { ...base.workers, "chipin-app": { ...app, tag: "v9.9.9" } } }, "payload-app-sha-mismatch"],
+    ["unknown kind", { ...base, kind: "hotfix" }, "payload-kind-unknown"],
+    ["unknown targets", { ...base, targets: "www" }, "payload-targets-unknown"],
+    ["a Worker missing", { ...base, workers: { "chipin-app": app, "chipin-site": base.workers["chipin-site"] } }, "payload-workers-mismatch"],
+    ["another Worker", { ...base, workers: { ...base.workers, "chipin-api": app } }, "payload-workers-mismatch"],
+    ["a Worker entry with an extra key", { ...base, workers: { ...base.workers, "chipin-site": { ...base.workers["chipin-site"], note: 1 } } }, "payload-workers-mismatch"],
+    ["a Worker sha unreadable", { ...base, workers: { ...base.workers, "chipin-www": { ...www, sha: "main" } } }, "payload-workers-mismatch"],
+    ["www index_sha256 not null", { ...base, workers: { ...base.workers, "chipin-www": { ...www, index_sha256: "c".repeat(64) } } }, "payload-index-mismatch"],
+    ["app index_sha256 null", { ...base, workers: { ...base.workers, "chipin-app": { ...app, index_sha256: null } } }, "payload-index-mismatch"],
+  ]) {
+    const { client } = await workersUntrusted(label, { deployments: { [WORKERS_APP]: [wkDeployment({ payload })] } }, reason);
+    assert.ok(!client.log.some((entry) => entry.includes("/actions/")), label + ": rejected before any run read");
+  }
+  // verifyWorkflowRunReceipt applies the rule only with a registry payload rule; an unknown rule never passes
+  const verdict = { valid: true, receipt: { deploymentId: 800, sha: RECEIPT_SHA }, newestStatus: wkStatus() };
+  const unknown = await verifyWorkflowRunReceipt(wkDeployment(), verdict, { evidence: { ...WORKERS_EVIDENCE, payload: "other" }, citations: new Map() });
+  assert.deepEqual([unknown.valid, unknown.reason], [false, "payload-rule-unknown"]);
+});
+
+test(".github#337: a Workers run on a tag named master (head_branch master, head_sha off master) never closes", async () => {
+  // the valid case: head_sha RUN_HEAD is on the master head HEAD, compared before any job read
+  const { client: valid, decision } = await workersDecision();
+  assert.equal(decision.code, "closed-completed");
+  assert.ok(valid.log.includes("GET /repos/" + FE + "/compare/" + RUN_HEAD + "..." + HEAD), "head_sha is compared with the master head");
+  assert.ok(valid.log.includes("GET /repos/" + FE + "/commits/heads/master"), "the master head is read as refs/heads/master");
+  const offMaster = [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, MERGE + "..." + RECEIPT_SHA];
+  const { client } = await workersUntrusted("tag named master", { ancestry: offMaster }, "run-head-not-on-integration-branch");
+  assert.ok(!client.log.some((entry) => entry.includes("/jobs?")), "no job read for a run off master");
+  await workersUntrusted("head commit gone", { compareErrors: { [RUN_HEAD + "..." + HEAD]: "GET /compare -> 404: No commit found" } },
+    "run-head-not-on-integration-branch");
+  await workersUntrusted("no head_sha", { runs: { [WK_RUN]: wkRun({ head_sha: "master" }) } }, "run-head-unreadable");
+  // any other compare error fails closed: the Issue stays open as unreadable
+  const { client: flaky, decision: unreadable } = await workersDecision({ compareErrors: { [RUN_HEAD + "..." + HEAD]: "GET /compare -> 502: Bad Gateway" } });
+  assert.equal(unreadable.code, "production-evidence-unreadable");
+  assert.deepEqual(closes(flaky), []);
+});
+
+test(".github#337: Workers receipts are accepted only through verifyWorkflowRunReceipt (path, event, branch, job, notice, log_url)", async () => {
+  const runCase = (run) => ({ runs: { [WK_RUN]: wkRun(run) } });
+  for (const [label, options, reason] of [
+    ["a branch workflow", runCase({ head_branch: "feat/forge" }), "run-branch-mismatch"],
+    ["another workflow file", runCase({ path: ".github/workflows/release.yml" }), "run-workflow-mismatch"],
+    ["push event", runCase({ event: "push" }), "run-event-mismatch"],
+    ["run of another repository", runCase({ head_repository: { full_name: "someone/chipin-frontend" } }), "run-repository-mismatch"],
+    ["run missing", { runs: {} }, "run-not-found"],
+    ["another job name", { jobs: { [WK_RUN]: wkJobs({ receiptJob: { name: "verify" } }) } }, "receipt-job-missing"],
+    ["no receipt notice", { jobLogs: { [WK_RUN * 10 + 1]: [] } }, "receipt-job-output-missing"],
+    ["the informational notice only", { jobLogs: { [WK_RUN * 10 + 1]: ["Workers receipt: deployment 801 for " + SITE_SHA + " (chipin-site, informational)"] } }, "receipt-job-output-missing"],
+    ["two receipt notices", { jobLogs: { [WK_RUN * 10 + 1]: [receiptNotice(800, RECEIPT_SHA), receiptNotice(800, RECEIPT_SHA)] } }, "receipt-job-output-ambiguous"],
+    ["notice of another deployment", { jobLogs: { [WK_RUN * 10 + 1]: [receiptNotice(799, RECEIPT_SHA)] } }, "receipt-job-output-mismatch"],
+    ["log_url is not the run URL", { statuses: { 800: [wkStatus({ logUrl: WK_RUN_URL(WK_RUN) + "/job/1" })] } }, "status-log-url-mismatch"],
+    ["created outside the job", { jobs: { [WK_RUN]: wkJobs({ receiptJob: { completed_at: "2026-10-09T10:04:00Z" } }) } }, "outside-job-window"],
+    ["status by another creator", { statuses: { 800: [wkStatus({ creator: "someone" })] } }, "status-creator-mismatch"],
+  ]) await workersUntrusted(label, options, reason);
+});
+
+test(".github#337: an inactive status ends production (kind=rollback, or the record switch back to Vercel)", async () => {
+  // the newest Workers receipt marked inactive: Issues wait, even though an older Vercel receipt contains the merge
+  const inactive = {
+    deployments: { [FE_PRODUCTION]: [vercelReceipt()], [WORKERS_APP]: [wkDeployment()] },
+    statuses: { 900: [vercelStatus()], 800: [wkStatus({ id: 8001, state: "inactive", createdAt: "2026-10-12T10:00:00Z" }), wkStatus()] },
+  };
+  await workersUntrusted("newest Workers receipt inactive", inactive, "newest-status-inactive");
+  // the next Vercel Promote writes a newer vercel[bot] receipt: that one counts
+  const { decision } = await workersDecision({
+    ...inactive,
+    deployments: { ...inactive.deployments, [FE_PRODUCTION]: [vercelReceipt({ id: 901, createdAt: "2026-10-13T10:00:00Z" }), vercelReceipt()] },
+    statuses: { ...inactive.statuses, 901: [vercelStatus({ id: 9010, createdAt: "2026-10-13T10:01:00Z" })] },
+  });
+  assert.equal(decision.code, "closed-completed");
+  assert.match(decision.detail, /production receipt deployment 901 /u);
+});
+
+test(".github#337 S1: a site-only run writes a fresh app receipt (app SHA carried forward); site and www receipts are ignored", async () => {
+  const siteRun = 7001;
+  const app = wkDeployment({ id: 810, runId: siteRun, createdAt: "2026-10-10T10:05:00Z", payload: workersPayload({ runId: siteRun, targets: "site" }) });
+  // informational receipts of the same run, written before the app receipt (producer order, chipin-frontend#1325,
+  // spec §6.2), in their own environments (and listed by mistake under the app environment's answer: matched by exact
+  // name, never counted)
+  const site = wkDeployment({ id: 808, runId: siteRun, sha: SITE_SHA, environment: WORKERS_SITE, createdAt: "2026-10-10T10:04:57Z", payload: { run_id: String(siteRun), worker: "chipin-site" } });
+  const www = wkDeployment({ id: 809, runId: siteRun, sha: SITE_SHA, environment: WORKERS_WWW, createdAt: "2026-10-10T10:04:58Z", payload: { run_id: String(siteRun), worker: "chipin-www" } });
+  const { client, decision } = await workersDecision({
+    deployments: { [WORKERS_APP]: [app, www, site, wkDeployment()], [WORKERS_SITE]: [site], [WORKERS_WWW]: [www] },
+    statuses: { 800: [wkStatus()], 810: [wkStatus({ id: 8100, runId: siteRun, createdAt: "2026-10-10T10:05:01Z" })] },
+    runs: { [WK_RUN]: wkRun(), [siteRun]: wkRun({ id: siteRun, created_at: "2026-10-10T10:00:00Z", run_started_at: "2026-10-10T10:00:00Z", updated_at: "2026-10-10T10:06:00Z" }) },
+    jobs: { [siteRun]: wkJobs({ runId: siteRun, receiptJob: { started_at: "2026-10-10T10:00:10Z", completed_at: "2026-10-10T10:05:30Z" } }) },
+    jobLogs: { [siteRun * 10 + 1]: ["Workers receipt: deployment 808 for " + SITE_SHA + " (chipin-site, informational)",
+      "Workers receipt: deployment 809 for " + SITE_SHA + " (chipin-www, informational)", receiptNotice(810, RECEIPT_SHA)] },
+  });
+  assert.equal(decision.code, "closed-completed");
+  assert.equal(decision.evidence.pullRequests[0].receipt.deploymentId, 810);
+  assert.ok(!client.log.some((entry) => /deployments\/(808|809)\//u.test(entry)), "site and www receipts are never validated");
+  assert.ok(!client.log.some((entry) => entry.includes("chipin-site&") || entry.includes("chipin-www&")), "their environments are never read");
+});
+
+test(".github#337 S1: a failed or running newer release-after-promote run, and a re-run, keep Issues open", async () => {
+  // a newer run that failed (verify failure, no receipt) or is still running: the receipt run is not the newest
+  for (const [label, newer] of [
+    ["failed newer run", wkRun({ id: 7001, conclusion: "failure", created_at: "2026-10-10T10:00:00Z", updated_at: "2026-10-10T10:02:00Z" })],
+    ["cancelled newer run", wkRun({ id: 7001, conclusion: "cancelled", created_at: "2026-10-10T10:00:00Z", updated_at: "2026-10-10T10:02:00Z" })],
+    ["running newer run", wkRun({ id: 7001, status: "in_progress", conclusion: null, created_at: "2026-10-10T10:00:00Z", updated_at: "2026-10-10T10:02:00Z" })],
+    ["newer run on a branch", wkRun({ id: 7001, head_branch: "feat/forge", created_at: "2026-10-10T10:00:00Z" })],
+  ]) await workersUntrusted(label, { runs: { [WK_RUN]: wkRun(), 7001: newer } }, "run-not-newest-deploy");
+  // a re-run of the receipt run: attempt 2 refuses to write and fails, so the run's conclusion is no longer success
+  await workersUntrusted("re-run of the receipt run", { runs: { [WK_RUN]: wkRun({ run_attempt: 2, conclusion: "failure", updated_at: "2026-10-09T11:00:00Z" }) } },
+    "run-conclusion-failure");
+  // a re-run of an older run after the receipt run was created (same run_number as before, so not "newer")
+  await workersUntrusted("re-run of an older run", {
+    runs: { [WK_RUN]: wkRun(), 6990: wkRun({ id: 6990, run_attempt: 2, conclusion: "failure", created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-09T10:30:00Z" }) },
+  }, "rerun-after-receipt");
+  // a second receipt that cites the same run voids both (counted within the Workers environment only)
+  await workersUntrusted("run cited twice", {
+    deployments: { [WORKERS_APP]: [wkDeployment({ id: 801, createdAt: "2026-10-09T10:05:10Z" }), wkDeployment()] },
+    statuses: { 800: [wkStatus()], 801: [wkStatus({ id: 8010 })] },
+  }, "run-id-cited-twice");
+});
+
+// .github#334 kept for the per-environment record (owner decision on #338): production time is bounded below by the
+// created_at of the first Deployment of any kind created after the latest linked merge
+const reopenNode = (closedAt, reopenedAt, extra = []) => ({
+  ...receiptNode(),
+  timelineItems: {
+    totalCount: 2 + extra.length,
+    nodes: [{ __typename: "ClosedEvent", createdAt: closedAt }, { __typename: "ReopenedEvent", createdAt: reopenedAt }, ...extra],
+  },
+});
+
+test(".github#337/#334: an early close then reopen is ignored when the close came before the first post-merge Deployment", async () => {
+  // merge 10-01, human close 10-02, reopened 10-11; the first Deployment after the merge is the Workers receipt (10-09)
+  const { client, decision } = await workersDecision({ nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-11T10:00:00Z")] });
+  assert.equal(decision.code, "closed-completed");
+  assert.match(decision.detail, /production receipt deployment 800 /u);
+  assert.equal(closes(client).length, 1);
+  // the early close comment and the conformance remedy say so again for the list form
+  const live = (await liveRegistry()).repositories.find((profile) => profile.repository === FE);
+  const comment = renderEarlyCloseComment(live, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] }, "x");
+  assert.match(comment, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title or body text change is\./u);
+  assert.doesNotMatch(comment, /Reopen it only if the work is not done/u);
+});
+
+test(".github#337/#334: a close at or after the first post-merge Deployment counts the reopen (Workers first)", async () => {
+  for (const closedAt of ["2026-10-09T10:05:00Z", "2026-10-09T10:06:00Z", "2026-10-10T10:00:00Z"]) {
+    const { client, decision } = await workersDecision({ nodes: [reopenNode(closedAt, "2026-10-11T10:00:00Z")] });
+    assert.equal(decision.code, "scope-changed-after-implementation", closedAt);
+    assert.match(decision.detail, new RegExp("after a close at " + closedAt + "; the close they undo came at or after the first Deployment after the merge \\(2026-10-09T10:05:00Z\\)", "u"), closedAt);
+    assert.equal(closes(client).length, 0, closedAt);
+  }
+  // one second before the Workers Deployment: ignored
+  const { decision } = await workersDecision({ nodes: [reopenNode("2026-10-09T10:04:59Z", "2026-10-11T10:00:00Z")] });
+  assert.equal(decision.code, "closed-completed");
+});
+
+test(".github#337/#334: Vercel first, Workers newest; Workers first, Vercel newest: the first post-merge Deployment bounds it", async () => {
+  // Vercel Promote (10-04) is the first post-merge Deployment, the Workers receipt (10-09) is the newest and is validated
+  const vercelFirst = (closedAt) => workersDecision({
+    nodes: [reopenNode(closedAt, "2026-10-11T10:00:00Z")],
+    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 901, createdAt: "2026-10-04T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+  });
+  const counted = await vercelFirst("2026-10-05T10:00:00Z");
+  assert.equal(counted.decision.code, "scope-changed-after-implementation");
+  assert.match(counted.decision.detail, /at or after the first Deployment after the merge \(2026-10-04T10:00:00Z\)/u);
+  assert.ok(!counted.client.log.some((entry) => entry.includes("/deployments/901/statuses")), "the bound needs no status read");
+  const ignored = await vercelFirst("2026-10-03T10:00:00Z");
+  assert.equal(ignored.decision.code, "closed-completed");
+  assert.match(ignored.decision.detail, /production receipt deployment 800 /u);
+
+  // Workers receipt (10-09) first, a later valid Vercel Promote (10-12) is the newest receipt
+  const workersFirst = (closedAt) => workersDecision({
+    nodes: [reopenNode(closedAt, "2026-10-13T10:00:00Z")],
+    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 902, createdAt: "2026-10-12T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    statuses: { 800: [wkStatus()], 902: [vercelStatus({ id: 9020, createdAt: "2026-10-12T10:01:00Z" })] },
+  });
+  const afterWorkers = await workersFirst("2026-10-10T10:00:00Z");
+  assert.equal(afterWorkers.decision.code, "scope-changed-after-implementation");
+  assert.match(afterWorkers.decision.detail, /at or after the first Deployment after the merge \(2026-10-09T10:05:00Z\)/u);
+  const beforeWorkers = await workersFirst("2026-10-08T10:00:00Z");
+  assert.equal(beforeWorkers.decision.code, "closed-completed");
+  assert.match(beforeWorkers.decision.detail, /production receipt deployment 902 /u);
+});
+
+test(".github#337/#334: several PRs: the bound is the first Deployment after the latest merge, not the first one", async () => {
+  // PR A merges 10-01, a Vercel Deployment 10-02, PR B merges 10-03, human close 10-04, the Workers receipt 10-09:
+  // the bound is 10-09 (after PR B), so the reopen is ignored
+  const twoPrs = (closedAt) => workersDecision({
+    nodes: [{
+      ...reopenNode(closedAt, "2026-10-11T10:00:00Z"),
+      closedByPullRequestsReferences: { totalCount: 2, nodes: [receiptPrNode(101), receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-03T10:00:00Z" })] },
+    }],
+    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 906, createdAt: "2026-10-02T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    ancestry: [MERGE + "..." + HEAD, MERGE_2 + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD,
+      MERGE + "..." + RECEIPT_SHA, MERGE_2 + "..." + RECEIPT_SHA],
+  });
+  const ignored = await twoPrs("2026-10-04T10:00:00Z");
+  assert.equal(ignored.decision.code, "closed-completed");
+  assert.equal(closes(ignored.client).length, 1);
+  // a close at the Workers receipt time counts (bound 10-09, not 10-02)
+  const counted = await twoPrs("2026-10-09T10:05:00Z");
+  assert.equal(counted.decision.code, "scope-changed-after-implementation");
+  assert.match(counted.decision.detail, /at or after the first Deployment after the merge \(2026-10-09T10:05:00Z\)/u);
+});
+
+test(".github#337/#334: a forged early Deployment by another login only moves the bound earlier (fail closed)", async () => {
+  // a write user creates a Deployment in a Vercel environment (10-04) before the close (10-05): the reopen now counts
+  for (const forged of [
+    { [FE_PRODUCTION]: [vercelReceipt({ id: 903, creator: "mallory", createdAt: "2026-10-04T10:00:00Z" })] },
+    { Production: [deployment({ id: 904, creator: "github-actions[bot]", sha: OLD_RECEIPT_SHA, createdAt: "2026-10-04T10:00:00Z" })] },
+  ]) {
+    const { client, decision } = await workersDecision({
+      nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
+      deployments: { [WORKERS_APP]: [wkDeployment()], ...forged },
+    });
+    assert.equal(decision.code, "scope-changed-after-implementation");
+    assert.match(decision.detail, /at or after the first Deployment after the merge \(2026-10-04T10:00:00Z\)/u);
+    assert.equal(closes(client).length, 0);
+  }
+  // the same Issue without the forgery is closed (the bound is the Workers receipt)
+  const { decision } = await workersDecision({ nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")] });
+  assert.equal(decision.code, "closed-completed");
+  // a Deployment created before the merge is no bound
+  const before = await workersDecision({
+    nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: [vercelReceipt({ id: 905, creator: "mallory", createdAt: "2026-09-30T10:00:00Z" })] },
+  });
+  assert.equal(before.decision.code, "closed-completed");
+});
+
+test(".github#337/#334: a cut-off Deployment window, a merge in between, a rename or a text edit count the reopen", async () => {
+  // truncated, but the oldest Deployment read in the cut-off environment predates the merge: every Deployment after the
+  // merge was read, so the bound is known (the .github#334 truncatedOldest rule) and the early close is ignored
+  const full = Array.from({ length: RECEIPT_PAGE_SIZE * RECEIPT_MAX_PAGES }, (_, n) => vercelReceipt({ id: 5000 + n, createdAt: "2026-09-01T10:00:00Z" }));
+  const cutOld = await workersDecision({
+    nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: full },
+  });
+  assert.equal(cutOld.receipt.productionEvidence.truncated, true);
+  assert.equal(cutOld.decision.code, "closed-completed");
+  // truncated and the oldest Deployment read is after the merge: older ones beyond the window may be after it too,
+  // so the bound is unknown and the reopen counts
+  const fullAfterMerge = full.map((entry) => ({ ...entry, created_at: "2026-10-03T10:00:00Z" }));
+  const cut = await workersDecision({
+    nodes: [reopenNode("2026-10-01T12:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: fullAfterMerge },
+  });
+  assert.equal(cut.receipt.productionEvidence.truncated, true);
+  assert.equal(cut.decision.code, "scope-changed-after-implementation");
+  assert.match(cut.decision.detail, /the time the merges reached production is unknown/u);
+  // the same window without the reopen still closes (newest receipt valid)
+  const cutNoReopen = await workersDecision({ deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: fullAfterMerge } });
+  assert.equal(cutNoReopen.decision.code, "closed-completed");
+
+  // a linked PR merged between the close and the reopen: counts (the #178 floor), no bound needed
+  const twoPrs = await workersDecision({
+    nodes: [{
+      ...reopenNode("2026-10-02T10:00:00Z", "2026-10-05T10:00:00Z"),
+      closedByPullRequestsReferences: { totalCount: 2, nodes: [receiptPrNode(101), receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-04T10:00:00Z" })] },
+    }],
+    ancestry: [MERGE + "..." + HEAD, MERGE_2 + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD,
+      MERGE + "..." + RECEIPT_SHA, MERGE_2 + "..." + RECEIPT_SHA],
+  });
+  assert.equal(twoPrs.decision.code, "scope-changed-after-implementation");
+  assert.match(twoPrs.decision.detail, /reopened at 2026-10-05T10:00:00Z/u);
+  assert.equal(closes(twoPrs.client).length, 0);
+
+  // a title rename after the merge counts, next to an otherwise ignored reopen
+  const renamed = await workersDecision({
+    nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-03T10:00:00Z", [{ __typename: "RenamedTitleEvent", createdAt: "2026-10-04T10:00:00Z" }])],
+  });
+  assert.equal(renamed.decision.code, "scope-changed-after-implementation");
+  assert.match(renamed.decision.detail, /title changed at 2026-10-04T10:00:00Z/u);
+});
+
+test(".github#337/#334: the list-form bound (createLatestReceiptResolver) fails closed on unreadable times", async () => {
+  const deployments = [
+    { id: 3, environment: WORKERS_APP, created_at: "2026-10-09T10:00:00Z" },
+    { id: 2, environment: FE_PRODUCTION, created_at: "2026-10-04T10:00:00Z" },
+    { id: 1, environment: "Production", created_at: "2026-09-30T10:00:00Z" },
+  ];
+  const make = (options) => createLatestReceiptResolver({ deployments, validate: async () => ({ valid: false }), containsCommit: async () => true, ...options });
+  assert.equal(make({}).findEarliestReceipt, undefined, "no bound without boundByFirstDeployment (the workflow-run mapping record)");
+  const bound = make({ boundByFirstDeployment: true });
+  assert.deepEqual(await bound.findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z"),
+    { receipt: { deploymentId: 2, environment: FE_PRODUCTION, createdAt: "2026-10-04T10:00:00Z" }, complete: true, firstDeployment: true });
+  // a Deployment created in the merge second counts as after the merge
+  assert.equal((await bound.findEarliestReceipt(MERGE, "2026-10-04T10:00:00Z")).receipt.deploymentId, 2);
+  assert.deepEqual(await bound.findEarliestReceipt(MERGE, "2026-10-10T10:00:00Z"), { receipt: null, complete: true, firstDeployment: true });
+  assert.deepEqual(await bound.findEarliestReceipt(MERGE, null), { receipt: null, complete: false, firstDeployment: true });
+  // cut off: complete only when every cut-off name's oldest Deployment read predates the merge
+  for (const [truncatedOldest, complete] of [
+    [[], false], [["2026-09-30T10:00:00Z"], true], [["2026-09-30T10:00:00Z", "2026-10-02T10:00:00Z"], false],
+    [["2026-10-01T10:00:00Z"], false], [[null], false],
+  ]) {
+    const answer = await make({ boundByFirstDeployment: true, truncated: true, truncatedOldest }).findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z");
+    assert.equal(answer.complete, complete, JSON.stringify(truncatedOldest));
+    assert.equal(answer.receipt?.deploymentId ?? null, complete ? 2 : null, JSON.stringify(truncatedOldest));
+  }
+  const unreadable = createLatestReceiptResolver({
+    deployments: [{ id: 4, created_at: "soon" }, ...deployments], validate: async () => ({ valid: false }), containsCommit: async () => true, boundByFirstDeployment: true,
+  });
+  assert.deepEqual(await unreadable.findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z"), { receipt: null, complete: false, firstDeployment: true });
+});
+
+test(".github#337: a per-environment record the engine cannot apply is refused before any read", async () => {
+  const registry = await liveRegistry();
+  const withEvidence = (productionEvidence) => ({
+    ...registry,
+    repositories: registry.repositories.map((profile) => (profile.repository === FE ? { ...profile, productionEvidence } : profile)),
+  });
+  const vercel = { environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" };
+  const { verifier: _v, task: _t, workflow: _w, branch: _b, job: _j, payload: _p, ...bare } = WORKERS_EVIDENCE;
+  for (const [label, evidence, message] of [
+    ["github-actions[bot] without the verifier", [vercel, bare], /github-actions\[bot\] needs verifier workflow-run/u],
+    ["github-actions[bot] without the verifier, mapping form", bare, /github-actions\[bot\] needs verifier workflow-run/u],
+    ["a name in two entries", [vercel, { ...WORKERS_EVIDENCE, environment: FE_PRODUCTION }], /more than one productionEvidence entry/u],
+    ["verifier without its keys", [vercel, { ...WORKERS_EVIDENCE, job: undefined }], /without verifier workflow-run/u],
+    ["verifier branch is not the integration branch", [vercel, { ...WORKERS_EVIDENCE, branch: "release" }], /branch release is not the integration branch master/u],
+    ["an empty list", [], /without productionEvidence/u],
+  ]) {
+    const client = workersClient();
+    await assert.rejects(() => runCompletion(client, { repository: FE, registry: withEvidence(evidence), reconcileProjectStatus: false }),
+      (error) => error instanceof CompletionBlocked && error.code === "PRODUCTION_EVIDENCE_UNDECLARED" && message.test(error.message), label);
+    assert.ok(!client.log.some((entry) => entry.includes("/deployments")), label);
+  }
 });

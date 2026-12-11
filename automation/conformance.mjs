@@ -12,8 +12,9 @@ import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.
 import { ReleaseBlocked, githubStore, planRelease, sortedVersionTags } from './release.mjs';
 import {
   CLOSED_BEFORE_PRODUCTION_DAYS, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, EVIDENCE_UNVERIFIABLE, RECEIPT_STATUS_PAGE_SIZE,
-  closedBeforeProductionApplies, createReceiptResolver, findClosedBeforeProduction, productionEnvironments, readBranchHead,
-  readProductionDeployments, readProductionMergeContainment, readRecentlyClosedIssues, validateProductionReceipt,
+  closedBeforeProductionApplies, createLatestReceiptResolver, createReceiptResolver, describeProductionEvidence, evidenceKindOf,
+  findClosedBeforeProduction, latestReceiptOnly, productionEnvironments, productionEvidenceKinds, readBranchHead,
+  readProductionDeployments, readProductionMergeContainment, readRecentlyClosedIssues, UntrustedProductionEvidence, validateProductionReceipt,
 } from './completion.mjs';
 import { compareContainsCommit } from './frontend-production-completion.mjs';
 
@@ -616,7 +617,7 @@ export async function checkClosedBeforeProduction(profile, scan, production) {
   const list = early.map(r => `#${r.number} (closed ${r.closedAt.slice(0, 10)} by ${r.closedBy}; ${r.pending.map(pr => `PR #${pr.number} ${pr.mergeCommitSha.slice(0, 7)}`).join(', ')} not in production)`);
   findings.push(finding('CLOSED_BEFORE_PRODUCTION', 'note',
     `${early.length} Issue(s) closed as completed in the last ${CLOSED_BEFORE_PRODUCTION_DAYS} days while a linked PR merged into ${profile.branches.integration} is not yet in ${outcome.label}: ${list.join('; ')}.`,
-    `Leave the Issue closed: the finding clears after the production release (Promote) that contains the merge. ${profile.productionEvidence?.verifier === 'workflow-run' ? 'Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository (only the newest production receipt is trusted), so the Issue then needs a fresh linked PR.' : 'Reopening the Issue lets the completion engine close it after the release (a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is). If the work is not done, edit the Issue text or link a new branch or PR to keep it open.'} Close ${profile.repository} Issues by hand only after production (docs/workflow/completion.md). When the early close comment is on, the completion engine also explains this on the Issue (.github#263; not for keyword closes).`));
+    `Leave the Issue closed: the finding clears after the production release (Promote) that contains the merge. ${profile.productionEvidence?.verifier === 'workflow-run' ? 'Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository (only the newest production receipt is trusted), so the Issue then needs a fresh linked PR.' : `Reopening the Issue lets the completion engine close it after the release (a reopen that undoes this close is not a scope change, unless another linked PR merged in between${Array.isArray(profile.productionEvidence) ? ' or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)' : ''}; a title or body text change is). If the work is not done, edit the Issue text or link a new branch or PR to keep it open.`} Close ${profile.repository} Issues by hand only after production (docs/workflow/completion.md). When the early close comment is on, the completion engine also explains this on the Issue (.github#263; not for keyword closes).`));
   return findings;
 }
 
@@ -904,12 +905,17 @@ export class GitHubConformanceSource {
     const unverifiable = (message, phase = 'production') => Object.assign(new Error(message), { code: PRODUCTION_UNVERIFIABLE, phase });
     const declared = profile.productionEvidence ?? profile.release.productionSource ?? null;
     if (!declared) throw unverifiable(`${repository} declares neither productionEvidence nor release.productionSource, so the production SHA is unknown`, 'undeclared');
-    const receiptOnly = !profile.productionEvidence || Boolean(profile.productionEvidence.verifier);
-    const { environment, creator, task } = declared;
+    // per-environment evidence (.github#337): the newest Deployment of any named environment, whoever created it,
+    // checked against the entry that names its environment (as the engine does, without its run proof)
+    const perEnvironment = Array.isArray(profile.productionEvidence);
+    const receiptOnly = !profile.productionEvidence || latestReceiptOnly(profile.productionEvidence);
+    const { environment, creator, task } = perEnvironment
+      ? { environment: productionEvidenceKinds(declared).flatMap(kind => productionEnvironments(kind.environment)), creator: null, task: null }
+      : declared;
     const environments = productionEnvironments(environment);
     const integrationHeadSha = await readBranchHead(this.client, repository, profile.branches.integration);
     const window = await readProductionDeployments(this.client, repository, { environment });
-    const candidates = window.deployments.filter(d => environments.includes(d?.environment) && d?.creator?.login === creator && (!task || d?.task === task));
+    const candidates = window.deployments.filter(d => environments.includes(d?.environment) && (perEnvironment || (d?.creator?.login === creator && (!task || d?.task === task))));
     const statuses = new Map();
     const readStatuses = id => {
       if (!statuses.has(id)) statuses.set(id, this.client.request(`/repos/${repository}/deployments/${id}/statuses?per_page=${RECEIPT_STATUS_PAGE_SIZE}`));
@@ -928,10 +934,13 @@ export class GitHubConformanceSource {
       if (status?.state !== 'success') continue;
       if (!chosen || Date.parse(status.created_at ?? '') > Date.parse(chosen.status.created_at ?? '')) chosen = { deployment, status };
     }
-    const what = `${environments.join(' or ')} deployment${receiptOnly ? ' (newest receipt only)' : ''} by ${creator}${task ? ` with task ${task}` : ''}`;
+    const what = perEnvironment
+      ? `deployment of ${describeProductionEvidence(declared)} (newest receipt only)`
+      : `${environments.join(' or ')} deployment${receiptOnly ? ' (newest receipt only)' : ''} by ${creator}${task ? ` with task ${task}` : ''}`;
     if (!chosen) throw unverifiable(`no ${what} with a success status among the newest ${window.read} deployment(s) of ${repository}`);
+    const kind = perEnvironment ? evidenceKindOf(declared, chosen.deployment.environment) : declared;
     const verdict = await validateProductionReceipt(chosen.deployment, {
-      environment, creator, integrationHeadSha, readStatuses,
+      environment: kind.environment, creator: kind.creator, integrationHeadSha, readStatuses,
       containsCommit: (commit, head) => compareContainsCommit(this.client, repository, commit, head),
     });
     if (['deployment-id-unreadable', 'sha-unreadable', 'deployment-not-found', 'statuses-truncated'].includes(verdict.reason)) {
@@ -1017,6 +1026,41 @@ export class GitHubConformanceSource {
     if (profile.completion === 'production-merge') return readProductionMergeContainment(this.client, profile);
     // A verifier record (backend) also filters by task, as the engine does; the audit does not repeat the engine's
     // run proof, so this read-only note may count a receipt the engine would reject (conformance.md).
+    const readStatuses = id => this.client.request(`/repos/${repository}/deployments/${id}/statuses?per_page=${RECEIPT_STATUS_PAGE_SIZE}`);
+    const unverifiableEvidence = message => Object.assign(new Error(message), { code: EVIDENCE_UNVERIFIABLE });
+    if (Array.isArray(profile.productionEvidence)) {
+      // per-environment evidence (.github#337): only the newest Deployment of any named environment, whoever created it,
+      // valid for the entry that names its environment; an invalid newest one is never skipped for an older one
+      const evidence = profile.productionEvidence;
+      const environment = productionEvidenceKinds(evidence).flatMap(kind => productionEnvironments(kind.environment));
+      if (!environment.length) throw new Error(`${repository} has no productionEvidence in the registry`);
+      const integrationHeadSha = await readBranchHead(this.client, repository, profile.branches.integration);
+      const window = await readProductionDeployments(this.client, repository, { environment });
+      const named = `receipt of ${describeProductionEvidence(evidence)}`;
+      const resolver = createLatestReceiptResolver({
+        deployments: window.deployments.filter(d => environment.includes(d?.environment)),
+        containsCommit,
+        validate: deployment => {
+          const kind = evidenceKindOf(evidence, deployment?.environment);
+          return validateProductionReceipt(deployment, { environment: kind?.environment ?? [], creator: kind?.creator, integrationHeadSha, containsCommit, readStatuses });
+        },
+      });
+      return {
+        label: `the latest valid ${named}`,
+        contains: async ({ mergeCommitSha }) => {
+          let receipt;
+          try { receipt = await resolver.findReceipt(mergeCommitSha); } catch (error) {
+            if (error instanceof UntrustedProductionEvidence) throw unverifiableEvidence(error.message);
+            throw error;
+          }
+          if (receipt) return true;
+          if (!(await resolver.checked()).some(row => row.valid)) {
+            throw unverifiableEvidence(`no valid ${named} among the newest ${window.read} deployment(s) of ${repository}`);
+          }
+          return false;
+        },
+      };
+    }
     const { environment, creator, task, verifier } = profile.productionEvidence ?? {};
     const environments = productionEnvironments(environment);
     if (!environments.length || !creator) throw new Error(`${repository} has no productionEvidence in the registry`);
@@ -1025,15 +1069,14 @@ export class GitHubConformanceSource {
     const named = environments.join(' or ');
     const resolver = createReceiptResolver({
       deployments: window.deployments.filter(d => environments.includes(d?.environment) && d?.creator?.login === creator && (!verifier || d?.task === task)),
-      environment, creator, integrationHeadSha, containsCommit,
-      readStatuses: id => this.client.request(`/repos/${repository}/deployments/${id}/statuses?per_page=${RECEIPT_STATUS_PAGE_SIZE}`),
+      environment, creator, integrationHeadSha, containsCommit, readStatuses,
     });
     return {
       label: `a valid ${named} receipt by ${creator}`,
       contains: async ({ mergeCommitSha }) => {
         if (await resolver.findReceipt(mergeCommitSha)) return true;
         if (!(await resolver.checked()).some(row => row.valid)) {
-          throw Object.assign(new Error(`no valid ${named} receipt by ${creator} among the newest ${window.read} deployment(s) of ${repository}`), { code: EVIDENCE_UNVERIFIABLE });
+          throw unverifiableEvidence(`no valid ${named} receipt by ${creator} among the newest ${window.read} deployment(s) of ${repository}`);
         }
         return false;
       },

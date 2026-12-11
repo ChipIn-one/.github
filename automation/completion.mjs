@@ -17,6 +17,10 @@
 //                        written by our own workflow, so it is also proven against its workflow run, and only
 //                        the latest receipt counts (what runs in production); an untrusted latest receipt leaves
 //                        every candidate open (`production-evidence-untrusted`).
+//                        Per-environment evidence (.github#337, chipin-frontend Workers receipts): `productionEvidence`
+//                        is a list of entries, each with its own names, creator and optional verifier; only the newest
+//                        Deployment across all their names counts, validated for the entry that names its environment
+//                        (no fallback, any creator is a candidate, so a forged newer record stalls rather than hides).
 // All strategies share the fail-closed gates: native Development link as identity, complete pagination,
 // same-repository PRs only, no linked branches, no open blockers, no incomplete sub-issues, no scope change
 // after the last merge (timeline + body-revision history, .github#178), stale-snapshot check before the
@@ -792,6 +796,33 @@ export function productionEnvironments(environment) {
 const describeEnvironments = (environment) => productionEnvironments(environment).join(" or ");
 
 /**
+ * The entries of `productionEvidence` (.github#337): a list (per-environment evidence) as declared, a single mapping as
+ * a list of one, anything else `[]`.
+ */
+export function productionEvidenceKinds(evidence) {
+  if (Array.isArray(evidence)) return evidence;
+  return evidence !== null && typeof evidence === "object" ? [evidence] : [];
+}
+
+/**
+ * Whether only the newest receipt counts: per-environment evidence (.github#337, the newest across every entry) or a
+ * mapping with the workflow-run verifier (chipin-backend#184). Otherwise any valid receipt that contains the merge counts.
+ */
+export function latestReceiptOnly(evidence) {
+  return Array.isArray(evidence) || evidence?.verifier === "workflow-run";
+}
+
+/** The productionEvidence entry that names `environmentName` (exact string equality), or null. */
+export function evidenceKindOf(evidence, environmentName) {
+  return productionEvidenceKinds(evidence).find((kind) => productionEnvironments(kind?.environment).includes(environmentName)) ?? null;
+}
+
+/** `<names> by <creator>` per entry, joined with " or " (e.g. `Production or Production – chipin-frontend by vercel[bot]`). */
+export function describeProductionEvidence(evidence) {
+  return productionEvidenceKinds(evidence).map((kind) => describeEnvironments(kind?.environment) + " by " + kind?.creator).join(" or ");
+}
+
+/**
  * Read the newest Deployments of `environment` (newest first, bounded pagination). `environment` is one exact name
  * or a list of exact names (.github#287): each name is read separately (`?environment=<name>`, its own window of at
  * most `pageSize * maxPages`), and the windows are merged newest first (created_at, then id) without duplicate ids.
@@ -1044,10 +1075,51 @@ export function receiptRunId(deployment) {
   return null;
 }
 
+// The Workers app receipt of chipin-frontend's release-after-promote.yml (registry `payload: workers-app`, .github#337;
+// producer scripts/workers-receipt.mjs, reader tools/release-promote/receipts.mjs of chipin-frontend#1215).
+const WORKERS_APP_PAYLOAD_KEYS = Object.freeze(["kind", "path", "reanchored", "run_id", "sha", "tag", "targets", "workers"]);
+const WORKERS_APP_WORKER_KEYS = Object.freeze(["cloudflare_deployment_id", "index_sha256", "release_run_id", "sha", "tag", "version_id"]);
+export const WORKERS_PRODUCTION_WORKERS = Object.freeze(["chipin-app", "chipin-site", "chipin-www"]);
+const WORKERS_KINDS = Object.freeze(["release", "rollback", "cutover"]);
+const WORKERS_TARGETS = Object.freeze(["app+site", "app", "site"]);
+const INDEX_SHA256 = /^[0-9a-f]{64}$/u;
+const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const sameKeys = (value, keys) => isPlainObject(value) && Object.keys(value).sort().join(",") === [...keys].sort().join(",");
+
+/**
+ * The payload rule of a Workers app receipt (`Workers Production – chipin-app`), or null when it holds: exactly the
+ * producer's keys; `run_id` a decimal string (never a number); `path` the registry workflow; `sha` the Deployment SHA
+ * and the SHA of the `chipin-app` entry (the app SHA, never the site's), `tag` the app's tag; `kind` and `targets` known;
+ * exactly the three Workers, each with a full SHA and `index_sha256` a SHA-256 for chipin-app and chipin-site and null
+ * for chipin-www (no index.html); `reanchored` a mapping. The engine trusts only `sha` and `run_id`; the rest makes a
+ * forged or foreign payload fail before any run read.
+ */
+export function workersAppPayloadProblem(deployment, evidence) {
+  const payload = deployment?.payload;
+  if (!sameKeys(payload, WORKERS_APP_PAYLOAD_KEYS)) return "payload-keys-mismatch";
+  if (typeof payload.run_id !== "string" || !RUN_ID.test(payload.run_id)) return "payload-run-id-not-a-string";
+  if (payload.path !== evidence.workflow) return "payload-path-mismatch";
+  if (payload.sha !== deployment.sha) return "payload-sha-mismatch";
+  if (!WORKERS_KINDS.includes(payload.kind)) return "payload-kind-unknown";
+  if (!WORKERS_TARGETS.includes(payload.targets)) return "payload-targets-unknown";
+  if (!sameKeys(payload.workers, WORKERS_PRODUCTION_WORKERS)) return "payload-workers-mismatch";
+  for (const worker of WORKERS_PRODUCTION_WORKERS) {
+    const entry = payload.workers[worker];
+    if (!sameKeys(entry, WORKERS_APP_WORKER_KEYS) || !SHA_PATTERN.test(String(entry.sha ?? ""))) return "payload-workers-mismatch";
+    const indexOk = worker === "chipin-www" ? entry.index_sha256 === null : INDEX_SHA256.test(String(entry.index_sha256 ?? ""));
+    if (!indexOk) return "payload-index-mismatch";
+  }
+  if (payload.workers["chipin-app"].sha !== payload.sha || payload.workers["chipin-app"].tag !== payload.tag) return "payload-app-sha-mismatch";
+  if (!isPlainObject(payload.reanchored)) return "payload-keys-mismatch";
+  return null;
+}
+
 /**
  * Prove one receipt (already valid as a record: validateProductionReceipt) against the workflow run it cites. The
  * rules are those of chipin-backend's release-after-deploy guard plus the job evidence:
- * - `task` equals the registry task; payload.run_id is a positive integer cited by no other receipt in the window;
+ * - `task` equals the registry task; with a registry `payload` rule (.github#337: `workers-app`) the payload passes it
+ *   (workersAppPayloadProblem; an unknown rule never passes); payload.run_id is a positive integer cited by no other
+ *   receipt in the window;
  * - the run is in this repository (head repository too), its `path` is the registry workflow, `event`
  *   `workflow_dispatch`, `head_branch` the registry branch, `status` completed with `conclusion` success, and its
  *   `head_sha` is contained in the integration head (a tag named like the branch gives the same `head_branch`);
@@ -1083,6 +1155,10 @@ export async function verifyWorkflowRunReceipt(deployment, verdict, {
   const record = { ...verdict.receipt, runId, jobId: null };
   const invalid = (reason) => ({ valid: false, reason, receipt: record });
   if (deployment?.task !== evidence.task) return invalid("task-mismatch");
+  if (evidence.payload !== undefined) {
+    const problem = evidence.payload === "workers-app" ? workersAppPayloadProblem(deployment, evidence) : "payload-rule-unknown";
+    if (problem) return invalid(problem);
+  }
   if (runId === null) return invalid("run-id-unreadable");
   if ((citations.get(runId) ?? 0) > 1) return invalid("run-id-cited-twice");
 
@@ -1191,8 +1267,24 @@ export class UntrustedProductionEvidence extends Error {
  * receipt could attest commits a rollback removed, or hide a forgery): every lookup throws
  * UntrustedProductionEvidence and the Issue stays open (`production-evidence-untrusted`) until a newer valid
  * receipt exists. No receipt at all answers null (`awaiting-production`).
+ *
+ * Per-environment evidence (the frontend list form, .github#337) passes `boundByFirstDeployment: true` and the
+ * window's `truncated` flag; the resolver then also answers `findEarliestReceipt(mergeCommitSha, mergedAt)` for the
+ * .github#334 reopen rule. Only the newest receipt is trusted, so the earliest valid receipt that contains the merge is
+ * not known; a lower bound of the receipt time (the engine's notion of production, not the Cloudflare promote, which
+ * comes minutes or more before the Workers receipt run) is: no receipt containing the merge was created before the
+ * `created_at` of the first Deployment of any kind (any named environment, any creator, valid or not, including a
+ * release of an older tag that does not contain the merge, or a forged one) created at or after the merge. `deployments` must then be every Deployment of the named environments read (no creator filter).
+ * The bound is answered as `{ receipt: { deploymentId, environment, createdAt }, complete, firstDeployment: true }`
+ * (that Deployment, not a validated receipt); `complete` is false when the window was cut off (`truncated`) unless,
+ * for every cut-off environment name, the oldest Deployment read (`truncatedOldest`) predates the merge, when the merge time or a
+ * Deployment's created_at is unreadable, and `receipt` is null when no Deployment was created after the merge: in
+ * each case the reopen counts. A forged early Deployment (any login can create one) only moves the bound earlier,
+ * so more reopens count (fail closed); the Deployment created_at is set by GitHub, not by its creator.
  */
-export function createLatestReceiptResolver({ deployments, validate, containsCommit }) {
+export function createLatestReceiptResolver({
+  deployments, validate, containsCommit, boundByFirstDeployment = false, truncated = false, truncatedOldest = [],
+}) {
   if (!Array.isArray(deployments)) throw new Error("deployments are required");
   if (typeof validate !== "function" || typeof containsCommit !== "function") {
     throw new Error("validate and containsCommit callbacks are required");
@@ -1200,7 +1292,30 @@ export function createLatestReceiptResolver({ deployments, validate, containsCom
   const [latest] = deployments;
   let pending = null;
   const latestVerdict = () => (pending ??= validate(latest));
+  // .github#334 lower bound for production time (list form only): the first Deployment created at or after the merge
+  const firstDeploymentAfter = async (mergeCommitSha, mergedAt) => {
+    const mergedTime = Date.parse(mergedAt ?? "");
+    if (!Number.isFinite(mergedTime)) return { receipt: null, complete: false, firstDeployment: true };
+    // a cut-off window is complete only when, for every cut-off environment name, the oldest Deployment read was created
+    // before the merge: every Deployment after the merge was read (the .github#334 truncatedOldest rule)
+    if (truncated === true && !(truncatedOldest.length > 0
+      && truncatedOldest.every((at) => Number.isFinite(Date.parse(at ?? "")) && Date.parse(at) < mergedTime))) {
+      return { receipt: null, complete: false, firstDeployment: true };
+    }
+    let first = null;
+    for (const deployment of deployments) {
+      const createdTime = Date.parse(deployment?.created_at ?? "");
+      if (!Number.isFinite(createdTime)) return { receipt: null, complete: false, firstDeployment: true };
+      // created before the merge: it cannot carry the merge commit
+      if (createdTime < mergedTime) continue;
+      if (first === null || createdTime < Date.parse(first.createdAt)) {
+        first = { deploymentId: deployment?.id ?? null, environment: deployment?.environment ?? null, createdAt: deployment.created_at };
+      }
+    }
+    return { receipt: first, complete: true, firstDeployment: true };
+  };
   return {
+    ...(boundByFirstDeployment ? { findEarliestReceipt: firstDeploymentAfter } : {}),
     async findReceipt(mergeCommitSha) {
       if (!latest) return null;
       const verdict = await latestVerdict();
@@ -1307,10 +1422,13 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
 async function judgeIgnoredReopens(ignoredReopens, linkedPullRequests, findEarliestReceipt) {
   if (ignoredReopens.length === 0) return null;
   let productionAt = null;
+  // per-environment evidence answers a lower bound, the first Deployment after the merge, not a receipt (#337)
+  let firstDeployment = false;
   if (typeof findEarliestReceipt === "function") {
     productionAt = "";
     for (const pullRequest of linkedPullRequests) {
       const earliest = await findEarliestReceipt(pullRequest.mergeCommitSha, pullRequest.mergedAt);
+      if (earliest?.firstDeployment === true) firstDeployment = true;
       const at = earliest?.complete === true ? earliest.receipt?.createdAt : null;
       if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) {
         productionAt = null;
@@ -1324,7 +1442,8 @@ async function judgeIgnoredReopens(ignoredReopens, linkedPullRequests, findEarli
   if (counted.length === 0) return null;
   const why = productionAt === null
     ? "the time the merges reached production is unknown, so the close they undo may have come after production"
-    : "the close they undo came at or after production (" + productionAt + ")";
+    : "the close they undo came at or after " + (firstDeployment ? "the first Deployment after the merge (" : "production (")
+      + productionAt + ")";
   return leaveOpen(
     "scope-changed-after-implementation",
     "The Issue was edited or reopened after all currently linked implementation PRs merged ("
@@ -1380,64 +1499,109 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
 } = {}) {
   const repository = profile.repository;
   const integrationBranch = profile.branches.integration;
-  const { environment, creator } = profile.productionEvidence ?? {};
-  const environments = productionEnvironments(environment);
-  if (environments.length === 0 || typeof creator !== "string" || !creator) {
-    throw blocked("PRODUCTION_EVIDENCE_UNDECLARED", profile.repository
-      + " has completion deployment-receipt without productionEvidence { environment, creator } in workflow-registry.yaml.");
+  const perEnvironment = Array.isArray(profile.productionEvidence);
+  const kinds = productionEvidenceKinds(profile.productionEvidence);
+  const undeclared = (message) => blocked("PRODUCTION_EVIDENCE_UNDECLARED", profile.repository + message);
+  if (kinds.length === 0) {
+    throw undeclared(" has completion deployment-receipt without productionEvidence { environment, creator } in workflow-registry.yaml.");
+  }
+  for (const kind of kinds) {
+    if (productionEnvironments(kind?.environment).length === 0 || typeof kind.creator !== "string" || !kind.creator) {
+      throw undeclared(" has completion deployment-receipt without productionEvidence { environment, creator } in workflow-registry.yaml.");
+    }
+    const kindRun = kind.verifier !== undefined;
+    if (kindRun && (kind.verifier !== "workflow-run" || !kind.task || !kind.workflow || !kind.branch || !kind.job)) {
+      throw undeclared(" declares productionEvidence.verifier without verifier workflow-run { task, workflow, branch, job } in workflow-registry.yaml.");
+    }
+    // the run's head_sha is proven against the integration head (a tag named like the branch reports the same
+    // head_branch), so the verifier branch must be the integration branch; any other branch fails closed
+    if (kindRun && kind.branch !== integrationBranch) {
+      throw undeclared(": verifier workflow-run branch " + kind.branch + " is not the integration branch " + integrationBranch
+        + " (workflow-registry.yaml).");
+    }
+    // the workflow-run verifier counts only the latest receipt of one environment: a list is refused (.github#287)
+    if (kindRun && typeof kind.environment !== "string") {
+      throw undeclared(": verifier workflow-run needs a single productionEvidence.environment name, not a list (workflow-registry.yaml).");
+    }
+    // github-actions[bot] is accepted only through the workflow-run verifier, in the list and the mapping form
+    // (.github#337): any branch workflow with `deployments: write` posts as that login
+    if (!kindRun && kind.creator === "github-actions[bot]") {
+      throw undeclared(": a productionEvidence entry by github-actions[bot] needs verifier workflow-run (workflow-registry.yaml).");
+    }
+  }
+  if (perEnvironment && new Set(kinds.flatMap((kind) => productionEnvironments(kind.environment))).size
+    !== kinds.reduce((count, kind) => count + productionEnvironments(kind.environment).length, 0)) {
+    throw undeclared(": an environment name is named by more than one productionEvidence entry (workflow-registry.yaml).");
   }
   if (reconcileProjectStatus && !projectConfig) {
     throw new Error("projectConfig is required when Project reconciliation is enabled");
   }
-  const evidence = profile.productionEvidence;
-  const workflowRun = evidence.verifier !== undefined;
-  if (workflowRun && (evidence.verifier !== "workflow-run" || !evidence.task || !evidence.workflow || !evidence.branch || !evidence.job)) {
-    throw blocked("PRODUCTION_EVIDENCE_UNDECLARED", profile.repository
-      + " declares productionEvidence.verifier without verifier workflow-run { task, workflow, branch, job } in workflow-registry.yaml.");
-  }
-  // the workflow-run verifier counts only the latest receipt of one environment: a list is refused (.github#287)
-  if (workflowRun && typeof environment !== "string") {
-    throw blocked("PRODUCTION_EVIDENCE_UNDECLARED", profile.repository
-      + ": verifier workflow-run needs a single productionEvidence.environment name, not a list (workflow-registry.yaml).");
-  }
+  // a mapping: its names and creator, as before; per-environment evidence: every name of every entry
+  const evidence = perEnvironment ? null : profile.productionEvidence;
+  const environment = perEnvironment ? kinds.flatMap((kind) => productionEnvironments(kind.environment)) : evidence.environment;
+  const creator = perEnvironment ? null : evidence.creator;
+  const environments = productionEnvironments(environment);
+  const workflowRun = !perEnvironment && evidence.verifier !== undefined;
+  const latestOnly = latestReceiptOnly(profile.productionEvidence);
   const { owner, repo } = splitRepository(repository);
   const deploymentWindow = await readProductionDeployments(client, repository, { environment, pageSize, maxPages });
+  // Per-environment evidence (.github#337): every Deployment of a named environment is a candidate, whoever created it
+  // and whatever its task, so the newest one must be valid for its own entry; a forged newer Deployment (e.g. one by
+  // github-actions[bot] in a Vercel environment) is never filtered out in favour of an older valid receipt.
   const candidates = deploymentWindow.deployments.filter((deployment) => (
-    environments.includes(deployment?.environment) && deployment?.creator?.login === creator
-    && (!workflowRun || deployment?.task === evidence.task)
+    environments.includes(deployment?.environment)
+    && (perEnvironment || (deployment?.creator?.login === creator && (!workflowRun || deployment?.task === evidence.task)))
   ));
   const readStatuses = (deploymentId) => client.request("/repos/" + owner + "/" + repo + "/deployments/"
     + deploymentId + "/statuses?per_page=" + RECEIPT_STATUS_PAGE_SIZE);
-  // run_id citations over the whole window: a run cited by more than one receipt proves none of them
-  const citations = new Map();
-  for (const deployment of workflowRun ? candidates : []) {
+  // run_id citations over the whole window, per environment (the receipts of one verifier entry): a run cited by more
+  // than one receipt proves none of them
+  const citationsByEnvironment = new Map();
+  for (const deployment of candidates) {
+    const kind = perEnvironment ? evidenceKindOf(kinds, deployment.environment) : evidence;
+    if (kind?.verifier === undefined) continue;
     const runId = receiptRunId(deployment);
-    if (runId !== null) citations.set(runId, (citations.get(runId) ?? 0) + 1);
+    if (runId === null) continue;
+    const citations = citationsByEnvironment.get(deployment.environment) ?? new Map();
+    citations.set(runId, (citations.get(runId) ?? 0) + 1);
+    citationsByEnvironment.set(deployment.environment, citations);
   }
-  const createResolver = (integrationHeadSha, containsCommit) => (workflowRun
+  // one receipt checked against its own entry: the record rules (environment, creator, newest status success, SHA on the
+  // branch), then, for a verifier entry, the run proof of verifyWorkflowRunReceipt
+  const validateKind = async (deployment, integrationHeadSha, containsCommit) => {
+    const kind = perEnvironment ? evidenceKindOf(kinds, deployment?.environment) : evidence;
+    const kindRun = kind?.verifier !== undefined;
+    const verdict = await validateProductionReceipt(deployment, {
+      environment: kind?.environment ?? [], creator: kind?.creator, integrationHeadSha, readStatuses, containsCommit,
+    });
+    if (!kindRun) return verdict;
+    if (!verdict.valid) return { ...verdict, receipt: { ...verdict.receipt, runId: receiptRunId(deployment), jobId: null } };
+    return verifyWorkflowRunReceipt(deployment, verdict, {
+      repository,
+      evidence: kind,
+      citations: citationsByEnvironment.get(deployment.environment) ?? new Map(),
+      integrationHeadSha,
+      containsCommit,
+      readRun: (runId) => client.request("/repos/" + owner + "/" + repo + "/actions/runs/" + runId),
+      readNewestDeployRuns: () => client.request("/repos/" + owner + "/" + repo + "/actions/workflows/"
+        + encodeURIComponent(kind.workflow.split("/").pop()) + "/runs?per_page=" + NEWEST_DEPLOY_RUNS_PAGE_SIZE),
+      readRunJobs: (runId) => client.request("/repos/" + owner + "/" + repo + "/actions/runs/" + runId
+        + "/jobs?filter=all&per_page=" + RUN_JOBS_PAGE_SIZE),
+      readJobLog: (jobId) => client.requestText("/repos/" + owner + "/" + repo + "/actions/jobs/" + jobId + "/logs",
+        { maxChars: JOB_LOG_MAX_CHARS }),
+    });
+  };
+  const createResolver = (integrationHeadSha, containsCommit) => (latestOnly
     ? createLatestReceiptResolver({
       deployments: candidates,
       containsCommit,
-      validate: async (deployment) => {
-        const verdict = await validateProductionReceipt(deployment, {
-          environment, creator, integrationHeadSha, readStatuses, containsCommit,
-        });
-        if (!verdict.valid) return { ...verdict, receipt: { ...verdict.receipt, runId: receiptRunId(deployment), jobId: null } };
-        return verifyWorkflowRunReceipt(deployment, verdict, {
-          repository,
-          evidence,
-          citations,
-          integrationHeadSha,
-          containsCommit,
-          readRun: (runId) => client.request("/repos/" + owner + "/" + repo + "/actions/runs/" + runId),
-          readNewestDeployRuns: () => client.request("/repos/" + owner + "/" + repo + "/actions/workflows/"
-            + encodeURIComponent(evidence.workflow.split("/").pop()) + "/runs?per_page=" + NEWEST_DEPLOY_RUNS_PAGE_SIZE),
-          readRunJobs: (runId) => client.request("/repos/" + owner + "/" + repo + "/actions/runs/" + runId
-            + "/jobs?filter=all&per_page=" + RUN_JOBS_PAGE_SIZE),
-          readJobLog: (jobId) => client.requestText("/repos/" + owner + "/" + repo + "/actions/jobs/" + jobId + "/logs",
-            { maxChars: JOB_LOG_MAX_CHARS }),
-        });
-      },
+      validate: (deployment) => validateKind(deployment, integrationHeadSha, containsCommit),
+      // per-environment evidence: candidates are every Deployment of the named environments (no creator filter), so
+      // the first one after a merge bounds production time for the .github#334 reopen rule; the workflow-run mapping
+      // record (backend) filters by creator and task, so it gets no bound and every such reopen counts
+      boundByFirstDeployment: perEnvironment,
+      truncated: deploymentWindow.truncated,
+      truncatedOldest: deploymentWindow.truncatedOldest,
     })
     : createReceiptResolver({
       deployments: candidates, environment, creator, integrationHeadSha, readStatuses, containsCommit,
@@ -1449,7 +1613,8 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
   // Early close guard (.github#263): the same receipt rule decides whether a closed Issue's merge is in production.
   // The resolver of this sweep is reused (receipts already validated stay cached); without an evaluated Issue it is
   // created here against the current integration head.
-  const named = environments.join(" or ");
+  // a mapping: `<names> receipt by <creator>`; per-environment evidence: `receipt of <names> by <creator> or ...`
+  const named = perEnvironment ? "receipt of " + describeProductionEvidence(kinds) : environments.join(" or ") + " receipt by " + creator;
   const productionContainment = async () => {
     if (!resolver) {
       const integrationHeadSha = await readBranchHead(client, repository, integrationBranch);
@@ -1457,7 +1622,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     }
     const active = resolver;
     return {
-      label: (workflowRun ? "the latest valid " : "a valid ") + named + " receipt by " + creator,
+      label: (latestOnly ? "the latest valid " : "a valid ") + named,
       contains: async ({ mergeCommitSha }) => {
         let receipt;
         try {
@@ -1468,7 +1633,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
         }
         if (receipt) return true;
         if (!(await active.checked()).some((row) => row.valid)) {
-          throw unverifiableEvidence("no valid " + named + " receipt by " + creator + " among the newest "
+          throw unverifiableEvidence("no valid " + named + " among the newest "
             + deploymentWindow.read + " deployment(s) of " + repository);
         }
         return false;
@@ -1489,7 +1654,8 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
         containsCommit,
         readScopeHistory: (scopeCandidate) => readScopeHistory(client, repository, scopeCandidate),
         findReceipt: resolver.findReceipt,
-        // absent for the workflow-run resolver (only the newest receipt is trusted): production time unknown
+        // absent for the workflow-run mapping resolver (only the newest receipt is trusted): production time unknown;
+        // for per-environment evidence the first Deployment after the merge bounds it (.github#334, #337)
         findEarliestReceipt: resolver.findEarliestReceipt,
       });
     },
@@ -1498,11 +1664,13 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     results,
     productionContainment,
     productionEvidence: {
-      environment,
-      creator,
-      ...(workflowRun ? {
-        task: evidence.task, verifier: evidence.verifier, workflow: evidence.workflow, branch: evidence.branch, job: evidence.job,
-      } : {}),
+      ...(perEnvironment ? { kinds } : {
+        environment,
+        creator,
+        ...(workflowRun ? {
+          task: evidence.task, verifier: evidence.verifier, workflow: evidence.workflow, branch: evidence.branch, job: evidence.job,
+        } : {}),
+      }),
       deploymentsRead: deploymentWindow.read,
       matchingDeployments: candidates.length,
       truncated: deploymentWindow.truncated,
@@ -1721,12 +1889,17 @@ export function renderEarlyCloseComment(profile, row, label) {
     "What to do:",
     "- Leave this Issue closed if the work is done. Nothing else is needed.",
     profile.productionEvidence?.verifier === "workflow-run"
-      // only the newest receipt is trusted, so the engine cannot tell when the merge reached production (.github#334)
+      // only the newest receipt is trusted and no lower bound is read, so the engine cannot tell when the merge reached
+      // production (.github#334); per-environment evidence bounds it by the first Deployment after the merge (#337)
       ? "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine"
         + " of this repository, so the reopened Issue then needs a fresh linked PR."
       : "- Reopen it if it should stay open until production. The completion engine then closes it after the release:"
-        + " a reopen that undoes this close is not a scope change, unless another linked PR merged in between;"
-        + " a title or body text change is. If the work is not done, edit the Issue text or link a new branch or PR"
+        + " a reopen that undoes this close is not a scope change, unless another linked PR merged in between"
+        // per-environment evidence: the bound is the first Deployment after the merge, whatever it contains (#337)
+        + (Array.isArray(profile.productionEvidence)
+          ? " or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)"
+          : "")
+        + "; a title or body text change is. If the work is not done, edit the Issue text or link a new branch or PR"
         + " to keep it open.",
     "- Close Issues of " + profile.repository + " by hand only after production ([completion rules](" + COMPLETION_DOCS_URL + ")).",
     "",
@@ -1975,14 +2148,21 @@ export async function runCompletion(client, {
   };
 }
 
+// one per-environment entry (.github#337) of the summary: names, creator and its verifier
+const describeKind = (kind) => describeEnvironments(kind.environment) + " by " + kind.creator
+  + (kind.verifier ? " (verifier " + kind.verifier + ": " + kind.workflow + " on " + kind.branch + ", job " + kind.job + ")" : "");
+
 function formatProductionEvidence(evidence) {
   const valid = (evidence.checked ?? []).filter((row) => row.valid);
-  return "- Production evidence: " + describeEnvironments(evidence.environment) + " by " + evidence.creator + "; "
+  return "- Production evidence: "
+    + (Array.isArray(evidence.kinds) ? evidence.kinds.map(describeKind).join(" or ") : describeEnvironments(evidence.environment) + " by " + evidence.creator)
+    + "; "
     + evidence.deploymentsRead + " deployment(s) read" + (evidence.truncated ? " (window full, older ones ignored)" : "")
     + ", " + (evidence.checked ?? []).length + " checked, valid receipts: "
     + (valid.length > 0
       ? valid.map((row) => row.deploymentId + " (" + String(row.sha).slice(0, 7) + ", status " + row.statusId + ")").join(", ")
       : "none")
+    + (Array.isArray(evidence.kinds) ? "; only the newest receipt across them counts" : "")
     + (evidence.verifier
       ? "; verifier " + evidence.verifier + " (" + evidence.workflow + " on " + evidence.branch + ", job " + evidence.job
         + "), only the latest receipt counts"

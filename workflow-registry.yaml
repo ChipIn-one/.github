@@ -12,7 +12,11 @@
 # `environment` is one exact Deployment environment name or a list of exact names, e.g. `[Production, "Production – app"]`
 # (Vercel names it per project with an EN DASH, U+2013; .github#287). Names match by exact string equality only: no
 # prefix, case or dash normalization, so another project's `Production – <site>` never counts. With
-# `verifier: workflow-run` it stays a single name.
+# `verifier: workflow-run` it stays a single name. A mapping with creator "github-actions[bot]" needs `verifier: workflow-run`.
+# Per-environment evidence (.github#337): `productionEvidence` may instead be a list of such mappings, one per kind of
+# receipt, each with its own environment name(s) and its one creator; a name appears in one entry only, and an entry with
+# creator "github-actions[bot]" needs `verifier: workflow-run`. Only the newest receipt across all entries counts
+# (docs/workflow/completion.md). `payload: workers-app` (verifier only) adds the Workers app receipt payload rule.
 # `completionRunner` (optional, default `repository`): `org-sweep` means the engine runs only from an org sweep workflow
 # in this repository (no completion caller in the target repository); it needs `capabilities.completion: automatic`.
 schemaVersion: 1
@@ -28,7 +32,11 @@ repositories:
     branches: { default: master, integration: master }   # canonical master, no promotion branch (chipin-frontend#497)
     deploymentProfile: production      # none | staging | production
     completion: deployment-receipt     # production-merge | integration-merge | deployment-receipt | manual
-    productionEvidence: { environment: [Production, "Production – chipin-frontend"], creator: "vercel[bot]" }   # exact names (U+2013), #287
+    # per-environment evidence (#337): Vercel Promote receipts as before (#287), and the Workers app receipt of
+    # release-after-promote.yml, proven against its run (chipin-frontend#1215 PR 4c). The newest receipt across both counts.
+    productionEvidence:
+      - { environment: [Production, "Production – chipin-frontend"], creator: "vercel[bot]" }   # exact names (U+2013), #287
+      - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)
     protection: ruleset                # ruleset | protection | unavailable (Free + private)
     requiredChecks: [frontend-ci]
