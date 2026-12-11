@@ -3077,6 +3077,7 @@ function workersClient({
   jobLogs = { [WK_RUN * 10 + 1]: [receiptNotice(800, RECEIPT_SHA)] },
   ancestry = [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD, MERGE + "..." + RECEIPT_SHA],
   newestRuns,
+  compareErrors = {},
 } = {}) {
   const log = [];
   const listedRuns = newestRuns ?? Object.values(runs).filter((run) => !(run instanceof Error) && run.path === WK_WORKFLOW)
@@ -3122,6 +3123,8 @@ function workersClient({
       }
       if ((match = /\/actions\/runs\/(\d+)\/jobs\?filter=all&per_page=100$/u.exec(path))) return answer(jobs, match[1], path);
       if ((match = /\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/u.exec(path))) {
+        const error = compareErrors[match[1] + "..." + match[2]];
+        if (error) throw new Error(error);
         return ancestry.includes(match[1] + "..." + match[2])
           ? { status: "ahead", merge_base_commit: { sha: match[1] } }
           : { status: "diverged", merge_base_commit: { sha: "ffffffffffffffffffffffffffffffffffffffff" } };
@@ -3275,6 +3278,24 @@ test(".github#337: forged Workers payloads never close (run_id a string, app SHA
   assert.deepEqual([unknown.valid, unknown.reason], [false, "payload-rule-unknown"]);
 });
 
+test(".github#337: a Workers run on a tag named master (head_branch master, head_sha off master) never closes", async () => {
+  // the valid case: head_sha RUN_HEAD is on the master head HEAD, compared before any job read
+  const { client: valid, decision } = await workersDecision();
+  assert.equal(decision.code, "closed-completed");
+  assert.ok(valid.log.includes("GET /repos/" + FE + "/compare/" + RUN_HEAD + "..." + HEAD), "head_sha is compared with the master head");
+  assert.ok(valid.log.includes("GET /repos/" + FE + "/commits/heads/master"), "the master head is read as refs/heads/master");
+  const offMaster = [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, MERGE + "..." + RECEIPT_SHA];
+  const { client } = await workersUntrusted("tag named master", { ancestry: offMaster }, "run-head-not-on-integration-branch");
+  assert.ok(!client.log.some((entry) => entry.includes("/jobs?")), "no job read for a run off master");
+  await workersUntrusted("head commit gone", { compareErrors: { [RUN_HEAD + "..." + HEAD]: "GET /compare -> 404: No commit found" } },
+    "run-head-not-on-integration-branch");
+  await workersUntrusted("no head_sha", { runs: { [WK_RUN]: wkRun({ head_sha: "master" }) } }, "run-head-unreadable");
+  // any other compare error fails closed: the Issue stays open as unreadable
+  const { client: flaky, decision: unreadable } = await workersDecision({ compareErrors: { [RUN_HEAD + "..." + HEAD]: "GET /compare -> 502: Bad Gateway" } });
+  assert.equal(unreadable.code, "production-evidence-unreadable");
+  assert.deepEqual(closes(flaky), []);
+});
+
 test(".github#337: Workers receipts are accepted only through verifyWorkflowRunReceipt (path, event, branch, job, notice, log_url)", async () => {
   const runCase = (run) => ({ runs: { [WK_RUN]: wkRun(run) } });
   for (const [label, options, reason] of [
@@ -3376,6 +3397,7 @@ test(".github#337: a per-environment record the engine cannot apply is refused b
     ["github-actions[bot] without the verifier", [vercel, bare], /github-actions\[bot\] needs verifier workflow-run/u],
     ["a name in two entries", [vercel, { ...WORKERS_EVIDENCE, environment: FE_PRODUCTION }], /more than one productionEvidence entry/u],
     ["verifier without its keys", [vercel, { ...WORKERS_EVIDENCE, job: undefined }], /without verifier workflow-run/u],
+    ["verifier branch is not the integration branch", [vercel, { ...WORKERS_EVIDENCE, branch: "release" }], /branch release is not the integration branch master/u],
     ["an empty list", [], /without productionEvidence/u],
   ]) {
     const client = workersClient();

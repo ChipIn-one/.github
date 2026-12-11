@@ -1470,6 +1470,12 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     if (kindRun && (kind.verifier !== "workflow-run" || !kind.task || !kind.workflow || !kind.branch || !kind.job)) {
       throw undeclared(" declares productionEvidence.verifier without verifier workflow-run { task, workflow, branch, job } in workflow-registry.yaml.");
     }
+    // the run's head_sha is proven against the integration head (a tag named like the branch reports the same
+    // head_branch), so the verifier branch must be the integration branch; any other branch fails closed
+    if (kindRun && kind.branch !== integrationBranch) {
+      throw undeclared(": verifier workflow-run branch " + kind.branch + " is not the integration branch " + integrationBranch
+        + " (workflow-registry.yaml).");
+    }
     // the workflow-run verifier counts only the latest receipt of one environment: a list is refused (.github#287)
     if (kindRun && typeof kind.environment !== "string") {
       throw undeclared(": verifier workflow-run needs a single productionEvidence.environment name, not a list (workflow-registry.yaml).");
