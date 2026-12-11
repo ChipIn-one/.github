@@ -81,8 +81,14 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     repository: FE, kind: 'code', visibility: 'public', owner: 'syllik',
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'production', completion: 'deployment-receipt', completionRunner: 'org-sweep',
-    // .github#287: exact names, the old `Production` and the per-project one with U+2013
-    productionEvidence: { environment: ['Production', 'Production \u2013 chipin-frontend'], creator: 'vercel[bot]' }, protection: 'ruleset',
+    // .github#287: exact names, the old `Production` and the per-project one with U+2013; .github#337: per-environment
+    // evidence, the Workers app receipt of release-after-promote.yml (chipin-frontend#1215 PR 4c) proven by its run
+    productionEvidence: [
+      { environment: ['Production', 'Production \u2013 chipin-frontend'], creator: 'vercel[bot]' },
+      { environment: 'Workers Production \u2013 chipin-app', creator: 'github-actions[bot]', task: 'deploy:workers-production',
+        verifier: 'workflow-run', workflow: '.github/workflows/release-after-promote.yml', branch: 'master', job: 'receipt', payload: 'workers-app' },
+    ],
+    protection: 'ruleset',
     requiredChecks: ['frontend-ci'],
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
@@ -471,7 +477,7 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
   // rollback window of chipin-frontend#497: reverting #217 and then the frontend record gives a valid registry again
   const rollback = reverted
     .replace(/branches: \{ default: master, integration: master \}[^\n]*\n/, 'branches: { default: main, integration: dev, promotion: main }\n')
-    .replace(/completion: deployment-receipt[^\n]*\n    productionEvidence:[^\n]*\n/, 'completion: production-merge\n')
+    .replace(/completion: deployment-receipt[^\n]*\n(?:    #[^\n]*\n)*    productionEvidence:\n(?:      - [^\n]*\n)+/, 'completion: production-merge\n')
     .replace(/    # tag \+ GitHub Release after every successful Vercel Production deploy[^\n]*\n    release: \{[^\n]*\n/,
       '    release: { strategy: semver-by-impact, trigger: promotion-merge, tagPrefix: v }\n')
     .replace(/^      completion: manual$/m, '      completion: automatic');
@@ -485,4 +491,44 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
   for (const repository of [BE, KB, META, NOTIF]) {
     assert.deepEqual(getRepositoryProfile(repository, loadRegistry({ text: rollback })), getRepositoryProfile(repository), repository);
   }
+});
+
+test('#337 per-environment productionEvidence: a list of entries, each with its own evidence; no creator list', () => {
+  const vercel = { environment: ['Production', 'Production – chipin-frontend'], creator: 'vercel[bot]' };
+  const workers = { ...RUN_EVIDENCE, environment: 'Workers Production – chipin-app', task: 'deploy:workers-production',
+    workflow: '.github/workflows/release-after-promote.yml', job: 'receipt', payload: 'workers-app' };
+  const [profile] = validateRegistry(document([record({ ...RECEIPT, productionEvidence: [vercel, workers] })])).repositories;
+  assert.deepEqual(profile.productionEvidence, [vercel, workers]);
+  assert.throws(() => { profile.productionEvidence.push(vercel); }, TypeError, 'the list is frozen');
+  assert.throws(() => { profile.productionEvidence[1].creator = 'someone'; }, TypeError, 'each entry is frozen');
+  // a list of one is valid; the payload rule is optional with the verifier
+  const { payload: _payload, ...plain } = workers;
+  assert.deepEqual(validateRegistry(document([record({ ...RECEIPT, productionEvidence: [plain] })])).repositories[0].productionEvidence, [plain]);
+  // the mapping form keeps its exact shape, with the payload rule too
+  assert.deepEqual(validateRegistry(document([record({ ...RECEIPT, productionEvidence: { ...RUN_EVIDENCE, payload: 'workers-app' } })]))
+    .repositories[0].productionEvidence, { ...RUN_EVIDENCE, payload: 'workers-app' });
+  for (const [label, evidence, code] of [
+    ['an empty list', [], 'REGISTRY_VALUE'],
+    // a creator list does not exist: each entry has exactly one creator string
+    ['a creator list', [{ ...vercel, creator: ['vercel[bot]', 'github-actions[bot]'] }], 'REGISTRY_VALUE'],
+    // github-actions[bot] only through the workflow-run verifier: any branch workflow posts as that login
+    ['github-actions[bot] without the verifier', [vercel, { environment: 'Workers Production – chipin-app', creator: 'github-actions[bot]' }], 'REGISTRY_VALUE'],
+    ['a name in two entries', [vercel, { ...workers, environment: 'Production' }], 'REGISTRY_VALUE'],
+    ['a verifier entry with a list of names', [vercel, { ...workers, environment: ['Workers Production – chipin-app'] }], 'REGISTRY_VALUE'],
+    ['a verifier entry without its job', [vercel, (({ job: _job, ...rest }) => rest)(workers)], 'REGISTRY_VALUE'],
+    ['a payload rule without the verifier', [{ ...vercel, payload: 'workers-app' }], 'REGISTRY_VALUE'],
+    ['an unknown payload rule', [vercel, { ...workers, payload: 'workers-site' }], 'REGISTRY_VALUE'],
+    ['a branch that is not the integration branch', [vercel, { ...workers, branch: 'dev' }], 'REGISTRY_VALUE'],
+    ['an unknown key', [vercel, { ...workers, region: 'eu' }], 'REGISTRY_SCHEMA'],
+    ['an entry that is not a mapping', [vercel, 'Workers Production'], 'REGISTRY_SCHEMA'],
+  ]) {
+    assert.throws(() => validateRegistry(document([record({ ...RECEIPT, productionEvidence: evidence })])), (error) => error.code === code, label);
+  }
+  // only deployment-receipt reads production evidence, in either form
+  rejects(() => validateRegistry(document([record({ completion: 'integration-merge', productionEvidence: [vercel] })])), 'REGISTRY_VALUE');
+  // the YAML subset reads a block sequence of one-line flow mappings
+  assert.deepEqual(parseYamlSubset('productionEvidence:\n  - { environment: [Production, "Production – chipin-frontend"], creator: "vercel[bot]" }\n'
+    + '  - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run,'
+    + ' workflow: .github/workflows/release-after-promote.yml, branch: main, job: receipt, payload: workers-app }\n'),
+  { productionEvidence: [vercel, workers] });
 });
