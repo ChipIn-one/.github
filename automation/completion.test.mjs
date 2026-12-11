@@ -10,6 +10,7 @@ import {
   RECEIPT_PAGE_SIZE,
   RECEIPT_STATUS_PAGE_SIZE,
   JOB_LOG_MAX_CHARS,
+  createLatestReceiptResolver,
   createReceiptResolver,
   deploymentReceiptAwaitingVerifier,
   EARLY_CLOSE_COMMENT_MARKER,
@@ -3376,14 +3377,167 @@ test(".github#337 S1: a failed or running newer release-after-promote run, and a
   }, "run-id-cited-twice");
 });
 
-test(".github#337: a reopen after a post-merge close always counts (only the newest receipt is trusted, production time unknown)", async () => {
-  const { client, decision } = await workersDecision({ nodes: [{ ...receiptNode(), timelineItems: reopenTimeline("2026-10-02T10:00:00Z", "2026-10-11T10:00:00Z") }] });
-  assert.equal(decision.code, "scope-changed-after-implementation");
-  assert.match(decision.detail, /the time the merges reached production is unknown/u);
-  assert.equal(closes(client).length, 0);
-  // the early close comment tells the same: a reopen after the merge is a scope change
+// .github#334 kept for the per-environment record (owner decision on #338): production time is bounded below by the
+// created_at of the first Deployment of any kind created after the latest linked merge
+const reopenNode = (closedAt, reopenedAt, extra = []) => ({
+  ...receiptNode(),
+  timelineItems: {
+    totalCount: 2 + extra.length,
+    nodes: [{ __typename: "ClosedEvent", createdAt: closedAt }, { __typename: "ReopenedEvent", createdAt: reopenedAt }, ...extra],
+  },
+});
+
+test(".github#337/#334: an early close then reopen is ignored when the close came before the first post-merge Deployment", async () => {
+  // merge 10-01, human close 10-02, reopened 10-11; the first Deployment after the merge is the Workers receipt (10-09)
+  const { client, decision } = await workersDecision({ nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-11T10:00:00Z")] });
+  assert.equal(decision.code, "closed-completed");
+  assert.match(decision.detail, /production receipt deployment 800 /u);
+  assert.equal(closes(client).length, 1);
+  // the early close comment and the conformance remedy say so again for the list form
   const live = (await liveRegistry()).repositories.find((profile) => profile.repository === FE);
-  assert.match(renderEarlyCloseComment(live, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] }, "x"), /Reopen it only if the work is not done/u);
+  const comment = renderEarlyCloseComment(live, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] }, "x");
+  assert.match(comment, /Reopen it if it should stay open until production/u);
+  assert.doesNotMatch(comment, /Reopen it only if the work is not done/u);
+});
+
+test(".github#337/#334: a close at or after the first post-merge Deployment counts the reopen (Workers first)", async () => {
+  for (const closedAt of ["2026-10-09T10:05:00Z", "2026-10-09T10:06:00Z", "2026-10-10T10:00:00Z"]) {
+    const { client, decision } = await workersDecision({ nodes: [reopenNode(closedAt, "2026-10-11T10:00:00Z")] });
+    assert.equal(decision.code, "scope-changed-after-implementation", closedAt);
+    assert.match(decision.detail, new RegExp("after a close at " + closedAt + "; the close they undo came at or after the first Deployment after the merge \\(2026-10-09T10:05:00Z\\)", "u"), closedAt);
+    assert.equal(closes(client).length, 0, closedAt);
+  }
+  // one second before the Workers Deployment: ignored
+  const { decision } = await workersDecision({ nodes: [reopenNode("2026-10-09T10:04:59Z", "2026-10-11T10:00:00Z")] });
+  assert.equal(decision.code, "closed-completed");
+});
+
+test(".github#337/#334: Vercel first, Workers newest; Workers first, Vercel newest: the first post-merge Deployment bounds it", async () => {
+  // Vercel Promote (10-04) is the first post-merge Deployment, the Workers receipt (10-09) is the newest and is validated
+  const vercelFirst = (closedAt) => workersDecision({
+    nodes: [reopenNode(closedAt, "2026-10-11T10:00:00Z")],
+    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 901, createdAt: "2026-10-04T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+  });
+  const counted = await vercelFirst("2026-10-05T10:00:00Z");
+  assert.equal(counted.decision.code, "scope-changed-after-implementation");
+  assert.match(counted.decision.detail, /at or after the first Deployment after the merge \(2026-10-04T10:00:00Z\)/u);
+  assert.ok(!counted.client.log.some((entry) => entry.includes("/deployments/901/statuses")), "the bound needs no status read");
+  const ignored = await vercelFirst("2026-10-03T10:00:00Z");
+  assert.equal(ignored.decision.code, "closed-completed");
+  assert.match(ignored.decision.detail, /production receipt deployment 800 /u);
+
+  // Workers receipt (10-09) first, a later valid Vercel Promote (10-12) is the newest receipt
+  const workersFirst = (closedAt) => workersDecision({
+    nodes: [reopenNode(closedAt, "2026-10-13T10:00:00Z")],
+    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 902, createdAt: "2026-10-12T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    statuses: { 800: [wkStatus()], 902: [vercelStatus({ id: 9020, createdAt: "2026-10-12T10:01:00Z" })] },
+  });
+  const afterWorkers = await workersFirst("2026-10-10T10:00:00Z");
+  assert.equal(afterWorkers.decision.code, "scope-changed-after-implementation");
+  assert.match(afterWorkers.decision.detail, /at or after the first Deployment after the merge \(2026-10-09T10:05:00Z\)/u);
+  const beforeWorkers = await workersFirst("2026-10-08T10:00:00Z");
+  assert.equal(beforeWorkers.decision.code, "closed-completed");
+  assert.match(beforeWorkers.decision.detail, /production receipt deployment 902 /u);
+});
+
+test(".github#337/#334: a forged early Deployment by another login only moves the bound earlier (fail closed)", async () => {
+  // a write user creates a Deployment in a Vercel environment (10-04) before the close (10-05): the reopen now counts
+  for (const forged of [
+    { [FE_PRODUCTION]: [vercelReceipt({ id: 903, creator: "mallory", createdAt: "2026-10-04T10:00:00Z" })] },
+    { Production: [deployment({ id: 904, creator: "github-actions[bot]", sha: OLD_RECEIPT_SHA, createdAt: "2026-10-04T10:00:00Z" })] },
+  ]) {
+    const { client, decision } = await workersDecision({
+      nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
+      deployments: { [WORKERS_APP]: [wkDeployment()], ...forged },
+    });
+    assert.equal(decision.code, "scope-changed-after-implementation");
+    assert.match(decision.detail, /at or after the first Deployment after the merge \(2026-10-04T10:00:00Z\)/u);
+    assert.equal(closes(client).length, 0);
+  }
+  // the same Issue without the forgery is closed (the bound is the Workers receipt)
+  const { decision } = await workersDecision({ nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")] });
+  assert.equal(decision.code, "closed-completed");
+  // a Deployment created before the merge is no bound
+  const before = await workersDecision({
+    nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: [vercelReceipt({ id: 905, creator: "mallory", createdAt: "2026-09-30T10:00:00Z" })] },
+  });
+  assert.equal(before.decision.code, "closed-completed");
+});
+
+test(".github#337/#334: a cut-off Deployment window, a merge in between, a rename or a text edit count the reopen", async () => {
+  // truncated, but the oldest Deployment read in the cut-off environment predates the merge: every Deployment after the
+  // merge was read, so the bound is known (the .github#334 truncatedOldest rule) and the early close is ignored
+  const full = Array.from({ length: RECEIPT_PAGE_SIZE * RECEIPT_MAX_PAGES }, (_, n) => vercelReceipt({ id: 5000 + n, createdAt: "2026-09-01T10:00:00Z" }));
+  const cutOld = await workersDecision({
+    nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: full },
+  });
+  assert.equal(cutOld.receipt.productionEvidence.truncated, true);
+  assert.equal(cutOld.decision.code, "closed-completed");
+  // truncated and the oldest Deployment read is after the merge: older ones beyond the window may be after it too,
+  // so the bound is unknown and the reopen counts
+  const fullAfterMerge = full.map((entry) => ({ ...entry, created_at: "2026-10-03T10:00:00Z" }));
+  const cut = await workersDecision({
+    nodes: [reopenNode("2026-10-01T12:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: fullAfterMerge },
+  });
+  assert.equal(cut.receipt.productionEvidence.truncated, true);
+  assert.equal(cut.decision.code, "scope-changed-after-implementation");
+  assert.match(cut.decision.detail, /the time the merges reached production is unknown/u);
+  // the same window without the reopen still closes (newest receipt valid)
+  const cutNoReopen = await workersDecision({ deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: fullAfterMerge } });
+  assert.equal(cutNoReopen.decision.code, "closed-completed");
+
+  // a linked PR merged between the close and the reopen: counts (the #178 floor), no bound needed
+  const twoPrs = await workersDecision({
+    nodes: [{
+      ...reopenNode("2026-10-02T10:00:00Z", "2026-10-05T10:00:00Z"),
+      closedByPullRequestsReferences: { totalCount: 2, nodes: [receiptPrNode(101), receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-04T10:00:00Z" })] },
+    }],
+    ancestry: [MERGE + "..." + HEAD, MERGE_2 + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD,
+      MERGE + "..." + RECEIPT_SHA, MERGE_2 + "..." + RECEIPT_SHA],
+  });
+  assert.equal(twoPrs.decision.code, "scope-changed-after-implementation");
+  assert.match(twoPrs.decision.detail, /reopened at 2026-10-05T10:00:00Z/u);
+  assert.equal(closes(twoPrs.client).length, 0);
+
+  // a title rename after the merge counts, next to an otherwise ignored reopen
+  const renamed = await workersDecision({
+    nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-03T10:00:00Z", [{ __typename: "RenamedTitleEvent", createdAt: "2026-10-04T10:00:00Z" }])],
+  });
+  assert.equal(renamed.decision.code, "scope-changed-after-implementation");
+  assert.match(renamed.decision.detail, /title changed at 2026-10-04T10:00:00Z/u);
+});
+
+test(".github#337/#334: the list-form bound (createLatestReceiptResolver) fails closed on unreadable times", async () => {
+  const deployments = [
+    { id: 3, environment: WORKERS_APP, created_at: "2026-10-09T10:00:00Z" },
+    { id: 2, environment: FE_PRODUCTION, created_at: "2026-10-04T10:00:00Z" },
+    { id: 1, environment: "Production", created_at: "2026-09-30T10:00:00Z" },
+  ];
+  const make = (options) => createLatestReceiptResolver({ deployments, validate: async () => ({ valid: false }), containsCommit: async () => true, ...options });
+  assert.equal(make({}).findEarliestReceipt, undefined, "no bound without boundByFirstDeployment (the workflow-run mapping record)");
+  const bound = make({ boundByFirstDeployment: true });
+  assert.deepEqual(await bound.findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z"),
+    { receipt: { deploymentId: 2, environment: FE_PRODUCTION, createdAt: "2026-10-04T10:00:00Z" }, complete: true, firstDeployment: true });
+  // a Deployment created in the merge second counts as after the merge
+  assert.equal((await bound.findEarliestReceipt(MERGE, "2026-10-04T10:00:00Z")).receipt.deploymentId, 2);
+  assert.deepEqual(await bound.findEarliestReceipt(MERGE, "2026-10-10T10:00:00Z"), { receipt: null, complete: true, firstDeployment: true });
+  assert.deepEqual(await bound.findEarliestReceipt(MERGE, null), { receipt: null, complete: false, firstDeployment: true });
+  // cut off: complete only when every cut-off name's oldest Deployment read predates the merge
+  for (const [truncatedOldest, complete] of [
+    [[], false], [["2026-09-30T10:00:00Z"], true], [["2026-09-30T10:00:00Z", "2026-10-02T10:00:00Z"], false],
+    [["2026-10-01T10:00:00Z"], false], [[null], false],
+  ]) {
+    const answer = await make({ boundByFirstDeployment: true, truncated: true, truncatedOldest }).findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z");
+    assert.equal(answer.complete, complete, JSON.stringify(truncatedOldest));
+    assert.equal(answer.receipt?.deploymentId ?? null, complete ? 2 : null, JSON.stringify(truncatedOldest));
+  }
+  const unreadable = createLatestReceiptResolver({
+    deployments: [{ id: 4, created_at: "soon" }, ...deployments], validate: async () => ({ valid: false }), containsCommit: async () => true, boundByFirstDeployment: true,
+  });
+  assert.deepEqual(await unreadable.findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z"), { receipt: null, complete: false, firstDeployment: true });
 });
 
 test(".github#337: a per-environment record the engine cannot apply is refused before any read", async () => {

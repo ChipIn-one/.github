@@ -1424,7 +1424,9 @@ test('#337 GitHubConformanceSource: the live per-environment frontend record use
   await assert.rejects((await containsOn(forgedDeployments, forgedStatuses)).contains({ mergeCommitSha: M1, mergedAt: RECENT }),
     e => e.code === 'CLOSED_BEFORE_PRODUCTION_UNVERIFIABLE' && /creator-mismatch/.test(e.message));
 
-  // CLOSED_BEFORE_PRODUCTION: only the newest receipt is trusted, so a reopen after the merge is a scope change
+  // CLOSED_BEFORE_PRODUCTION: the engine bounds production time by the first Deployment after the merge (.github#334
+  // kept for the list form), so a reopen that undoes an early close is not a scope change
   const findings = await checkClosedBeforeProduction(profile(FE), scanOf([closedIssue(464, { merge: M2 })]), inProduction(M1));
-  assert.match(findings[0].remediation, /Reopen only if the work is really not done/);
+  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release/);
+  assert.doesNotMatch(findings[0].remediation, /Reopen only if the work is really not done/);
 });

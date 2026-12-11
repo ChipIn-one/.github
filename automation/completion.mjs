@@ -1267,8 +1267,23 @@ export class UntrustedProductionEvidence extends Error {
  * receipt could attest commits a rollback removed, or hide a forgery): every lookup throws
  * UntrustedProductionEvidence and the Issue stays open (`production-evidence-untrusted`) until a newer valid
  * receipt exists. No receipt at all answers null (`awaiting-production`).
+ *
+ * Per-environment evidence (the frontend list form, .github#337) passes `boundByFirstDeployment: true` and the
+ * window's `truncated` flag; the resolver then also answers `findEarliestReceipt(mergeCommitSha, mergedAt)` for the
+ * .github#334 reopen rule. Only the newest receipt is trusted, so the earliest valid receipt that contains the merge is
+ * not known; a sound lower bound for production time is: the merge reached production no earlier than the
+ * `created_at` of the first Deployment of any kind (any named environment, any creator, valid or not) created at or
+ * after the merge. `deployments` must then be every Deployment of the named environments read (no creator filter).
+ * The bound is answered as `{ receipt: { deploymentId, environment, createdAt }, complete, firstDeployment: true }`
+ * (that Deployment, not a validated receipt); `complete` is false when the window was cut off (`truncated`) unless,
+ * for every cut-off environment name, the oldest Deployment read (`truncatedOldest`) predates the merge, when the merge time or a
+ * Deployment's created_at is unreadable, and `receipt` is null when no Deployment was created after the merge: in
+ * each case the reopen counts. A forged early Deployment (any login can create one) only moves the bound earlier,
+ * so more reopens count (fail closed); the Deployment created_at is set by GitHub, not by its creator.
  */
-export function createLatestReceiptResolver({ deployments, validate, containsCommit }) {
+export function createLatestReceiptResolver({
+  deployments, validate, containsCommit, boundByFirstDeployment = false, truncated = false, truncatedOldest = [],
+}) {
   if (!Array.isArray(deployments)) throw new Error("deployments are required");
   if (typeof validate !== "function" || typeof containsCommit !== "function") {
     throw new Error("validate and containsCommit callbacks are required");
@@ -1276,7 +1291,30 @@ export function createLatestReceiptResolver({ deployments, validate, containsCom
   const [latest] = deployments;
   let pending = null;
   const latestVerdict = () => (pending ??= validate(latest));
+  // .github#334 lower bound for production time (list form only): the first Deployment created at or after the merge
+  const firstDeploymentAfter = async (mergeCommitSha, mergedAt) => {
+    const mergedTime = Date.parse(mergedAt ?? "");
+    if (!Number.isFinite(mergedTime)) return { receipt: null, complete: false, firstDeployment: true };
+    // a cut-off window is complete only when, for every cut-off environment name, the oldest Deployment read was created
+    // before the merge: every Deployment after the merge was read (the .github#334 truncatedOldest rule)
+    if (truncated === true && !(truncatedOldest.length > 0
+      && truncatedOldest.every((at) => Number.isFinite(Date.parse(at ?? "")) && Date.parse(at) < mergedTime))) {
+      return { receipt: null, complete: false, firstDeployment: true };
+    }
+    let first = null;
+    for (const deployment of deployments) {
+      const createdTime = Date.parse(deployment?.created_at ?? "");
+      if (!Number.isFinite(createdTime)) return { receipt: null, complete: false, firstDeployment: true };
+      // created before the merge: it cannot carry the merge commit
+      if (createdTime < mergedTime) continue;
+      if (first === null || createdTime < Date.parse(first.createdAt)) {
+        first = { deploymentId: deployment?.id ?? null, environment: deployment?.environment ?? null, createdAt: deployment.created_at };
+      }
+    }
+    return { receipt: first, complete: true, firstDeployment: true };
+  };
   return {
+    ...(boundByFirstDeployment ? { findEarliestReceipt: firstDeploymentAfter } : {}),
     async findReceipt(mergeCommitSha) {
       if (!latest) return null;
       const verdict = await latestVerdict();
@@ -1383,10 +1421,13 @@ export async function evaluateIssueForDeploymentReceiptCompletion(issue, {
 async function judgeIgnoredReopens(ignoredReopens, linkedPullRequests, findEarliestReceipt) {
   if (ignoredReopens.length === 0) return null;
   let productionAt = null;
+  // per-environment evidence answers a lower bound, the first Deployment after the merge, not a receipt (#337)
+  let firstDeployment = false;
   if (typeof findEarliestReceipt === "function") {
     productionAt = "";
     for (const pullRequest of linkedPullRequests) {
       const earliest = await findEarliestReceipt(pullRequest.mergeCommitSha, pullRequest.mergedAt);
+      if (earliest?.firstDeployment === true) firstDeployment = true;
       const at = earliest?.complete === true ? earliest.receipt?.createdAt : null;
       if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) {
         productionAt = null;
@@ -1400,7 +1441,8 @@ async function judgeIgnoredReopens(ignoredReopens, linkedPullRequests, findEarli
   if (counted.length === 0) return null;
   const why = productionAt === null
     ? "the time the merges reached production is unknown, so the close they undo may have come after production"
-    : "the close they undo came at or after production (" + productionAt + ")";
+    : "the close they undo came at or after " + (firstDeployment ? "the first Deployment after the merge (" : "production (")
+      + productionAt + ")";
   return leaveOpen(
     "scope-changed-after-implementation",
     "The Issue was edited or reopened after all currently linked implementation PRs merged ("
@@ -1553,6 +1595,12 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
       deployments: candidates,
       containsCommit,
       validate: (deployment) => validateKind(deployment, integrationHeadSha, containsCommit),
+      // per-environment evidence: candidates are every Deployment of the named environments (no creator filter), so
+      // the first one after a merge bounds production time for the .github#334 reopen rule; the workflow-run mapping
+      // record (backend) filters by creator and task, so it gets no bound and every such reopen counts
+      boundByFirstDeployment: perEnvironment,
+      truncated: deploymentWindow.truncated,
+      truncatedOldest: deploymentWindow.truncatedOldest,
     })
     : createReceiptResolver({
       deployments: candidates, environment, creator, integrationHeadSha, readStatuses, containsCommit,
@@ -1605,7 +1653,8 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
         containsCommit,
         readScopeHistory: (scopeCandidate) => readScopeHistory(client, repository, scopeCandidate),
         findReceipt: resolver.findReceipt,
-        // absent for the workflow-run resolver (only the newest receipt is trusted): production time unknown
+        // absent for the workflow-run mapping resolver (only the newest receipt is trusted): production time unknown;
+        // for per-environment evidence the first Deployment after the merge bounds it (.github#334, #337)
         findEarliestReceipt: resolver.findEarliestReceipt,
       });
     },
@@ -1838,8 +1887,9 @@ export function renderEarlyCloseComment(profile, row, label) {
     "",
     "What to do:",
     "- Leave this Issue closed if the work is done. Nothing else is needed.",
-    latestReceiptOnly(profile.productionEvidence)
-      // only the newest receipt is trusted, so the engine cannot tell when the merge reached production (.github#334)
+    profile.productionEvidence?.verifier === "workflow-run"
+      // only the newest receipt is trusted and no lower bound is read, so the engine cannot tell when the merge reached
+      // production (.github#334); per-environment evidence bounds it by the first Deployment after the merge (#337)
       ? "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine"
         + " of this repository, so the reopened Issue then needs a fresh linked PR."
       : "- Reopen it if it should stay open until production. The completion engine then closes it after the release:"
