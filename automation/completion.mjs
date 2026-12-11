@@ -1271,9 +1271,10 @@ export class UntrustedProductionEvidence extends Error {
  * Per-environment evidence (the frontend list form, .github#337) passes `boundByFirstDeployment: true` and the
  * window's `truncated` flag; the resolver then also answers `findEarliestReceipt(mergeCommitSha, mergedAt)` for the
  * .github#334 reopen rule. Only the newest receipt is trusted, so the earliest valid receipt that contains the merge is
- * not known; a sound lower bound for production time is: the merge reached production no earlier than the
- * `created_at` of the first Deployment of any kind (any named environment, any creator, valid or not) created at or
- * after the merge. `deployments` must then be every Deployment of the named environments read (no creator filter).
+ * not known; a lower bound of the receipt time (the engine's notion of production, not the Cloudflare promote, which
+ * comes minutes or more before the Workers receipt run) is: no receipt containing the merge was created before the
+ * `created_at` of the first Deployment of any kind (any named environment, any creator, valid or not, including a
+ * release of an older tag that does not contain the merge, or a forged one) created at or after the merge. `deployments` must then be every Deployment of the named environments read (no creator filter).
  * The bound is answered as `{ receipt: { deploymentId, environment, createdAt }, complete, firstDeployment: true }`
  * (that Deployment, not a validated receipt); `complete` is false when the window was cut off (`truncated`) unless,
  * for every cut-off environment name, the oldest Deployment read (`truncatedOldest`) predates the merge, when the merge time or a
@@ -1893,8 +1894,12 @@ export function renderEarlyCloseComment(profile, row, label) {
       ? "- Reopen it only if the work is not done. A reopen after the merge is a scope change for the completion engine"
         + " of this repository, so the reopened Issue then needs a fresh linked PR."
       : "- Reopen it if it should stay open until production. The completion engine then closes it after the release:"
-        + " a reopen that undoes this close is not a scope change, unless another linked PR merged in between;"
-        + " a title or body text change is. If the work is not done, edit the Issue text or link a new branch or PR"
+        + " a reopen that undoes this close is not a scope change, unless another linked PR merged in between"
+        // per-environment evidence: the bound is the first Deployment after the merge, whatever it contains (#337)
+        + (Array.isArray(profile.productionEvidence)
+          ? " or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)"
+          : "")
+        + "; a title or body text change is. If the work is not done, edit the Issue text or link a new branch or PR"
         + " to keep it open.",
     "- Close Issues of " + profile.repository + " by hand only after production ([completion rules](" + COMPLETION_DOCS_URL + ")).",
     "",

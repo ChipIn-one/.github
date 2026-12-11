@@ -12,7 +12,7 @@
 # `environment` is one exact Deployment environment name or a list of exact names, e.g. `[Production, "Production – app"]`
 # (Vercel names it per project with an EN DASH, U+2013; .github#287). Names match by exact string equality only: no
 # prefix, case or dash normalization, so another project's `Production – <site>` never counts. With
-# `verifier: workflow-run` it stays a single name.
+# `verifier: workflow-run` it stays a single name. A mapping with creator "github-actions[bot]" needs `verifier: workflow-run`.
 # Per-environment evidence (.github#337): `productionEvidence` may instead be a list of such mappings, one per kind of
 # receipt, each with its own environment name(s) and its one creator; a name appears in one entry only, and an entry with
 # creator "github-actions[bot]" needs `verifier: workflow-run`. Only the newest receipt across all entries counts

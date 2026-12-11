@@ -2776,6 +2776,7 @@ test("early close: one comment on an Issue closed before its merge reached produ
   assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
   assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
   assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./u);
+  assert.doesNotMatch(comment.body, /a production deployment was made between the merge and this close/u, "mapping form: no list-form clause");
   assert.doesNotMatch(comment.body, /fresh linked PR/u);
   // the backend's workflow-run verifier trusts only the newest receipt: production time is unknown, a reopen counts (.github#334)
   const beProfile = (await backendReceiptRegistry()).repositories.find((candidate) => candidate.repository === BE);
@@ -3396,7 +3397,7 @@ test(".github#337/#334: an early close then reopen is ignored when the close cam
   // the early close comment and the conformance remedy say so again for the list form
   const live = (await liveRegistry()).repositories.find((profile) => profile.repository === FE);
   const comment = renderEarlyCloseComment(live, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] }, "x");
-  assert.match(comment, /Reopen it if it should stay open until production/u);
+  assert.match(comment, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title or body text change is\./u);
   assert.doesNotMatch(comment, /Reopen it only if the work is not done/u);
 });
 
@@ -3438,6 +3439,27 @@ test(".github#337/#334: Vercel first, Workers newest; Workers first, Vercel newe
   const beforeWorkers = await workersFirst("2026-10-08T10:00:00Z");
   assert.equal(beforeWorkers.decision.code, "closed-completed");
   assert.match(beforeWorkers.decision.detail, /production receipt deployment 902 /u);
+});
+
+test(".github#337/#334: several PRs: the bound is the first Deployment after the latest merge, not the first one", async () => {
+  // PR A merges 10-01, a Vercel Deployment 10-02, PR B merges 10-03, human close 10-04, the Workers receipt 10-09:
+  // the bound is 10-09 (after PR B), so the reopen is ignored
+  const twoPrs = (closedAt) => workersDecision({
+    nodes: [{
+      ...reopenNode(closedAt, "2026-10-11T10:00:00Z"),
+      closedByPullRequestsReferences: { totalCount: 2, nodes: [receiptPrNode(101), receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-03T10:00:00Z" })] },
+    }],
+    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 906, createdAt: "2026-10-02T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    ancestry: [MERGE + "..." + HEAD, MERGE_2 + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD,
+      MERGE + "..." + RECEIPT_SHA, MERGE_2 + "..." + RECEIPT_SHA],
+  });
+  const ignored = await twoPrs("2026-10-04T10:00:00Z");
+  assert.equal(ignored.decision.code, "closed-completed");
+  assert.equal(closes(ignored.client).length, 1);
+  // a close at the Workers receipt time counts (bound 10-09, not 10-02)
+  const counted = await twoPrs("2026-10-09T10:05:00Z");
+  assert.equal(counted.decision.code, "scope-changed-after-implementation");
+  assert.match(counted.decision.detail, /at or after the first Deployment after the merge \(2026-10-09T10:05:00Z\)/u);
 });
 
 test(".github#337/#334: a forged early Deployment by another login only moves the bound earlier (fail closed)", async () => {
