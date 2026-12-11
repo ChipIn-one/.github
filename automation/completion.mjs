@@ -1480,8 +1480,9 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
     if (kindRun && typeof kind.environment !== "string") {
       throw undeclared(": verifier workflow-run needs a single productionEvidence.environment name, not a list (workflow-registry.yaml).");
     }
-    // per-environment evidence (.github#337): github-actions[bot] is accepted only through the workflow-run verifier
-    if (perEnvironment && !kindRun && kind.creator === "github-actions[bot]") {
+    // github-actions[bot] is accepted only through the workflow-run verifier, in the list and the mapping form
+    // (.github#337): any branch workflow with `deployments: write` posts as that login
+    if (!kindRun && kind.creator === "github-actions[bot]") {
       throw undeclared(": a productionEvidence entry by github-actions[bot] needs verifier workflow-run (workflow-registry.yaml).");
     }
   }

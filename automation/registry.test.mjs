@@ -524,6 +524,10 @@ test('#337 per-environment productionEvidence: a list of entries, each with its 
   ]) {
     assert.throws(() => validateRegistry(document([record({ ...RECEIPT, productionEvidence: evidence })])), (error) => error.code === code, label);
   }
+  // the same guard in the mapping form: github-actions[bot] without the verifier is refused, with it accepted
+  assert.throws(() => validateRegistry(document([record({ ...RECEIPT, productionEvidence: { environment: 'prod', creator: 'github-actions[bot]' } })])),
+    (error) => error.code === 'REGISTRY_VALUE' && /github-actions\[bot\] needs verifier workflow-run/u.test(error.message), 'mapping without the verifier');
+  assert.deepEqual(validateRegistry(document([record({ ...RECEIPT, productionEvidence: RUN_EVIDENCE })])).repositories[0].productionEvidence, RUN_EVIDENCE);
   // only deployment-receipt reads production evidence, in either form
   rejects(() => validateRegistry(document([record({ completion: 'integration-merge', productionEvidence: [vercel] })])), 'REGISTRY_VALUE');
   // the YAML subset reads a block sequence of one-line flow mappings

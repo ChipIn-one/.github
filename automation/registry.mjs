@@ -309,6 +309,11 @@ function normalizeProductionEvidence(where, value, record) {
   const environment = productionEvidenceEnvironment(`${where}.environment`, value.environment);
   assertString(`${where}.creator`, creator, DEPLOYMENT_CREATOR);
   const runKeys = WORKFLOW_RUN_EVIDENCE_KEYS.filter(key => Object.hasOwn(value, key));
+  // github-actions[bot] only through the workflow-run verifier, in the list and the mapping form (.github#337):
+  // any branch workflow with `deployments: write` posts as that login
+  if (runKeys.length === 0 && creator === WORKFLOW_CREATOR) {
+    fail('REGISTRY_VALUE', `${where}: creator ${WORKFLOW_CREATOR} needs verifier ${PRODUCTION_EVIDENCE_VERIFIERS.join(' | ')}`);
+  }
   if (runKeys.length === 0) return { environment, creator };
   const { task, verifier, workflow, branch, job } = value;
   if (!Object.hasOwn(value, 'verifier')) {
@@ -366,11 +371,7 @@ function normalizeRepository(record, index) {
       if (record.productionEvidence.length === 0) fail('REGISTRY_VALUE', `${where}.productionEvidence: an empty list`);
       const entries = record.productionEvidence.map((entry, i) => {
         const at = `${where}.productionEvidence[${i}]`;
-        const normalized = normalizeProductionEvidence(at, entry, record);
-        if (normalized.creator === WORKFLOW_CREATOR && !normalized.verifier) {
-          fail('REGISTRY_VALUE', `${at}: creator ${WORKFLOW_CREATOR} needs verifier ${PRODUCTION_EVIDENCE_VERIFIERS.join(' | ')}`);
-        }
-        return Object.freeze(normalized);
+        return Object.freeze(normalizeProductionEvidence(at, entry, record));
       });
       const names = entries.flatMap(entry => (typeof entry.environment === 'string' ? [entry.environment] : entry.environment));
       if (new Set(names).size !== names.length) {

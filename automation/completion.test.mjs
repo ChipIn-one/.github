@@ -3335,21 +3335,22 @@ test(".github#337: an inactive status ends production (kind=rollback, or the rec
 test(".github#337 S1: a site-only run writes a fresh app receipt (app SHA carried forward); site and www receipts are ignored", async () => {
   const siteRun = 7001;
   const app = wkDeployment({ id: 810, runId: siteRun, createdAt: "2026-10-10T10:05:00Z", payload: workersPayload({ runId: siteRun, targets: "site" }) });
-  // informational receipts of the same run, created after the app receipt, in their own environments (and one listed
-  // by mistake under the app environment's answer: matched by exact name, never counted)
-  const site = wkDeployment({ id: 811, runId: siteRun, sha: SITE_SHA, environment: WORKERS_SITE, createdAt: "2026-10-10T10:05:02Z", payload: { run_id: String(siteRun), worker: "chipin-site" } });
-  const www = wkDeployment({ id: 812, runId: siteRun, sha: SITE_SHA, environment: WORKERS_WWW, createdAt: "2026-10-10T10:05:03Z", payload: { run_id: String(siteRun), worker: "chipin-www" } });
+  // informational receipts of the same run, written before the app receipt (producer order, chipin-frontend#1325,
+  // spec §6.2), in their own environments (and listed by mistake under the app environment's answer: matched by exact
+  // name, never counted)
+  const site = wkDeployment({ id: 808, runId: siteRun, sha: SITE_SHA, environment: WORKERS_SITE, createdAt: "2026-10-10T10:04:57Z", payload: { run_id: String(siteRun), worker: "chipin-site" } });
+  const www = wkDeployment({ id: 809, runId: siteRun, sha: SITE_SHA, environment: WORKERS_WWW, createdAt: "2026-10-10T10:04:58Z", payload: { run_id: String(siteRun), worker: "chipin-www" } });
   const { client, decision } = await workersDecision({
-    deployments: { [WORKERS_APP]: [www, site, app, wkDeployment()], [WORKERS_SITE]: [site], [WORKERS_WWW]: [www] },
+    deployments: { [WORKERS_APP]: [app, www, site, wkDeployment()], [WORKERS_SITE]: [site], [WORKERS_WWW]: [www] },
     statuses: { 800: [wkStatus()], 810: [wkStatus({ id: 8100, runId: siteRun, createdAt: "2026-10-10T10:05:01Z" })] },
     runs: { [WK_RUN]: wkRun(), [siteRun]: wkRun({ id: siteRun, created_at: "2026-10-10T10:00:00Z", run_started_at: "2026-10-10T10:00:00Z", updated_at: "2026-10-10T10:06:00Z" }) },
     jobs: { [siteRun]: wkJobs({ runId: siteRun, receiptJob: { started_at: "2026-10-10T10:00:10Z", completed_at: "2026-10-10T10:05:30Z" } }) },
-    jobLogs: { [siteRun * 10 + 1]: [receiptNotice(810, RECEIPT_SHA), "Workers receipt: deployment 811 for " + SITE_SHA + " (chipin-site, informational)",
-      "Workers receipt: deployment 812 for " + SITE_SHA + " (chipin-www, informational)"] },
+    jobLogs: { [siteRun * 10 + 1]: ["Workers receipt: deployment 808 for " + SITE_SHA + " (chipin-site, informational)",
+      "Workers receipt: deployment 809 for " + SITE_SHA + " (chipin-www, informational)", receiptNotice(810, RECEIPT_SHA)] },
   });
   assert.equal(decision.code, "closed-completed");
   assert.equal(decision.evidence.pullRequests[0].receipt.deploymentId, 810);
-  assert.ok(!client.log.some((entry) => /deployments\/(811|812)\//u.test(entry)), "site and www receipts are never validated");
+  assert.ok(!client.log.some((entry) => /deployments\/(808|809)\//u.test(entry)), "site and www receipts are never validated");
   assert.ok(!client.log.some((entry) => entry.includes("chipin-site&") || entry.includes("chipin-www&")), "their environments are never read");
 });
 
@@ -3395,6 +3396,7 @@ test(".github#337: a per-environment record the engine cannot apply is refused b
   const { verifier: _v, task: _t, workflow: _w, branch: _b, job: _j, payload: _p, ...bare } = WORKERS_EVIDENCE;
   for (const [label, evidence, message] of [
     ["github-actions[bot] without the verifier", [vercel, bare], /github-actions\[bot\] needs verifier workflow-run/u],
+    ["github-actions[bot] without the verifier, mapping form", bare, /github-actions\[bot\] needs verifier workflow-run/u],
     ["a name in two entries", [vercel, { ...WORKERS_EVIDENCE, environment: FE_PRODUCTION }], /more than one productionEvidence entry/u],
     ["verifier without its keys", [vercel, { ...WORKERS_EVIDENCE, job: undefined }], /without verifier workflow-run/u],
     ["verifier branch is not the integration branch", [vercel, { ...WORKERS_EVIDENCE, branch: "release" }], /branch release is not the integration branch master/u],
