@@ -275,9 +275,15 @@ test('core invariants state the safety rules', () => {
     /Executor does not commit, push, or publish without explicit human authorization/,
     /Never store secrets[^.]*in files, PR bodies, or Issue bodies/,
     /Never push directly to `master` or `develop`/,
-    /Never force-push or bypass required checks/,
+    /Never force-push to `master`, `main` or `develop`, or to any other default or integration branch/,
+    /A task branch may be rebased and pushed with `--force-with-lease`\./,
+    /Never bypass required checks, branch protection, or rulesets\./,
   ];
   for (const rule of rules) assert.match(core, rule);
+  assert.doesNotMatch(core, /Never force-push or bypass/);
+  const publisher = readText(publisherUrl, 'publisher.md');
+  assert.match(publisher, /`--force-with-lease` push of that task branch are allowed; never force-push `master`, `main`, `develop` or another default or integration branch \(\[Never\]\(core\.md#never\)\)/);
+  assert.doesNotMatch(publisher, /never rewrite published history/);
 });
 
 test('knowledge-base sync is stated once in core.md and linked from the roles that apply it', () => {
