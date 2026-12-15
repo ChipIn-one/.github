@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { GitHubClient } from "./github-metadata.mjs";
 import { preflightPr } from "./issue-admission-pr.mjs";
 import { readAdmission, assertFreshReceipt } from "./issue-admission.mjs";
-import { reconcileDevelopmentLink, readTaskIdentityMarker } from "./development-link.mjs";
+import { reconcileDevelopmentLink, readTaskIdentityMarker, REFERENCE_LIMIT_SKIPPED } from "./development-link.mjs";
 import { loadRegistry, requireRepositoryProfile } from "./registry.mjs";
 
 const REPO = "ChipIn-one/chipin-frontend";
@@ -374,7 +374,8 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     number:n,expectedHeadSha:expectedSha
   });
   const blockers=bodyGaps(pr.body);
-  let issue=null,taskIdentity=null;
+  let issue=null,taskIdentity=null,developmentLink=null;
+  const developmentLinkNotices=[];
   if (kind==="implementation") {
     const identity=implementationIdentity(pr.body);
     await assertSingleNativeIssue(client,n,identity.issueNumber);
@@ -385,8 +386,17 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
         expectedRevision:receipt.revision,selectedOwner:"syllik",
         ...(readLiveAdmission?{read:readLiveAdmission}:{})}
     });
-    await assertSingleNativeIssue(client,n,identity.issueNumber,true);
-    if (!native.readBackConfirmed || native.issueNumber!==identity.issueNumber) throw new Error("NATIVE_LINK: missing exact userLinkedOnly read-back");
+    // GitHub's per-Issue manual reference limit is the only accepted reason for a missing link:
+    // the PR still must carry no conflicting native link, and its Task identity line stays the
+    // PR -> Issue mapping (release notes read it; completion does not, see pr-metadata.md).
+    const limitSkipped=native.result===REFERENCE_LIMIT_SKIPPED && native.issueNumber===identity.issueNumber;
+    await assertSingleNativeIssue(client,n,identity.issueNumber,!limitSkipped);
+    if (limitSkipped) {
+      developmentLink={status:REFERENCE_LIMIT_SKIPPED,issue:identity.canonical};
+      developmentLinkNotices.push("Native Development link skipped: GitHub's manual reference limit is reached on "+identity.canonical+
+        "; PR #"+n+" maps to it through its Task identity line only. "+native.detail);
+    } else if (!native.readBackConfirmed || native.issueNumber!==identity.issueNumber) throw new Error("NATIVE_LINK: missing exact userLinkedOnly read-back");
+    else developmentLink={status:native.result,issue:identity.canonical};
     issue=await client.request(ROOT+"/issues/"+identity.issueNumber);
     if (issue?.number!==identity.issueNumber || issue.pull_request) throw new Error("IDENTITY: target is not an Issue");
     taskIdentity=identity.canonical;
@@ -453,7 +463,8 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     if (afterIssue.state!==issue.state || afterIssue.state_reason!==issue.state_reason)
       throw new Error("ISSUE_STATE: changed during reconciliation; task completion is exclusively Issue-owned");
   }
-  return {number:n,kind,headSha:pr.head.sha,taskIdentity,project,blockers,issueStateUnchanged:true};
+  return {number:n,kind,headSha:pr.head.sha,taskIdentity,project,blockers,issueStateUnchanged:true,
+    ...(developmentLink?{developmentLink}:{}),...(developmentLinkNotices.length?{developmentLinkNotices}:{})};
 }
 // .github#278: bounded retry of the whole reconcilePR call, and superseded-head runs.
 // reconcilePR re-reads everything on each call and its writes are idempotent (link guarded by
@@ -578,6 +589,8 @@ export function reportOutcome(result,{log=console.log,error=console.error}={}) {
     return 1;
   }
   log(JSON.stringify(result.receipt,null,2));
+  for (const notice of result.receipt.developmentLinkNotices??[])
+    log("::warning title=Development link skipped (GitHub limit)::"+escapeCommand(notice));
   if (result.receipt.status==="SKIPPED") {
     const line=escapeCommand("PR METADATA SKIPPED: PR #"+result.receipt.number+" is a "+result.receipt.reason);
     log(line);
