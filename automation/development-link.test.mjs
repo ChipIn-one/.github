@@ -4,7 +4,9 @@ import test from "node:test";
 import {
   InProgressBlocked,
   inProgressOutcomeSeverity,
+  isManualReferenceLimitError,
   isProjectAccessFailure,
+  REFERENCE_LIMIT_SKIPPED,
   parseTaskIdentity,
   reportInProgressOutcome,
   readInProgressOptIn,
@@ -298,6 +300,38 @@ test("native mutation failure is actionable and fails closed", async () => {
     /addCloseIssueReferences capability/u,
   );
   assert.equal(client.links.has(10), false);
+});
+
+test("GitHub manual reference limit skips the link with a receipt instead of failing", async () => {
+  const client = makeClient({ mutationFailure: "Issue exceeds manual reference limit" });
+  const receipt = await reconcileDevelopmentLink(client, { repository: REPOSITORY, pullRequestNumber: 10 });
+  assert.equal(receipt.result, REFERENCE_LIMIT_SKIPPED);
+  assert.equal(receipt.readBackConfirmed, false);
+  assert.equal(receipt.taskIdentity, `${REPOSITORY}#7`);
+  assert.equal(receipt.issueNumber, 7);
+  assert.equal(receipt.pullRequestNumber, 10);
+  assert.match(receipt.detail, /manual Development reference limit reached on ChipIn-one\/chipin-frontend#7/u);
+  assert.equal(client.links.has(10), false);
+  assert.equal(mutationCalls(client).length, 1);
+});
+
+test("only an exact reference-limit refusal is a skip", () => {
+  for (const ok of ["Issue exceeds manual reference limit", "issue exceeds the manual reference limit.",
+    "Issue exceeds manual reference limit; Issue exceeds manual reference limit"]) {
+    assert.equal(isManualReferenceLimitError(new Error(ok)), true, ok);
+  }
+  assert.equal(isManualReferenceLimitError(Object.assign(new Error("x"), {
+    graphqlErrors: [{ type: "UNPROCESSABLE", message: "Issue exceeds manual reference limit" }],
+  })), true);
+  for (const blocked of ["FORBIDDEN", "Resource not accessible by integration", "",
+    "Issue exceeds manual reference limit; Resource not accessible by integration",
+    "GraphQL -> 403: Issue exceeds manual reference limit", "Pull request exceeds manual reference limit"]) {
+    assert.equal(isManualReferenceLimitError(new Error(blocked)), false, blocked);
+  }
+  assert.equal(isManualReferenceLimitError(Object.assign(new Error("Issue exceeds manual reference limit"), {
+    graphqlErrors: [{ message: "Issue exceeds manual reference limit" }, { type: "FORBIDDEN", message: "denied" }],
+  })), false);
+  assert.equal(isManualReferenceLimitError(null), false);
 });
 
 test("read-back failure never reports success", async () => {

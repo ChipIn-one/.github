@@ -671,7 +671,7 @@ test("#278 githubFetch adds a request timeout only when no signal is given and r
 // The implementation path with the real reconcileDevelopmentLink under retry.
 const REVISION="1".repeat(64);
 const implBody="Task identity: "+repo+"#5\n## Summary\nx\n## Tests\nx\n## Version impact\nnone\n## Dependencies\nnone";
-function implementationRun({failFirstMutation=false}={}){
+function implementationRun({failFirstMutation=false,mutationError=null}={}){
   const P="/repos/"+repo;
   const pr={number:30,node_id:"PR_30",state:"open",body:implBody,user:{login:"syllik"},
     head:{ref:"feat/issue-5-x",sha:RUN_SHA,repo:{full_name:repo}},base:{ref:"master",sha:"d".repeat(40),repo:{full_name:repo}},
@@ -681,7 +681,9 @@ function implementationRun({failFirstMutation=false}={}){
   const client={state,
     async graphql(query){
       if (query.includes("mutation AddNativeDevelopmentLink")) {
-        state.mutations++;state.linked=true;
+        state.mutations++;
+        if (mutationError) throw mutationError;
+        state.linked=true;
         if (failFirstMutation && state.mutations===1) throw new Error("GraphQL -> 502: Bad Gateway");
         return {addCloseIssueReferences:{issue:{id:"ISSUE_5",number:5,url:"u",repository:{nameWithOwner:repo}}}};
       }
@@ -765,4 +767,62 @@ test("#278 no new attempt starts past the retry budget",async()=>{
     random:()=>0,log:()=>{},now:()=>clock,
     reconcile:async()=>{if(++calls===1){clock+=60_000;throw new Error("fetch failed");}return {number:20,blockers:[]};}});
   assert.equal(within.outcome,"ok");assert.equal(within.attempts,2);
+});
+
+// GitHub caps the user-linked Development references of one Issue (chipin-frontend#1215).
+const LIMIT_ERROR="Issue exceeds manual reference limit";
+const limitOpts=client=>runOpts(client,admitImpl,{branches:undefined,readAdmission:async()=>({blockers:[],receipt:liveReceipt()})});
+test("reference limit: the native link is skipped, the check passes with a warning and the rest still runs",async()=>{
+  const client=implementationRun({mutationError:new Error(LIMIT_ERROR)});
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+  assert.equal(result.outcome,"ok",result.error?.message);
+  assert.equal(result.attempts,1);assert.equal(client.state.mutations,1);
+  assert.equal(result.receipt.taskIdentity,repo+"#5");
+  assert.deepEqual(result.receipt.developmentLink,{status:"skipped-reference-limit",issue:repo+"#5"});
+  assert.deepEqual(result.receipt.blockers,[]);
+  const logs=[];
+  assert.equal(reportOutcome(result,{log:x=>logs.push(x),error:()=>assert.fail("no error")}),0);
+  const warning=logs.find(x=>x.startsWith("::warning title=Development link skipped (GitHub limit)::"));
+  assert.ok(warning,logs.join("\n"));
+  assert.match(warning,/manual reference limit is reached on ChipIn-one\/chipin-frontend#5; PR #30 maps to it through its Task identity line only/u);
+});
+test("reference limit: also matched from the GraphQL error list",async()=>{
+  const error=Object.assign(new Error("ignored"),{graphqlErrors:[{type:"UNPROCESSABLE",message:LIMIT_ERROR+"."}]});
+  const client=implementationRun({mutationError:error});
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+  assert.equal(result.outcome,"ok",result.error?.message);
+  assert.equal(result.receipt.developmentLink.status,"skipped-reference-limit");
+});
+test("reference limit: permission, mixed and HTTP mutation errors still block",async()=>{
+  for (const message of ["Resource not accessible by integration",LIMIT_ERROR+"; Resource not accessible by integration",
+    "GraphQL -> 403: "+LIMIT_ERROR,"FORBIDDEN"]) {
+    const client=implementationRun({mutationError:new Error(message)});
+    const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+    assert.equal(result.outcome,"blocked",message);
+    assert.match(result.error.message,/Native Development link mutation failed .*addCloseIssueReferences capability/u);
+    const errors=[];
+    assert.equal(reportOutcome(result,{log:()=>{},error:x=>errors.push(x)}),1);
+    assert.match(errors[0],/^PR METADATA BLOCKED: Native Development link mutation failed/u);
+  }
+});
+test("reference limit: a normal link is unchanged (linked, no warning)",async()=>{
+  const client=implementationRun();
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+  assert.equal(result.outcome,"ok",result.error?.message);
+  assert.deepEqual(result.receipt.developmentLink,{status:"linked",issue:repo+"#5"});
+  assert.equal(result.receipt.notices,undefined);
+  const logs=[];
+  assert.equal(reportOutcome(result,{log:x=>logs.push(x),error:()=>assert.fail("no error")}),0);
+  assert.equal(logs.some(x=>x.startsWith("::warning")),false);
+});
+test("reference limit: a conflicting native link on the PR still blocks",async()=>{
+  const client=implementationRun({mutationError:new Error(LIMIT_ERROR)});
+  const graphql=client.graphql;
+  client.graphql=async(query,vars)=>query.includes("query PRNativeIdentity")
+    ?{repository:{nameWithOwner:repo,pullRequest:{number:30,closingIssuesReferences:{totalCount:1,
+      pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"ISSUE_9",number:9,repository:{nameWithOwner:repo}}]}}}}
+    :graphql(query,vars);
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+  assert.equal(result.outcome,"blocked");
+  assert.match(result.error.message,/NATIVE_IDENTITY: PR has a conflicting native linked Issue/u);
 });

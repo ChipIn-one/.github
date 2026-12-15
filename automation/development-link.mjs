@@ -374,6 +374,19 @@ function statusSkip(code, detail) {
 
 const errorText = (error) => (error instanceof Error ? error.message : String(error));
 
+// GitHub caps the user-linked Development references of one Issue; addCloseIssueReferences then fails
+// with "Issue exceeds manual reference limit". Only that exact refusal is a skip: every GraphQL error
+// part must be the limit (a mixed answer, an HTTP failure or a permission error stays blocking).
+export const REFERENCE_LIMIT_SKIPPED = "skipped-reference-limit";
+const MANUAL_REFERENCE_LIMIT = /^\s*Issue exceeds (?:the )?manual reference limit\.?\s*$/iu;
+
+export function isManualReferenceLimitError(error) {
+  const parts = Array.isArray(error?.graphqlErrors) && error.graphqlErrors.length
+    ? error.graphqlErrors.map((entry) => String(entry?.message ?? ""))
+    : (error instanceof Error ? error.message : String(error ?? "")).split("; ");
+  return parts.length > 0 && parts.every((part) => MANUAL_REFERENCE_LIMIT.test(part));
+}
+
 // Deterministic faults fail the job (exit 1, after the link): a broken Project write path, missing access to
 // Project #5, a broken configuration or an unexpected exception. Transient reads and stale or drifted state are
 // warnings (exit 0). Neither ever undoes or hides the Development link.
@@ -793,6 +806,20 @@ export async function reconcileDevelopmentLink(client, {
       pullRequestIds: [before.pullRequest.id],
     });
   } catch (error) {
+    if (isManualReferenceLimitError(error)) {
+      // GitHub refuses any more user-linked Development references on this Issue. Nothing was written;
+      // the PR's single Task identity line stays the PR -> Issue mapping, and callers report the skip
+      // as a warning (see automation/pr-metadata.md#github-manual-reference-limit).
+      return applyInProgress({
+        result: REFERENCE_LIMIT_SKIPPED,
+        taskIdentity: task.canonical,
+        repository,
+        issueNumber: task.issueNumber,
+        pullRequestNumber: prNumber,
+        readBackConfirmed: false,
+        detail: `GitHub manual Development reference limit reached on ${task.canonical}: the native Development link to ${repository}#${prNumber} was skipped; the PR's Task identity line remains the PR -> Issue mapping (${errorText(error)}).`,
+      }, inProgress);
+    }
     throw new Error(
       `Native Development link mutation failed for ${task.canonical} -> ${repository}#${prNumber}: ${error instanceof Error ? error.message : String(error)}. Check Issues write permission and GraphQL addCloseIssueReferences capability.`,
     );
@@ -881,7 +908,10 @@ async function main() {
     inProgress,
   });
   process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
-  // The native link above is done and read back in every case; only the Status move is reported here.
+  if (receipt.result === REFERENCE_LIMIT_SKIPPED) {
+    process.stdout.write(`::warning title=Development link skipped (GitHub limit)::${receipt.detail.replace(/\r?\n/gu, " ")}\n`);
+  }
+  // The native link above is done and read back (or skipped for the GitHub reference limit); the Status move is reported here.
   reportInProgressOutcome(receipt);
 }
 
