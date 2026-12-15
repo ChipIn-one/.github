@@ -101,7 +101,12 @@ See [issue-intake.md](./issue-intake.md) for CLI examples, connector request for
 - The only write is GitHub GraphQL `addCloseIssueReferences(issueId, pullRequestIds)`. Before a
   write, and again after it, the reconciler reads
   `closedByPullRequestsReferences(includeClosedPrs: true, userLinkedOnly: true)` with complete
-  pagination. Success is impossible without exact native read-back.
+  pagination. Success is impossible without exact native read-back. The one exception is GitHub's
+  per-Issue cap on user-linked Development references: when the mutation's whole answer is
+  `Issue exceeds manual reference limit` and a fresh read shows no link, the result is
+  `skipped-reference-limit` (`readBackConfirmed: false`) with a warning, not a failure; the PR's Task
+  identity line stays its Issue mapping and the opt-in `In Progress` writer does not run. See
+  [pr-metadata.md](pr-metadata.md#github-manual-reference-limit).
 - A closing keyword in the PR body (`Closes #N`, `Fixes #N`, …) makes GitHub hold the PR as an
   *automatic* closing reference. The mutation was observed to return normally without creating a
   user-linked reference in that state (.github#125, chipin-backend#159 / PR #176), so the read-back
@@ -114,7 +119,7 @@ See [issue-intake.md](./issue-intake.md) for CLI examples, connector request for
   same Issue, and unrelated existing links are preserved.
 - Missing/ambiguous identity, unsupported repositories, unreadable Issue/PR/relationship state,
   unavailable mutation permission/capability, incomplete pagination, and failed read-back all
-  block without guessing.
+  block without guessing (the manual reference limit above is the only non-blocking mutation refusal).
 - This path never closes/reopens an Issue, writes `Done`, or implements production completion from #40.
   Its only Project #5 write is the opt-in `In Progress` writer (.github#218, action input
   `set-in-progress`, default off, with `project-status-token`): after the link is read back it moves the

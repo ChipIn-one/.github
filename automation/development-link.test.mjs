@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   InProgressBlocked,
   inProgressOutcomeSeverity,
+  escapeWorkflowCommand,
   isManualReferenceLimitError,
   isProjectAccessFailure,
   REFERENCE_LIMIT_SKIPPED,
@@ -315,22 +316,48 @@ test("GitHub manual reference limit skips the link with a receipt instead of fai
   assert.equal(mutationCalls(client).length, 1);
 });
 
+test("reference-limit skip never runs the In Progress writer and warns about completion", async () => {
+  let called = false;
+  const client = makeClient({ mutationFailure: "Issue exceeds manual reference limit" });
+  const receipt = await reconcileDevelopmentLink(client, {
+    repository: REPOSITORY, pullRequestNumber: 10,
+    inProgress: { enabled: true, config: PROJECT_CONFIG, write: async () => { called = true; } },
+  });
+  assert.equal(receipt.result, REFERENCE_LIMIT_SKIPPED);
+  assert.equal(called, false);
+  assert.equal(receipt.projectStatus, undefined);
+  assert.match(receipt.detail, /does not hold ChipIn-one\/chipin-frontend#7 open; completion may close it before this PR is released\. Track further work in a new Issue\./u);
+});
+
+test("reference limit with the link present on the next read is an ordinary linked result", async () => {
+  const client = makeClient({ mutationFailure: "Issue exceeds manual reference limit" });
+  const graphql = client.graphql;
+  client.graphql = async (query, variables) => {
+    if (query.includes("mutation AddNativeDevelopmentLink")) {
+      client.links.add(10);
+      throw new Error("Issue exceeds manual reference limit");
+    }
+    return graphql(query, variables);
+  };
+  const receipt = await reconcileDevelopmentLink(client, { repository: REPOSITORY, pullRequestNumber: 10 });
+  assert.equal(receipt.result, "linked");
+  assert.equal(receipt.readBackConfirmed, true);
+});
+
+test("escapeWorkflowCommand escapes %, CR and LF", () => {
+  assert.equal(escapeWorkflowCommand("a%b\r\nc\n::error::x"), "a%25b%0D%0Ac%0A::error::x");
+});
+
 test("only an exact reference-limit refusal is a skip", () => {
   for (const ok of ["Issue exceeds manual reference limit", "issue exceeds the manual reference limit.",
     "Issue exceeds manual reference limit; Issue exceeds manual reference limit"]) {
     assert.equal(isManualReferenceLimitError(new Error(ok)), true, ok);
   }
-  assert.equal(isManualReferenceLimitError(Object.assign(new Error("x"), {
-    graphqlErrors: [{ type: "UNPROCESSABLE", message: "Issue exceeds manual reference limit" }],
-  })), true);
   for (const blocked of ["FORBIDDEN", "Resource not accessible by integration", "",
     "Issue exceeds manual reference limit; Resource not accessible by integration",
     "GraphQL -> 403: Issue exceeds manual reference limit", "Pull request exceeds manual reference limit"]) {
     assert.equal(isManualReferenceLimitError(new Error(blocked)), false, blocked);
   }
-  assert.equal(isManualReferenceLimitError(Object.assign(new Error("Issue exceeds manual reference limit"), {
-    graphqlErrors: [{ message: "Issue exceeds manual reference limit" }, { type: "FORBIDDEN", message: "denied" }],
-  })), false);
   assert.equal(isManualReferenceLimitError(null), false);
 });
 

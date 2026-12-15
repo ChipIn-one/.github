@@ -786,9 +786,8 @@ test("reference limit: the native link is skipped, the check passes with a warni
   assert.ok(warning,logs.join("\n"));
   assert.match(warning,/manual reference limit is reached on ChipIn-one\/chipin-frontend#5; PR #30 maps to it through its Task identity line only/u);
 });
-test("reference limit: also matched from the GraphQL error list",async()=>{
-  const error=Object.assign(new Error("ignored"),{graphqlErrors:[{type:"UNPROCESSABLE",message:LIMIT_ERROR+"."}]});
-  const client=implementationRun({mutationError:error});
+test("reference limit: also matched from GitHubClient's joined GraphQL error list",async()=>{
+  const client=implementationRun({mutationError:new Error(LIMIT_ERROR+".; "+LIMIT_ERROR)});
   const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
   assert.equal(result.outcome,"ok",result.error?.message);
   assert.equal(result.receipt.developmentLink.status,"skipped-reference-limit");
@@ -810,7 +809,7 @@ test("reference limit: a normal link is unchanged (linked, no warning)",async()=
   const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
   assert.equal(result.outcome,"ok",result.error?.message);
   assert.deepEqual(result.receipt.developmentLink,{status:"linked",issue:repo+"#5"});
-  assert.equal(result.receipt.notices,undefined);
+  assert.equal(result.receipt.developmentLinkNotices,undefined);
   const logs=[];
   assert.equal(reportOutcome(result,{log:x=>logs.push(x),error:()=>assert.fail("no error")}),0);
   assert.equal(logs.some(x=>x.startsWith("::warning")),false);
@@ -818,11 +817,27 @@ test("reference limit: a normal link is unchanged (linked, no warning)",async()=
 test("reference limit: a conflicting native link on the PR still blocks",async()=>{
   const client=implementationRun({mutationError:new Error(LIMIT_ERROR)});
   const graphql=client.graphql;
-  client.graphql=async(query,vars)=>query.includes("query PRNativeIdentity")
+  // The conflicting link appears only after the skipped mutation, so the post-skip guard must catch it.
+  client.graphql=async(query,vars)=>query.includes("query PRNativeIdentity") && client.state.mutations>=1
     ?{repository:{nameWithOwner:repo,pullRequest:{number:30,closingIssuesReferences:{totalCount:1,
       pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"ISSUE_9",number:9,repository:{nameWithOwner:repo}}]}}}}
     :graphql(query,vars);
   const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
   assert.equal(result.outcome,"blocked");
+  assert.equal(client.state.mutations,1);
   assert.match(result.error.message,/NATIVE_IDENTITY: PR has a conflicting native linked Issue/u);
+});
+test("reference limit: a transient failure after the skip retries into the same skip",async()=>{
+  const client=implementationRun({mutationError:new Error(LIMIT_ERROR)});
+  const request=client.request;let issueReads=0;
+  client.request=async(path,opts)=>{
+    if(path==="/repos/"+repo+"/issues/5" && ++issueReads===1) throw new Error("GitHub API GET "+path+" -> 502: Bad Gateway");
+    return request(path,opts);
+  };
+  const {sleeps,opts}=limitOpts(client);
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,opts);
+  assert.equal(result.outcome,"ok",result.error?.message);
+  assert.equal(result.attempts,2);assert.deepEqual(sleeps,[2000]);
+  assert.equal(client.state.mutations,2);
+  assert.equal(result.receipt.developmentLink.status,"skipped-reference-limit");
 });

@@ -375,7 +375,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   });
   const blockers=bodyGaps(pr.body);
   let issue=null,taskIdentity=null,developmentLink=null;
-  const notices=[];
+  const developmentLinkNotices=[];
   if (kind==="implementation") {
     const identity=implementationIdentity(pr.body);
     await assertSingleNativeIssue(client,n,identity.issueNumber);
@@ -393,7 +393,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     await assertSingleNativeIssue(client,n,identity.issueNumber,!limitSkipped);
     if (limitSkipped) {
       developmentLink={status:REFERENCE_LIMIT_SKIPPED,issue:identity.canonical};
-      notices.push("Native Development link skipped: GitHub's manual reference limit is reached on "+identity.canonical+
+      developmentLinkNotices.push("Native Development link skipped: GitHub's manual reference limit is reached on "+identity.canonical+
         "; PR #"+n+" maps to it through its Task identity line only. "+native.detail);
     } else if (!native.readBackConfirmed || native.issueNumber!==identity.issueNumber) throw new Error("NATIVE_LINK: missing exact userLinkedOnly read-back");
     else developmentLink={status:native.result,issue:identity.canonical};
@@ -464,7 +464,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
       throw new Error("ISSUE_STATE: changed during reconciliation; task completion is exclusively Issue-owned");
   }
   return {number:n,kind,headSha:pr.head.sha,taskIdentity,project,blockers,issueStateUnchanged:true,
-    ...(developmentLink?{developmentLink}:{}),...(notices.length?{notices}:{})};
+    ...(developmentLink?{developmentLink}:{}),...(developmentLinkNotices.length?{developmentLinkNotices}:{})};
 }
 // .github#278: bounded retry of the whole reconcilePR call, and superseded-head runs.
 // reconcilePR re-reads everything on each call and its writes are idempotent (link guarded by
@@ -589,7 +589,7 @@ export function reportOutcome(result,{log=console.log,error=console.error}={}) {
     return 1;
   }
   log(JSON.stringify(result.receipt,null,2));
-  for (const notice of result.receipt.notices??[])
+  for (const notice of result.receipt.developmentLinkNotices??[])
     log("::warning title=Development link skipped (GitHub limit)::"+escapeCommand(notice));
   if (result.receipt.status==="SKIPPED") {
     const line=escapeCommand("PR METADATA SKIPPED: PR #"+result.receipt.number+" is a "+result.receipt.reason);
