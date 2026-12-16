@@ -1285,11 +1285,25 @@ test("isSameScopeText: only contract edits count; ambiguous contracts fail close
     ["HTML comment", "<!--\n## Dependencies\n-->\n"],
     ["pre block", "<pre>\n## Dependencies\n</pre>\n"],
     ["NBSP heading", "## \u00a0Dependencies\n"],
+    ["div block", "<div>\n## Dependencies\n\n"],
+    ["details block", "<details>\n## Dependencies\n\n"],
+    ["img line", "\n<img alt=\"x\" src=\"y\" />\n## Dependencies\n\n"],
+    ["close tag", "</span>\n## Dependencies\n\n"],
+    ["processing instruction", "<?x\n## Dependencies\n\n"],
+    ["declaration", "<!DOCTYPE html>\n## Dependencies\n\n"],
+    ["CDATA", "<![CDATA[\n## Dependencies\n\n"],
   ]) {
     const body = head + fenced + tail;
     assert.equal(contractProjection(body), null, label);
     assert.equal(isSameScopeText(body, body.replace("is grey.", "removed entirely.")), false, label);
   }
+  const placeholder = head + "- [ ] Design line `Design: <link>` is kept; date <date> too.\n" + tail;
+  assert.notEqual(contractProjection(placeholder), null, "a <placeholder> inside a line is no HTML block");
+  for (const quoted of ["> ```\n## Dependencies\n", "- <div>\n## Dependencies\n\n", "1. ~~~\n## Dependencies\n"]) {
+    assert.equal(contractProjection(head + quoted + tail), null, `container prefix: ${JSON.stringify(quoted)}`);
+  }
+  const autolink = head + "See <https://example.com/x>.\n" + tail;
+  assert.notEqual(contractProjection(autolink), null, "an autolink is not an HTML block");
   const fenceInReferences = head + tail + "```md\nquoted\n```\n";
   assert.equal(isSameScopeText(fenceInReferences, fenceInReferences.replace("r\n", "Design: x\n")), true,
     "a fence after the last recognized heading keeps the contract");

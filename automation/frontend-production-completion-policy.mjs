@@ -102,23 +102,29 @@ export function normalizeCheckboxes(text) {
   return String(text ?? "").replace(/\r\n/gu, "\n").replace(CHECKBOX_PATTERN, "$1[ ]");
 }
 
-// Lines that can hide a recognized heading from a Markdown reader (code fences in any container, HTML blocks) and
+// Lines that can hide a recognized heading from a Markdown reader: a line whose content (after any `>` and list
+// markers) starts a code fence or any HTML block (
+// `<!--`, `<?`, `<!X`, `<![CDATA[`, or an open or close tag such as `<div>`, `<details>`, `<img … />`, `</span>`); a
+// `<placeholder>` inside a line cannot start a block. Also
 // heading-like lines a reader does not see as headings (a non-space, non-tab gap). Their exact CommonMark reading
 // is not copied here: one of them before the last recognized heading makes the contract ambiguous (fail closed).
-const OPAQUE_LINE = /`{3}|~{3}|<(?:!--|pre\b|script\b|style\b|textarea\b)/iu;
+const OPAQUE_LINE =
+  /^[ \t]*(?:(?:>|[*+-]|\d{1,9}[.)])[ \t]*)*(?:`{3}|~{3}|<(?:[!?]|\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)))/u;
 const PLAIN_HEADING = /^#{2,3}[ \t]+[A-Za-z]+[ \t]*$/u;
 
 /**
  * The scope contract of a body revision (.github#350): the text of `## Problem`, `## Outcome` and `## Acceptance`,
- * CRLF and checkbox toggles normalized. Sections are parsed exactly as validateBody of issue-admission.mjs parses
- * them (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive): a section runs
+ * CRLF and checkbox toggles normalized. Sections are parsed as validateBody of issue-admission.mjs parses
+ * them, line by line (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive): a section runs
  * from its heading to the next recognized section heading, so text under any other heading inside that range
  * (`## Scope`, `## Spec`, `## Checklist`, ...) is contract text. Blank lines at a section's start and whitespace at
  * its end are not part of it. Everything outside the three sections (preamble, `## Dependencies`,
  * `## References` with a `Design:` line there) is not part of the contract.
  * Returns null (projection ambiguous) when a contract heading is missing or repeated, the three are not in the
  * order Problem, Outcome, Acceptance, a recognized section heading follows a code fence or HTML block line
- * (```, ~~~, <!--, <pre, <script, <style, <textarea anywhere in a line) or has a gap other than spaces or tabs,
+ * (a line starting, after any `>` or list markers, with ```, ~~~ or an HTML-like `<` such as `<!--`, `<?`, `<div>`,
+ * `<img … />`, `</span>`) or has a gap
+ * other than spaces or tabs,
  * or the text has a U+2028/U+2029 separator; callers then fail closed.
  */
 export function contractProjection(text) {
