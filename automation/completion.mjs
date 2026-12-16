@@ -784,7 +784,7 @@ const newestFirst = (left, right) => (Date.parse(right.created_at ?? "") || 0) -
  * The exact environment names of `productionEvidence.environment` (.github#287): a non-empty string, or a non-empty
  * list of distinct non-empty strings, each without leading or trailing whitespace. Anything else is `[]`, which
  * matches no Deployment (fail closed). Callers compare with `names.includes(value)`: exact string equality, no prefix,
- * case or dash normalization (`Production – chipin-site` never matches `Production – chipin-frontend`).
+ * case or dash normalization (`Production – site` never matches `Production – app`).
  */
 export function productionEnvironments(environment) {
   const valid = (name) => typeof name === "string" && name !== "" && name.trim() === name;

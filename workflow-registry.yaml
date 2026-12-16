@@ -34,7 +34,8 @@ repositories:
     completion: deployment-receipt     # production-merge | integration-merge | deployment-receipt | manual
     # per-environment evidence (#337): the Workers app receipt of release-after-promote.yml, proven against its run
     # (chipin-frontend#1215 PR 4c); the newest receipt counts. Until 2026-12-16 the Vercel Production receipts were a
-    # second entry; Vercel was removed by chipin-frontend PR 6 (chipin-frontend#1398, .github#348).
+    # second entry; Vercel was removed by chipin-frontend PR 6 (chipin-frontend#1398, .github#348). Keep this a one-entry
+    # list, not a mapping: the list keeps the first-Deployment reopen bound; a mapping with the verifier counts every reopen.
     productionEvidence:
       - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)

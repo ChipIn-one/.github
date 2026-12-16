@@ -3365,12 +3365,14 @@ test(".github#337: Workers receipts are accepted only through verifyWorkflowRunR
 
 test(".github#337: an inactive status ends production (kind=rollback)", async () => {
   const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
-  // the newest Workers receipt marked inactive: Issues wait, even though an older platform receipt contains the merge
+  // the newest Workers receipt marked inactive: Issues wait (live record: Workers only; generic list: even though an
+  // older platform receipt contains the merge, there is no fallback to it)
   const inactive = {
     deployments: { [PLATFORM_PRODUCTION]: [platformReceipt()], [WORKERS_APP]: [wkDeployment()] },
     statuses: { 900: [platformStatus()], 800: [wkStatus({ id: 8001, state: "inactive", createdAt: "2026-10-12T10:00:00Z" }), wkStatus()] },
   };
   await workersUntrusted("newest Workers receipt inactive", inactive, "newest-status-inactive");
+  await workersUntrusted("newest Workers receipt inactive (two kinds)", { registry: two, ...inactive }, "newest-status-inactive");
   // the next platform deploy writes a newer platform[bot] receipt: that one counts
   const { decision } = await workersDecision({
     registry: two,
