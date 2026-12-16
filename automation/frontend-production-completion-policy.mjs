@@ -102,36 +102,23 @@ export function normalizeCheckboxes(text) {
   return String(text ?? "").replace(/\r\n/gu, "\n").replace(CHECKBOX_PATTERN, "$1[ ]");
 }
 
-const SECTION_HEADING_LINE = new RegExp(ISSUE_SECTION_HEADING.source, "iu");
-const OTHER_TOP_HEADING_LINE = /^#{1,2}[ \t]+\S/u;
-const FENCE_LINE = /^\s*(```|~~~)/u;
-
 /**
  * The scope contract of a body revision (.github#350): the text of `## Problem`, `## Outcome` and `## Acceptance`,
- * CRLF and checkbox toggles normalized. Headings are recognized exactly as validateBody of issue-admission.mjs
- * recognizes them (`##` or `###`, case-insensitive, shared regex). A section runs from its heading to the next
- * recognized section heading (anywhere, as validateBody) or the next other `#`/`##` heading outside a code fence;
- * blank lines at its start and whitespace at its end are not part of it (so adding a section after it changes
- * nothing). Everything outside the three sections (preamble, `## Dependencies`, `## References`, a `Design:` line
- * there, any other heading's text) is not part of the contract.
+ * CRLF and checkbox toggles normalized. Sections are parsed exactly as validateBody of issue-admission.mjs parses
+ * them (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive, code fences not special): a section runs
+ * from its heading to the next recognized section heading, so text under any other heading inside that range
+ * (`## Scope`, `## Spec`, `## Checklist`, ...) is contract text. Blank lines at a section's start and whitespace at
+ * its end are not part of it. Everything outside the three sections (preamble, `## Dependencies`,
+ * `## References` with a `Design:` line there) is not part of the contract.
  * Returns null (projection ambiguous) when a contract heading is missing or repeated, or the three are not in
  * the order Problem, Outcome, Acceptance; callers then fail closed.
  */
 export function contractProjection(text) {
   const lines = normalizeCheckboxes(text).split("\n");
   const markers = [];
-  let fence = false;
   lines.forEach((line, index) => {
-    const section = SECTION_HEADING_LINE.exec(line);
-    if (section) {
-      markers.push({ index, name: section[1].toLowerCase() });
-      return;
-    }
-    if (FENCE_LINE.test(line)) {
-      fence = !fence;
-      return;
-    }
-    if (!fence && OTHER_TOP_HEADING_LINE.test(line)) markers.push({ index, name: null });
+    const section = ISSUE_SECTION_HEADING.exec(line);
+    if (section) markers.push({ index, name: section[1].toLowerCase() });
   });
   const sections = [];
   let previous = -1;

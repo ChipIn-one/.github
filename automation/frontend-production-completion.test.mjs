@@ -1201,11 +1201,13 @@ test("contractProjection returns Problem, Outcome and Acceptance only, CRLF and 
   assert.equal(contractProjection(DESIGN_REWRITTEN), contractProjection(CONTRACT_BODY));
   // same heading recognition as validateBody: `###` and any case
   assert.equal(contractProjection(CONTRACT_BODY.replace("## Problem", "### problem")), contractProjection(CONTRACT_BODY));
-  // another `##` heading ends a section; a `###` sub-heading or a heading inside a code fence does not
+  // only a recognized section heading ends a section (as in validateBody): any other heading stays inside
   assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] a\n## Design\nDesign: x\n"),
-    JSON.stringify(["p", "o", "- [ ] a"]));
+    JSON.stringify(["p", "o", "- [ ] a\n## Design\nDesign: x"]));
   assert.equal(contractProjection("## Problem\np\n## Outcome\no\n#### Detail\nmore\n## Acceptance\n- [ ] a\n```\n## not a heading\n```\n- [ ] b\n"),
     JSON.stringify(["p", "o\n#### Detail\nmore", "- [ ] a\n```\n## not a heading\n```\n- [ ] b"]));
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n## Checklist\n- [ ] a\n## References\nr\n"),
+    JSON.stringify(["p", "o", "## Checklist\n- [ ] a"]));
   // ambiguous structure -> null
   assert.equal(contractProjection(CONTRACT_BODY.replace("## Outcome", "## Result")), null, "missing Outcome");
   assert.equal(contractProjection(CONTRACT_BODY + "\r\n## Acceptance\r\n\r\n- [ ] extra\r\n"), null, "duplicated Acceptance");
@@ -1241,8 +1243,17 @@ test("isSameScopeText: only contract edits count; ambiguous contracts fail close
   assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("approved.\r\n", "approved.\r\n\r\n")), false);
   // a Design line moved into Acceptance is contract text
   assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("1280.\r\n", "1280.\r\nDesign: https://claude.ai/artifact/new\r\n")), false);
-  // a new `##` heading inside Acceptance cuts the items after it out of the contract -> changed
+  // a new `##` heading inside Acceptance is contract text -> changed
   assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("- [ ] Shell", "## Notes\r\n- [ ] Shell")), false);
+  // unknown headings inside the contract range stay contract text (37 open FE Issues use them)
+  const scoped = CONTRACT_BODY.replace("## Acceptance", "## Scope\r\n\r\nDesktop only.\r\n\r\n## Acceptance")
+    .replace("## Dependencies", "## Spec\r\n\r\nThree panes, 320/flex/360.\r\n\r\n## Dependencies");
+  assert.equal(isSameScopeText(scoped, scoped.replace("Desktop only.", "Desktop and tablet.")), false, "## Scope between Outcome and Acceptance");
+  assert.equal(isSameScopeText(scoped, scoped.replace("320/flex/360", "280/flex/320")), false, "## Spec after Acceptance");
+  assert.equal(isSameScopeText(scoped, scoped.replace("artifact/old", "artifact/new")), true, "Design line under References still ignored");
+  const checklist = "## Problem\np\n## Outcome\no\n## Acceptance\n## Checklist\n- [ ] a\n## References\nr\n";
+  assert.equal(isSameScopeText(checklist, checklist.replace("- [ ] a", "- [ ] a\n- [ ] b")), false, "## Checklist under Acceptance");
+  assert.equal(isSameScopeText(checklist, checklist.replace("- [ ] a", "- [x] a")), true);
   // missing or duplicated contract heading in either revision: a Design-line rewrite fails closed
   const missing = CONTRACT_BODY.replace("## Problem\r\n", "");
   assert.equal(isSameScopeText(missing, missing.replace("artifact/old", "artifact/new")), false);

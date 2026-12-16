@@ -33,10 +33,10 @@ export function parseAdmissionIssue(value) {
 }
 const PLACEHOLDER = /^(?:tbd|todo|n\/a|none|placeholder|coming soon|\.\.\.|-)\s*[.!]?$/i;
 
-// The recognized Issue body section headings (`##` or `###`, case-insensitive). The contract sections are
+// The recognized Issue body section headings (`##` or `###`, case-insensitive; one line, not global: add `g` to scan). The contract sections are
 // Problem, Outcome and Acceptance; validateBody requires them and the completion scope rule compares only them
 // (`contractProjection` in frontend-production-completion-policy.mjs, .github#350).
-export const ISSUE_SECTION_HEADING = /^#{2,3}\s+(Problem|Outcome|Acceptance|Dependencies|References)\s*$/gim;
+export const ISSUE_SECTION_HEADING = /^#{2,3}\s+(Problem|Outcome|Acceptance|Dependencies|References)\s*$/im;
 export const CONTRACT_SECTIONS = Object.freeze(['problem', 'outcome', 'acceptance']);
 
 export function validateBody(title, body) {
@@ -44,7 +44,7 @@ export function validateBody(title, body) {
   if (typeof title !== 'string' || title.trim().length < 8 || PLACEHOLDER.test(title.trim())) blockers.push('Durable Issue title is missing or placeholder.');
   if (typeof body !== 'string' || body.trim().length < 70) blockers.push('Durable Issue body is missing or too short.');
   const sections = {};
-  const matches = [...String(body ?? '').matchAll(ISSUE_SECTION_HEADING)];
+  const matches = [...String(body ?? '').matchAll(new RegExp(ISSUE_SECTION_HEADING.source, 'gim'))];
   for (let i = 0; i < matches.length; i++) {
     const current = matches[i];
     const name = current[1].toLowerCase();
