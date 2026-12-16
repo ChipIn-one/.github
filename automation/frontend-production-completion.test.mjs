@@ -1276,8 +1276,23 @@ test("isSameScopeText: only contract edits count; ambiguous contracts fail close
     assert.equal(contractProjection(body), null, label);
     assert.equal(isSameScopeText(body, body.replace("is grey.", "removed entirely.")), false, label);
   }
-  const closedFence = head + "```md\nquoted\n```\n" + tail;
-  assert.equal(isSameScopeText(closedFence, closedFence.replace("r\n", "Design: x\n")), true, "a closed fence keeps the contract");
+  // deep R4: closers or openers CommonMark reads differently, HTML blocks and non-space gaps also fail closed
+  for (const [label, fenced] of [
+    ["indented closer", "```\n    ```\n## Dependencies\n```\n"],
+    ["tab closer", "```\n\t```\n## Dependencies\n```\n"],
+    ["indented code, not a fence", "\n    ```\nx\n```\n## Dependencies\n```\n"],
+    ["list-item fence", "  ````\nx\n```\n## Dependencies\n```\n"],
+    ["HTML comment", "<!--\n## Dependencies\n-->\n"],
+    ["pre block", "<pre>\n## Dependencies\n</pre>\n"],
+    ["NBSP heading", "## \u00a0Dependencies\n"],
+  ]) {
+    const body = head + fenced + tail;
+    assert.equal(contractProjection(body), null, label);
+    assert.equal(isSameScopeText(body, body.replace("is grey.", "removed entirely.")), false, label);
+  }
+  const fenceInReferences = head + tail + "```md\nquoted\n```\n";
+  assert.equal(isSameScopeText(fenceInReferences, fenceInReferences.replace("r\n", "Design: x\n")), true,
+    "a fence after the last recognized heading keeps the contract");
   const loneCr = "## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\r## References\nr\n";
   assert.equal(isSameScopeText(loneCr, loneCr.replace("x A", "x B")), false, "edit before a lone CR heading");
   // missing or duplicated contract heading in either revision: a Design-line rewrite fails closed

@@ -102,19 +102,24 @@ export function normalizeCheckboxes(text) {
   return String(text ?? "").replace(/\r\n/gu, "\n").replace(CHECKBOX_PATTERN, "$1[ ]");
 }
 
-const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/u;
+// Lines that can hide a recognized heading from a Markdown reader (code fences in any container, HTML blocks) and
+// heading-like lines a reader does not see as headings (a non-space, non-tab gap). Their exact CommonMark reading
+// is not copied here: one of them before the last recognized heading makes the contract ambiguous (fail closed).
+const OPAQUE_LINE = /`{3}|~{3}|<(?:!--|pre\b|script\b|style\b|textarea\b)/iu;
+const PLAIN_HEADING = /^#{2,3}[ \t]+[A-Za-z]+[ \t]*$/u;
 
 /**
  * The scope contract of a body revision (.github#350): the text of `## Problem`, `## Outcome` and `## Acceptance`,
  * CRLF and checkbox toggles normalized. Sections are parsed exactly as validateBody of issue-admission.mjs parses
- * them (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive; fences never move a section end): a section runs
+ * them (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive): a section runs
  * from its heading to the next recognized section heading, so text under any other heading inside that range
  * (`## Scope`, `## Spec`, `## Checklist`, ...) is contract text. Blank lines at a section's start and whitespace at
  * its end are not part of it. Everything outside the three sections (preamble, `## Dependencies`,
  * `## References` with a `Design:` line there) is not part of the contract.
  * Returns null (projection ambiguous) when a contract heading is missing or repeated, the three are not in the
- * order Problem, Outcome, Acceptance, any recognized section heading sits inside a code fence, or the text has a
- * U+2028/U+2029 separator; callers then fail closed.
+ * order Problem, Outcome, Acceptance, a recognized section heading follows a code fence or HTML block line
+ * (```, ~~~, <!--, <pre, <script, <style, <textarea anywhere in a line) or has a gap other than spaces or tabs,
+ * or the text has a U+2028/U+2029 separator; callers then fail closed.
  */
 export function contractProjection(text) {
   const raw = String(text ?? "");
@@ -123,28 +128,15 @@ export function contractProjection(text) {
   // CRLF and a lone CR are line endings for both, so one split line is one regex line.
   const lines = normalizeCheckboxes(raw.replace(/\r\n?/gu, "\n")).split("\n");
   const markers = [];
-  // Code fences as CommonMark reads them: an opener of 3+ backticks or tildes (a backtick opener's info string has
-  // no backtick: otherwise it is inline code), closed only by the same character, at least as long, with nothing
-  // after it. Any indentation counts as a fence here, which can only make more bodies ambiguous, never fewer.
-  let fence = null;
+  let lastOpaque = -1;
   for (const [index, line] of lines.entries()) {
-    const fenceLine = FENCE_LINE.exec(line);
-    if (fence) {
-      if (fenceLine && fenceLine[1][0] === fence.char && fenceLine[1].length >= fence.length && fenceLine[2].trim() === "") {
-        fence = null;
-      } else if (ISSUE_SECTION_HEADING.test(line)) {
-        // A recognized heading inside a code fence ends a section for validateBody but is quoted text to a
-        // reader: the contract is ambiguous, fail closed.
-        return null;
-      }
-      continue;
-    }
-    if (fenceLine && !(fenceLine[1][0] === "`" && fenceLine[2].includes("`"))) {
-      fence = { char: fenceLine[1][0], length: fenceLine[1].length };
-      continue;
-    }
+    if (OPAQUE_LINE.test(line)) lastOpaque = index;
     const section = ISSUE_SECTION_HEADING.exec(line);
-    if (section) markers.push({ index, name: section[1].toLowerCase() });
+    if (!section) continue;
+    // A recognized heading after a fence or HTML block opener may be quoted text to a reader while validateBody
+    // ends a section there; a heading with an unusual gap is no heading to a reader: ambiguous, fail closed.
+    if (lastOpaque >= 0 || !PLAIN_HEADING.test(line)) return null;
+    markers.push({ index, name: section[1].toLowerCase() });
   }
   const sections = [];
   let previous = -1;
@@ -169,7 +161,8 @@ function relationshipProjection(text) {
 /**
  * Whether two consecutive body revisions have the same scope (.github#350). Identical after checkbox
  * normalization: same. Both contracts well defined: same exactly when the contracts are equal (text outside the
- * three sections never counts). Otherwise (missing, repeated or reordered contract heading in either revision)
+ * three sections never counts). Otherwise (a contract heading missing, repeated or out of order, a recognized
+ * heading after a code fence or HTML block line or with an unusual gap, or a U+2028/U+2029 separator, in either revision)
  * the contract cannot be compared and only the pre-#350 rule can make the pair the same: identical apart from
  * well-formed declaration lines inside a single `## Dependencies` section (#223); any other byte counts.
  */
