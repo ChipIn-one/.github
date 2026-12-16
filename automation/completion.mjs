@@ -817,7 +817,7 @@ export function evidenceKindOf(evidence, environmentName) {
   return productionEvidenceKinds(evidence).find((kind) => productionEnvironments(kind?.environment).includes(environmentName)) ?? null;
 }
 
-/** `<names> by <creator>` per entry, joined with " or " (e.g. `Production or Production – chipin-frontend by vercel[bot]`). */
+/** `<names> by <creator>` per entry, joined with " or " (e.g. `Production or Production – app by platform[bot]`). */
 export function describeProductionEvidence(evidence) {
   return productionEvidenceKinds(evidence).map((kind) => describeEnvironments(kind?.environment) + " by " + kind?.creator).join(" or ");
 }
@@ -1547,7 +1547,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
   const deploymentWindow = await readProductionDeployments(client, repository, { environment, pageSize, maxPages });
   // Per-environment evidence (.github#337): every Deployment of a named environment is a candidate, whoever created it
   // and whatever its task, so the newest one must be valid for its own entry; a forged newer Deployment (e.g. one by
-  // github-actions[bot] in a Vercel environment) is never filtered out in favour of an older valid receipt.
+  // github-actions[bot] in a platform environment) is never filtered out in favour of an older valid receipt.
   const candidates = deploymentWindow.deployments.filter((deployment) => (
     environments.includes(deployment?.environment)
     && (perEnvironment || (deployment?.creator?.login === creator && (!workflowRun || deployment?.task === evidence.task)))

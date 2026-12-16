@@ -75,16 +75,15 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.deepEqual(registry.project, { number: 5, statuses: ['Backlog', 'Todo', 'In Progress', 'Awaiting release', 'Done'] });
   assert.deepEqual(registry.repositories.map(profile => profile.repository), [FE, BE, KB, META, NOTIF]);
 
-  // .github#216: canonical master, deployment-receipt with Vercel production evidence, deploy tags;
+  // .github#216: canonical master, deployment-receipt with production evidence, deploy tags;
   // .github#217: engine on, run only by the org sweep (no FE completion caller, owner decision 2026-10-22)
   assert.deepEqual(getRepositoryProfile(FE), {
     repository: FE, kind: 'code', visibility: 'public', owner: 'syllik',
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'production', completion: 'deployment-receipt', completionRunner: 'org-sweep',
-    // .github#287: exact names, the old `Production` and the per-project one with U+2013; .github#337: per-environment
-    // evidence, the Workers app receipt of release-after-promote.yml (chipin-frontend#1215 PR 4c) proven by its run
+    // .github#337: per-environment evidence, the Workers app receipt of release-after-promote.yml (chipin-frontend#1215
+    // PR 4c) proven by its run; the Vercel entry left with Vercel (chipin-frontend#1398, .github#348)
     productionEvidence: [
-      { environment: ['Production', 'Production \u2013 chipin-frontend'], creator: 'vercel[bot]' },
       { environment: 'Workers Production \u2013 chipin-app', creator: 'github-actions[bot]', task: 'deploy:workers-production',
         verifier: 'workflow-run', workflow: '.github/workflows/release-after-promote.yml', branch: 'master', job: 'receipt', payload: 'workers-app' },
     ],
@@ -478,7 +477,7 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
   const rollback = reverted
     .replace(/branches: \{ default: master, integration: master \}[^\n]*\n/, 'branches: { default: main, integration: dev, promotion: main }\n')
     .replace(/completion: deployment-receipt[^\n]*\n(?:    #[^\n]*\n)*    productionEvidence:\n(?:      - [^\n]*\n)+/, 'completion: production-merge\n')
-    .replace(/    # tag \+ GitHub Release after every successful Vercel Production deploy[^\n]*\n    release: \{[^\n]*\n/,
+    .replace(/    # tag \+ GitHub Release after every successful production deploy[^\n]*\n    release: \{[^\n]*\n/,
       '    release: { strategy: semver-by-impact, trigger: promotion-merge, tagPrefix: v }\n')
     .replace(/^      completion: manual$/m, '      completion: automatic');
   const legacy = getRepositoryProfile(FE, loadRegistry({ text: rollback }));
@@ -494,12 +493,13 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
 });
 
 test('#337 per-environment productionEvidence: a list of entries, each with its own evidence; no creator list', () => {
-  const vercel = { environment: ['Production', 'Production – chipin-frontend'], creator: 'vercel[bot]' };
+  // a neutral platform entry next to the Workers entry: the generic list form, not the live record (.github#348)
+  const platform = { environment: ['Production', 'Production – app'], creator: 'platform[bot]' };
   const workers = { ...RUN_EVIDENCE, environment: 'Workers Production – chipin-app', task: 'deploy:workers-production',
     workflow: '.github/workflows/release-after-promote.yml', job: 'receipt', payload: 'workers-app' };
-  const [profile] = validateRegistry(document([record({ ...RECEIPT, productionEvidence: [vercel, workers] })])).repositories;
-  assert.deepEqual(profile.productionEvidence, [vercel, workers]);
-  assert.throws(() => { profile.productionEvidence.push(vercel); }, TypeError, 'the list is frozen');
+  const [profile] = validateRegistry(document([record({ ...RECEIPT, productionEvidence: [platform, workers] })])).repositories;
+  assert.deepEqual(profile.productionEvidence, [platform, workers]);
+  assert.throws(() => { profile.productionEvidence.push(platform); }, TypeError, 'the list is frozen');
   assert.throws(() => { profile.productionEvidence[1].creator = 'someone'; }, TypeError, 'each entry is frozen');
   // a list of one is valid; the payload rule is optional with the verifier
   const { payload: _payload, ...plain } = workers;
@@ -510,17 +510,17 @@ test('#337 per-environment productionEvidence: a list of entries, each with its 
   for (const [label, evidence, code] of [
     ['an empty list', [], 'REGISTRY_VALUE'],
     // a creator list does not exist: each entry has exactly one creator string
-    ['a creator list', [{ ...vercel, creator: ['vercel[bot]', 'github-actions[bot]'] }], 'REGISTRY_VALUE'],
+    ['a creator list', [{ ...platform, creator: ['platform[bot]', 'github-actions[bot]'] }], 'REGISTRY_VALUE'],
     // github-actions[bot] only through the workflow-run verifier: any branch workflow posts as that login
-    ['github-actions[bot] without the verifier', [vercel, { environment: 'Workers Production – chipin-app', creator: 'github-actions[bot]' }], 'REGISTRY_VALUE'],
-    ['a name in two entries', [vercel, { ...workers, environment: 'Production' }], 'REGISTRY_VALUE'],
-    ['a verifier entry with a list of names', [vercel, { ...workers, environment: ['Workers Production – chipin-app'] }], 'REGISTRY_VALUE'],
-    ['a verifier entry without its job', [vercel, (({ job: _job, ...rest }) => rest)(workers)], 'REGISTRY_VALUE'],
-    ['a payload rule without the verifier', [{ ...vercel, payload: 'workers-app' }], 'REGISTRY_VALUE'],
-    ['an unknown payload rule', [vercel, { ...workers, payload: 'workers-site' }], 'REGISTRY_VALUE'],
-    ['a branch that is not the integration branch', [vercel, { ...workers, branch: 'dev' }], 'REGISTRY_VALUE'],
-    ['an unknown key', [vercel, { ...workers, region: 'eu' }], 'REGISTRY_SCHEMA'],
-    ['an entry that is not a mapping', [vercel, 'Workers Production'], 'REGISTRY_SCHEMA'],
+    ['github-actions[bot] without the verifier', [platform, { environment: 'Workers Production – chipin-app', creator: 'github-actions[bot]' }], 'REGISTRY_VALUE'],
+    ['a name in two entries', [platform, { ...workers, environment: 'Production' }], 'REGISTRY_VALUE'],
+    ['a verifier entry with a list of names', [platform, { ...workers, environment: ['Workers Production – chipin-app'] }], 'REGISTRY_VALUE'],
+    ['a verifier entry without its job', [platform, (({ job: _job, ...rest }) => rest)(workers)], 'REGISTRY_VALUE'],
+    ['a payload rule without the verifier', [{ ...platform, payload: 'workers-app' }], 'REGISTRY_VALUE'],
+    ['an unknown payload rule', [platform, { ...workers, payload: 'workers-site' }], 'REGISTRY_VALUE'],
+    ['a branch that is not the integration branch', [platform, { ...workers, branch: 'dev' }], 'REGISTRY_VALUE'],
+    ['an unknown key', [platform, { ...workers, region: 'eu' }], 'REGISTRY_SCHEMA'],
+    ['an entry that is not a mapping', [platform, 'Workers Production'], 'REGISTRY_SCHEMA'],
   ]) {
     assert.throws(() => validateRegistry(document([record({ ...RECEIPT, productionEvidence: evidence })])), (error) => error.code === code, label);
   }
@@ -529,10 +529,10 @@ test('#337 per-environment productionEvidence: a list of entries, each with its 
     (error) => error.code === 'REGISTRY_VALUE' && /github-actions\[bot\] needs verifier workflow-run/u.test(error.message), 'mapping without the verifier');
   assert.deepEqual(validateRegistry(document([record({ ...RECEIPT, productionEvidence: RUN_EVIDENCE })])).repositories[0].productionEvidence, RUN_EVIDENCE);
   // only deployment-receipt reads production evidence, in either form
-  rejects(() => validateRegistry(document([record({ completion: 'integration-merge', productionEvidence: [vercel] })])), 'REGISTRY_VALUE');
+  rejects(() => validateRegistry(document([record({ completion: 'integration-merge', productionEvidence: [platform] })])), 'REGISTRY_VALUE');
   // the YAML subset reads a block sequence of one-line flow mappings
-  assert.deepEqual(parseYamlSubset('productionEvidence:\n  - { environment: [Production, "Production – chipin-frontend"], creator: "vercel[bot]" }\n'
+  assert.deepEqual(parseYamlSubset('productionEvidence:\n  - { environment: [Production, "Production – app"], creator: "platform[bot]" }\n'
     + '  - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run,'
     + ' workflow: .github/workflows/release-after-promote.yml, branch: main, job: receipt, payload: workers-app }\n'),
-  { productionEvidence: [vercel, workers] });
+  { productionEvidence: [platform, workers] });
 });

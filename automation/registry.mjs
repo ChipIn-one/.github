@@ -214,8 +214,8 @@ const PRODUCTION_EVIDENCE_STRATEGY = 'deployment-receipt';
 // `completion.mjs --repository <it>` on a schedule (owner decision for chipin-frontend). Conformance reads it.
 export const COMPLETION_RUNNERS = Object.freeze(['repository', 'org-sweep']);
 const DEPLOYMENT_CREATOR = /^[a-z\d](?:[a-z\d-]{0,38})(?:\[bot\])?$/i;
-// productionEvidence.verifier (chipin-backend#184): absent = the receipt record itself is the evidence (a platform
-// such as Vercel writes it; the frontend). `workflow-run` = the record is written by a job of our own workflow, which
+// productionEvidence.verifier (chipin-backend#184): absent = the receipt record itself is the evidence (a deploy
+// platform writes it; the frontend's Vercel receipts until 2026-12-16, .github#348). `workflow-run` = the record is written by a job of our own workflow, which
 // anyone with write access could imitate, so the engine also proves it against that workflow run: `workflow` is the
 // workflow file path, `branch` its head branch (the integration branch), `job` the display name of the job that writes
 // the receipt as the jobs API reports it (the `name:` of the job, or its job id when it has no `name:`) and
@@ -286,8 +286,9 @@ function assertString(where, value, pattern) {
 }
 
 // productionEvidence.environment (.github#287): one exact GitHub Deployment environment name, or a list of exact names
-// (a Vercel team with several projects names the environment per project, e.g. `Production – chipin-frontend` with
-// U+2013). Each name is non-empty, without leading or trailing whitespace; a list is non-empty and has no duplicates.
+// (a platform with several projects may name the environment per project, e.g. `Production – app` with U+2013; the
+// frontend's Vercel names until 2026-12-16). Each name is non-empty, without leading or trailing whitespace; a list is
+// non-empty and has no duplicates.
 // The engine compares names by exact string equality only: no prefix, case or dash normalization. Returned as declared
 // (string, or a frozen copy of the list), so single-name records keep their exact shape.
 function productionEvidenceEnvironment(where, value) {
