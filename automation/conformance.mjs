@@ -892,7 +892,7 @@ export class GitHubConformanceSource {
   // is read name by name and merged newest first) are filtered by exact environment name, creator and task. A receipt source
   // (productionSource, or productionEvidence with a verifier) uses its newest receipt only, as the release caller and
   // the engine do. Otherwise the newest PRODUCTION_STATUS_LOOKAHEAD candidates (more only while none succeeded) are
-  // ordered by the time of their newest `success` status (a Vercel redeploy or rollback re-posts success on an older
+  // ordered by the time of their newest `success` status (a platform redeploy or rollback re-posts success on an older
   // Deployment); a newer Deployment whose newest status is not success (queued, in progress, failure, error) is
   // passed over. The chosen one is validated with the engine's validateProductionReceipt; a failure of the branch or
   // creator rules is returned as `untrusted` (drift), never skipped for an older Deployment.

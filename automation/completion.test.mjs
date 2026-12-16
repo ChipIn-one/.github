@@ -1109,11 +1109,12 @@ const RECEIPT_SHA = "cccccccccccccccccccccccccccccccccccccccc";
 const OLD_RECEIPT_SHA = "dddddddddddddddddddddddddddddddddddddddd";
 const MERGE_2 = "3333333333333333333333333333333333333333";
 
-// the exact environment names of the live frontend record (.github#287): Vercel names the per-project environment
-// with an EN DASH (U+2013) and spaces around it
-const FE_PRODUCTION = "Production \u2013 chipin-frontend";
-const SITE_PRODUCTION = "Production \u2013 chipin-site";
-const FE_PRODUCTION_ENVIRONMENTS = ["Production", FE_PRODUCTION];
+// exact environment names of a platform receipt without verifier (.github#287: a platform may name the environment
+// per project with an EN DASH, U+2013, and spaces around it). Neutral since .github#348: the frontend's Vercel entry
+// (`Production`, `Production – chipin-frontend` by vercel[bot]) left the live record on 2026-12-16.
+const PLATFORM_PRODUCTION = "Production \u2013 app";
+const SITE_PRODUCTION = "Production \u2013 site";
+const PLATFORM_ENVIRONMENTS = ["Production", PLATFORM_PRODUCTION];
 // the Workers app receipt environment of chipin-frontend's release-after-promote.yml (.github#337), U+2013 as well
 const WORKERS_APP = "Workers Production \u2013 chipin-app";
 const WORKERS_EVIDENCE = Object.freeze({
@@ -1125,19 +1126,29 @@ const WORKERS_EVIDENCE = Object.freeze({
 const ENGINE_ON = /^      completion: automatic {5}# automatic \| manual; engine on since #217 \(Promote evidence checked in cutover step 7\)$/mu;
 // the per-environment productionEvidence block of the live frontend record (.github#337), with its comment lines
 const FE_EVIDENCE_BLOCK = /^(?:    #[^\n]*\n)*    productionEvidence:\n(?:      - [^\n]*\n)+/mu;
-// The frontend record before .github#337: one productionEvidence mapping, Vercel receipts only. The mapping form stays
-// supported (any valid receipt that contains the merge counts, createReceiptResolver), so the Vercel tests below keep
-// running on it; the live per-environment record has its own tests (".github#337").
+// The frontend record with one productionEvidence mapping without verifier (a platform receipt; the frontend shape
+// before .github#337, Vercel until 2026-12-16). The mapping form stays supported (any valid receipt that contains the
+// merge counts, createReceiptResolver), so the mapping-form tests below run on it; the live per-environment record
+// (Workers only since .github#348) and the generic multi-entry list have their own tests (".github#337").
 async function receiptRegistry() {
   const live = await readFile(new URL("../workflow-registry.yaml", import.meta.url), "utf8");
   assert.match(live, ENGINE_ON, "the live frontend record has the engine on");
   assert.match(live, FE_EVIDENCE_BLOCK, "the live frontend record has per-environment evidence");
   return loadRegistry({ text: live.replace(FE_EVIDENCE_BLOCK,
-    '    productionEvidence: { environment: [Production, "Production \u2013 chipin-frontend"], creator: "vercel[bot]" }\n') });
+    '    productionEvidence: { environment: [Production, "Production \u2013 app"], creator: "platform[bot]" }\n') });
 }
-// the live frontend record, per-environment evidence (.github#337)
+// the live frontend record, per-environment evidence (.github#337): the Workers app receipt only since .github#348
 async function liveRegistry() {
   return loadRegistry({ text: await readFile(new URL("../workflow-registry.yaml", import.meta.url), "utf8") });
+}
+// the generic multi-entry list (.github#337): a platform entry without verifier next to the live Workers entry, the
+// shape the frontend record had until 2026-12-16 (Vercel and Workers); still supported for any record
+const PLATFORM_EVIDENCE = Object.freeze({ environment: PLATFORM_ENVIRONMENTS, creator: "platform[bot]" });
+async function twoKindRegistry() {
+  const live = await readFile(new URL("../workflow-registry.yaml", import.meta.url), "utf8");
+  assert.match(live, FE_EVIDENCE_BLOCK, "the live frontend record has per-environment evidence");
+  return loadRegistry({ text: live.replace(/^    productionEvidence:\n/mu,
+    '    productionEvidence:\n      - { environment: [Production, "Production \u2013 app"], creator: "platform[bot]" }\n') });
 }
 // the frontend record switched back off (the .github#216 state, rollback of .github#217): org-sweep needs automatic,
 // so the runner returns to its default
@@ -1146,10 +1157,10 @@ async function engineOffRegistry() {
   return loadRegistry({ text: live.replace(ENGINE_ON, "      completion: manual").replace(/^    completionRunner: org-sweep[^\n]*\n/mu, "") });
 }
 
-function deployment({ id = 900, sha = RECEIPT_SHA, environment = "Production", creator = "vercel[bot]", createdAt = "2026-10-08T10:00:00Z" } = {}) {
+function deployment({ id = 900, sha = RECEIPT_SHA, environment = "Production", creator = "platform[bot]", createdAt = "2026-10-08T10:00:00Z" } = {}) {
   return { id, sha, ref: sha, environment, creator: { login: creator }, created_at: createdAt };
 }
-function deploymentStatus({ id = 9000, state = "success", creator = "vercel[bot]", createdAt = "2026-10-08T10:01:00Z", environment = "Production" } = {}) {
+function deploymentStatus({ id = 9000, state = "success", creator = "platform[bot]", createdAt = "2026-10-08T10:01:00Z", environment = "Production" } = {}) {
   return { id, state, creator: { login: creator }, created_at: createdAt, environment };
 }
 
@@ -1194,7 +1205,7 @@ function receiptClient({
       client.log.push("GET " + path);
       // the live record lists both exact names (.github#287); each is read on its own
       const name = decodeURIComponent(deploymentsMatch[1]);
-      assert.ok(FE_PRODUCTION_ENVIRONMENTS.includes(name), "unexpected environment " + name);
+      assert.ok(PLATFORM_ENVIRONMENTS.includes(name), "unexpected environment " + name);
       if (deploymentsError) throw new Error(deploymentsError);
       const [perPage, page] = [Number(deploymentsMatch[2]), Number(deploymentsMatch[3])];
       if (deploymentsByEnvironment) return (deploymentsByEnvironment[name] ?? []).slice((page - 1) * perPage, page * perPage);
@@ -1233,12 +1244,16 @@ test("deployment-receipt: the cutover registry record validates and runs the new
   const profile = registry.repositories.find((candidate) => candidate.repository === FE);
   assert.equal(profile.completion, "deployment-receipt");
   assert.equal(profile.capabilities.completion, "automatic");
-  // .github#287: the old `Production` and the per-project `Production – chipin-frontend` (U+2013), never the site's
-  assert.deepEqual(profile.productionEvidence, { environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" });
-  // .github#337: the live record names both kinds, each with its own evidence; no creator list
+  // .github#287: the old `Production` and the per-project `Production – app` (U+2013), never the site's
+  assert.deepEqual(profile.productionEvidence, { environment: PLATFORM_ENVIRONMENTS, creator: "platform[bot]" });
+  // .github#337/#348: the live record is a list of one entry, the Workers app receipt; no Vercel entry, no creator list
   const live = (await liveRegistry()).repositories.find((candidate) => candidate.repository === FE);
-  assert.deepEqual(live.productionEvidence, [{ environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" }, WORKERS_EVIDENCE]);
-  assert.ok(live.productionEvidence.every((kind) => typeof kind.creator === "string"));
+  assert.deepEqual(live.productionEvidence, [WORKERS_EVIDENCE]);
+  assert.ok(!JSON.stringify(live.productionEvidence).includes("vercel"), "no Vercel receipt counts for the frontend");
+  // the generic list form keeps a platform entry next to it
+  const twoKind = (await twoKindRegistry()).repositories.find((candidate) => candidate.repository === FE);
+  assert.deepEqual(twoKind.productionEvidence, [PLATFORM_EVIDENCE, WORKERS_EVIDENCE]);
+  assert.ok(twoKind.productionEvidence.every((kind) => typeof kind.creator === "string"));
   // .github#217: no FE caller, the org sweep is the only runner
   assert.equal(profile.completionRunner, "org-sweep");
   assert.deepEqual(profile.branches, { default: "master", integration: "master", promotion: null });
@@ -1295,23 +1310,23 @@ test("deployment-receipt: a merge commit contained in a valid production receipt
   assert.equal(result.decision.action, "closed");
   assert.equal(result.decision.code, "closed-completed");
   assert.match(result.decision.detail,
-    /PR #101 \(1111111\) is in production receipt deployment 900 \(Production, vercel\[bot\], sha ccccccc, status 9000 success at 2026-10-08T10:01:00Z\)\. Closed as completed\./u);
+    /PR #101 \(1111111\) is in production receipt deployment 900 \(Production, platform\[bot\], sha ccccccc, status 9000 success at 2026-10-08T10:01:00Z\)\. Closed as completed\./u);
   assert.deepEqual(result.decision.evidence, {
     pullRequests: [{
       number: 101, mergeCommitSha: MERGE,
       receipt: {
-        deploymentId: 900, sha: RECEIPT_SHA, environment: "Production", creator: "vercel[bot]", createdAt: "2026-10-08T10:00:00Z",
+        deploymentId: 900, sha: RECEIPT_SHA, environment: "Production", creator: "platform[bot]", createdAt: "2026-10-08T10:00:00Z",
         statusId: 9000, statusState: "success", statusCreatedAt: "2026-10-08T10:01:00Z",
       },
     }],
   });
   assert.equal(mutations(client).filter((entry) => entry.startsWith("PATCH ")).length, 1);
   // the run receipt names the registry list as declared (.github#287); both names were read
-  assert.deepEqual(receipt.productionEvidence.environment, FE_PRODUCTION_ENVIRONMENTS);
+  assert.deepEqual(receipt.productionEvidence.environment, PLATFORM_ENVIRONMENTS);
   assert.equal(receipt.productionEvidence.deploymentsRead, 1);
   assert.equal(receipt.productionEvidence.truncated, false);
   assert.deepEqual(receipt.productionEvidence.checked.map((row) => [row.deploymentId, row.valid, row.reason]), [[900, true, null]]);
-  assert.match(formatCompletionSummary(receipt), /- Production evidence: Production or Production \u2013 chipin-frontend by vercel\[bot\]; 1 deployment\(s\) read, 1 checked, valid receipts: 900 \(ccccccc, status 9000\)/u);
+  assert.match(formatCompletionSummary(receipt), /- Production evidence: Production or Production \u2013 app by platform\[bot\]; 1 deployment\(s\) read, 1 checked, valid receipts: 900 \(ccccccc, status 9000\)/u);
   // compare direction: receipt on the branch is RECEIPT...HEAD, merge in the receipt is MERGE...RECEIPT
   assert.ok(client.log.includes("GET /repos/ChipIn-one/chipin-frontend/compare/" + RECEIPT_SHA + "..." + HEAD));
   assert.ok(client.log.includes("GET /repos/ChipIn-one/chipin-frontend/compare/" + MERGE + "..." + RECEIPT_SHA));
@@ -1385,7 +1400,7 @@ test("deployment-receipt: receipt validity (environment, creator, newest status 
   const head = HEAD;
   const onBranch = async (base, target) => base === RECEIPT_SHA && target === head;
   const check = (deploymentRecord, statuses, containsCommit = onBranch) => validateProductionReceipt(deploymentRecord, {
-    environment: "Production", creator: "vercel[bot]", integrationHeadSha: head,
+    environment: "Production", creator: "platform[bot]", integrationHeadSha: head,
     readStatuses: async () => { if (statuses instanceof Error) throw statuses; return statuses; },
     containsCommit,
   });
@@ -1430,45 +1445,45 @@ test("deployment-receipt: receipt validity (environment, creator, newest status 
   await assert.rejects(() => check(deployment(), { not: "a list" }), /not a list/u);
 });
 
-test("#287 deployment-receipt: a receipt under `Production – chipin-frontend` closes; both names are read, URL-encoded", async () => {
+test("#287 deployment-receipt: a receipt under `Production – app` closes; both names are read, URL-encoded", async () => {
   const client = receiptClient({
-    deploymentsByEnvironment: { [FE_PRODUCTION]: [deployment({ environment: FE_PRODUCTION })] },
-    deploymentStatuses: { 900: [deploymentStatus({ environment: FE_PRODUCTION })] },
+    deploymentsByEnvironment: { [PLATFORM_PRODUCTION]: [deployment({ environment: PLATFORM_PRODUCTION })] },
+    deploymentStatuses: { 900: [deploymentStatus({ environment: PLATFORM_PRODUCTION })] },
   });
   const receipt = await receiptRun(client);
   const [result] = receipt.results;
   assert.equal(result.decision.code, "closed-completed");
-  assert.equal(result.decision.evidence.pullRequests[0].receipt.environment, FE_PRODUCTION);
-  assert.match(result.decision.detail, /production receipt deployment 900 \(Production – chipin-frontend, vercel\[bot\]/u);
+  assert.equal(result.decision.evidence.pullRequests[0].receipt.environment, PLATFORM_PRODUCTION);
+  assert.match(result.decision.detail, /production receipt deployment 900 \(Production – app, platform\[bot\]/u);
   const reads = client.log.filter((entry) => entry.includes("/deployments?environment="));
   assert.deepEqual(reads, [
     "GET /repos/ChipIn-one/chipin-frontend/deployments?environment=Production&per_page=50&page=1",
-    "GET /repos/ChipIn-one/chipin-frontend/deployments?environment=Production%20%E2%80%93%20chipin-frontend&per_page=50&page=1",
+    "GET /repos/ChipIn-one/chipin-frontend/deployments?environment=Production%20%E2%80%93%20app&per_page=50&page=1",
   ]);
   assert.equal(receipt.productionEvidence.matchingDeployments, 1);
   // the old `Production` name still closes (the generic receipt tests run on it), and the newest of both windows wins
   const both = receiptClient({
     deploymentsByEnvironment: {
       Production: [deployment({ id: 800, sha: OLD_RECEIPT_SHA, createdAt: "2026-10-05T10:00:00Z" })],
-      [FE_PRODUCTION]: [deployment({ environment: FE_PRODUCTION })],
+      [PLATFORM_PRODUCTION]: [deployment({ environment: PLATFORM_PRODUCTION })],
     },
     deploymentStatuses: { 900: [deploymentStatus()], 800: [deploymentStatus({ id: 8000 })] },
     ancestry: [MERGE + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, MERGE + "..." + RECEIPT_SHA],
   });
   const merged = await receiptRun(both);
   assert.equal(merged.results[0].decision.code, "closed-completed");
-  assert.deepEqual(merged.productionEvidence.checked.map((row) => [row.deploymentId, row.environment, row.valid]), [[900, FE_PRODUCTION, true]],
+  assert.deepEqual(merged.productionEvidence.checked.map((row) => [row.deploymentId, row.environment, row.valid]), [[900, PLATFORM_PRODUCTION, true]],
     "the newest receipt (from the second window) is checked first and suffices");
   assert.ok(!both.log.some((entry) => entry.includes("/deployments/800/statuses")));
 });
 
-test("#287 deployment-receipt: a `Production – chipin-site` receipt never closes, even as the newest or only one with the SHA", async () => {
+test("#287 deployment-receipt: a `Production – site` receipt never closes, even as the newest or only one with the SHA", async () => {
   // GitHub answers the per-name query with the site's record (or both windows carry it): the exact filter drops it
   for (const [label, byEnvironment] of [
-    ["only receipt", { [FE_PRODUCTION]: [deployment({ environment: SITE_PRODUCTION })] }],
+    ["only receipt", { [PLATFORM_PRODUCTION]: [deployment({ environment: SITE_PRODUCTION })] }],
     ["newest receipt, older FE one is not on the merge", {
       Production: [deployment({ id: 800, sha: OLD_RECEIPT_SHA, createdAt: "2026-10-05T10:00:00Z" })],
-      [FE_PRODUCTION]: [deployment({ id: 950, environment: SITE_PRODUCTION, createdAt: "2026-10-09T10:00:00Z" })],
+      [PLATFORM_PRODUCTION]: [deployment({ id: 950, environment: SITE_PRODUCTION, createdAt: "2026-10-09T10:00:00Z" })],
     }],
   ]) {
     const client = receiptClient({
@@ -1489,48 +1504,48 @@ test("#287 deployment-receipt: a `Production – chipin-site` receipt never clos
 
 test("#287 deployment-receipt: names match exactly (dash, case and spaces are never normalized)", async () => {
   const lookalikes = [
-    "Production - chipin-frontend", // hyphen-minus
-    "Production \u2014 chipin-frontend", // em dash (U+2014)
-    "Production \u2212 chipin-frontend", // minus sign (U+2212)
-    "production \u2013 chipin-frontend",
-    "PRODUCTION \u2013 CHIPIN-FRONTEND",
-    "Production\u2013chipin-frontend",
-    "Production \u2013chipin-frontend",
-    "Production  \u2013 chipin-frontend",
-    "Production \u2013 chipin-frontend ",
-    " Production \u2013 chipin-frontend",
-    "Production\u00a0\u2013 chipin-frontend", // no-break space (U+00A0) instead of a space
-    "Production \u2013 chipin-frontend-preview",
+    "Production - app", // hyphen-minus
+    "Production \u2014 app", // em dash (U+2014)
+    "Production \u2212 app", // minus sign (U+2212)
+    "production \u2013 app",
+    "PRODUCTION \u2013 APP",
+    "Production\u2013app",
+    "Production \u2013app",
+    "Production  \u2013 app",
+    "Production \u2013 app ",
+    " Production \u2013 app",
+    "Production\u00a0\u2013 app", // no-break space (U+00A0) instead of a space
+    "Production \u2013 app-preview",
     "Production \u2013 chipin",
-    "Production \u2013 chipin-site",
+    "Production \u2013 site",
     "production",
     "Production ",
   ];
   const check = (environment, statusEnvironment = environment) => validateProductionReceipt(deployment({ environment }), {
-    environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]", integrationHeadSha: HEAD,
+    environment: PLATFORM_ENVIRONMENTS, creator: "platform[bot]", integrationHeadSha: HEAD,
     readStatuses: async () => [deploymentStatus({ environment: statusEnvironment })],
     containsCommit: async (base, target) => base === RECEIPT_SHA && target === HEAD,
   });
   for (const name of lookalikes) assert.equal((await check(name)).reason, "environment-mismatch", JSON.stringify(name));
-  for (const name of FE_PRODUCTION_ENVIRONMENTS) assert.equal((await check(name)).valid, true, name);
+  for (const name of PLATFORM_ENVIRONMENTS) assert.equal((await check(name)).valid, true, name);
   // a status that names an environment must name one of the listed names too
-  assert.equal((await check(FE_PRODUCTION, SITE_PRODUCTION)).reason, "status-environment-mismatch");
-  assert.equal((await check(FE_PRODUCTION, "Production - chipin-frontend")).reason, "status-environment-mismatch");
+  assert.equal((await check(PLATFORM_PRODUCTION, SITE_PRODUCTION)).reason, "status-environment-mismatch");
+  assert.equal((await check(PLATFORM_PRODUCTION, "Production - app")).reason, "status-environment-mismatch");
   // an invalid list matches nothing (fail closed)
   for (const environment of [[], ["Production", "Production"], ["Production", 7], [" Production"], undefined]) {
     const verdict = await validateProductionReceipt(deployment(), {
-      environment, creator: "vercel[bot]", integrationHeadSha: HEAD,
+      environment, creator: "platform[bot]", integrationHeadSha: HEAD,
       readStatuses: async () => [deploymentStatus()], containsCommit: async () => true,
     });
     assert.equal(verdict.reason, "environment-mismatch", JSON.stringify(environment));
   }
   assert.deepEqual(productionEnvironments("Production"), ["Production"]);
-  assert.deepEqual(productionEnvironments(FE_PRODUCTION_ENVIRONMENTS), FE_PRODUCTION_ENVIRONMENTS);
+  assert.deepEqual(productionEnvironments(PLATFORM_ENVIRONMENTS), PLATFORM_ENVIRONMENTS);
   for (const bad of ["", " x", [], ["a", "a"], ["a", null], null, 7]) assert.deepEqual(productionEnvironments(bad), [], JSON.stringify(bad));
 
   // end to end: every lookalike receipt keeps the Issue open
   const client = receiptClient({
-    deploymentsByEnvironment: { [FE_PRODUCTION]: lookalikes.map((environment, index) => deployment({ id: 1000 + index, environment })) },
+    deploymentsByEnvironment: { [PLATFORM_PRODUCTION]: lookalikes.map((environment, index) => deployment({ id: 1000 + index, environment })) },
     deploymentStatuses: Object.fromEntries(lookalikes.map((environment, index) => [1000 + index, [deploymentStatus({ environment })]])),
   });
   const receipt = await receiptRun(client);
@@ -1545,7 +1560,7 @@ test("#287 readProductionDeployments: one window per name, merged newest first (
       [{ id: 3, created_at: "2026-10-03T00:00:00Z" }, { id: 1, created_at: "2026-10-01T00:00:00Z" }],
       [{ id: 0, created_at: "2026-09-30T00:00:00Z" }],
     ],
-    [FE_PRODUCTION]: [[{ id: 5, created_at: "2026-10-05T00:00:00Z" }, { id: 4, created_at: "2026-10-03T00:00:00Z" }], [{ id: 3, created_at: "2026-10-03T00:00:00Z" }, { id: 2, created_at: "2026-10-02T00:00:00Z" }]],
+    [PLATFORM_PRODUCTION]: [[{ id: 5, created_at: "2026-10-05T00:00:00Z" }, { id: 4, created_at: "2026-10-03T00:00:00Z" }], [{ id: 3, created_at: "2026-10-03T00:00:00Z" }, { id: 2, created_at: "2026-10-02T00:00:00Z" }]],
   };
   const paths = [];
   const client = {
@@ -1555,22 +1570,22 @@ test("#287 readProductionDeployments: one window per name, merged newest first (
       return windows[decodeURIComponent(match[1])][Number(match[2]) - 1] ?? [];
     },
   };
-  const result = await readProductionDeployments(client, FE, { environment: FE_PRODUCTION_ENVIRONMENTS, pageSize: 2, maxPages: 2 });
+  const result = await readProductionDeployments(client, FE, { environment: PLATFORM_ENVIRONMENTS, pageSize: 2, maxPages: 2 });
   assert.deepEqual(result.deployments.map((entry) => entry.id), [5, 4, 3, 2, 1, 0], "equal created_at falls back to the higher id");
   assert.equal(result.read, 7, "every record read is counted, duplicates included");
   assert.equal(result.truncated, true, "the second window was full");
   assert.deepEqual(paths.map((path) => path.replace(/^.*environment=/u, "")), [
     "Production&per_page=2&page=1", "Production&per_page=2&page=2",
-    "Production%20%E2%80%93%20chipin-frontend&per_page=2&page=1", "Production%20%E2%80%93%20chipin-frontend&per_page=2&page=2",
+    "Production%20%E2%80%93%20app&per_page=2&page=1", "Production%20%E2%80%93%20app&per_page=2&page=2",
   ]);
   // no window full -> not truncated; a single string reads one window as before
-  windows[FE_PRODUCTION] = [[{ id: 5, created_at: "2026-10-05T00:00:00Z" }]];
+  windows[PLATFORM_PRODUCTION] = [[{ id: 5, created_at: "2026-10-05T00:00:00Z" }]];
   windows.Production = [[{ id: 3, created_at: "2026-10-03T00:00:00Z" }, { id: 2, created_at: "2026-10-02T00:00:00Z" }],
     [{ id: 1, created_at: "2026-10-01T00:00:00Z" }, { id: 0, created_at: "2026-09-30T00:00:00Z" }]];
-  assert.equal((await readProductionDeployments(client, FE, { environment: FE_PRODUCTION_ENVIRONMENTS, pageSize: 2, maxPages: 2 })).truncated, true,
+  assert.equal((await readProductionDeployments(client, FE, { environment: PLATFORM_ENVIRONMENTS, pageSize: 2, maxPages: 2 })).truncated, true,
     "the first window alone is full");
   windows.Production = [[{ id: 1, created_at: "2026-10-01T00:00:00Z" }]];
-  const small = await readProductionDeployments(client, FE, { environment: FE_PRODUCTION_ENVIRONMENTS, pageSize: 2, maxPages: 2 });
+  const small = await readProductionDeployments(client, FE, { environment: PLATFORM_ENVIRONMENTS, pageSize: 2, maxPages: 2 });
   assert.deepEqual([small.deployments.map((entry) => entry.id), small.read, small.truncated], [[5, 1], 2, false]);
   paths.length = 0;
   await readProductionDeployments(client, FE, { environment: "Production", pageSize: 2, maxPages: 2 });
@@ -1580,10 +1595,10 @@ test("#287 readProductionDeployments: one window per name, merged newest first (
     await assert.rejects(() => readProductionDeployments(client, FE, { environment }), /environment is required/u);
   }
   const notList = { request: async (path) => (path.includes("%E2%80%93") ? { message: "weird" } : []) };
-  await assert.rejects(() => readProductionDeployments(notList, FE, { environment: FE_PRODUCTION_ENVIRONMENTS }),
-    (error) => error.code === "PRODUCTION_EVIDENCE_UNREADABLE" && error.message.includes('for environment "Production \u2013 chipin-frontend" is not a list'));
+  await assert.rejects(() => readProductionDeployments(notList, FE, { environment: PLATFORM_ENVIRONMENTS }),
+    (error) => error.code === "PRODUCTION_EVIDENCE_UNREADABLE" && error.message.includes('for environment "Production \u2013 app" is not a list'));
   const broken = { request: async (path) => { if (path.includes("%E2%80%93")) throw new Error("GET x -> 502"); return []; } };
-  await assert.rejects(() => readProductionDeployments(broken, FE, { environment: FE_PRODUCTION_ENVIRONMENTS }),
+  await assert.rejects(() => readProductionDeployments(broken, FE, { environment: PLATFORM_ENVIRONMENTS }),
     (error) => error.code === "PRODUCTION_EVIDENCE_UNREADABLE");
 });
 
@@ -1654,7 +1669,7 @@ test("findEarliestReceipt: oldest containing Deployment by created_at, bounded b
       deployment({ id: 2, sha: B, createdAt: "2026-10-08T10:00:00Z" }),
       deployment({ id: 1, sha: A, createdAt: "2026-09-25T10:00:00Z" }),
     ],
-    environment: "Production", creator: "vercel[bot]", integrationHeadSha: HEAD,
+    environment: "Production", creator: "platform[bot]", integrationHeadSha: HEAD,
     readStatuses: async (id) => {
       statusReads.push(id);
       // out of order: the older Deployment 2 got a second success status after Deployment 3 was created
@@ -1713,7 +1728,7 @@ test("deployment-receipt: several PRs with different earliest receipts; producti
   const containsCommit = async (base, head) => head === HEAD || base === head || containment.has(base + "..." + head);
   const resolver = () => createReceiptResolver({
     deployments: [deployment({ id: 2, sha: B, createdAt: "2026-10-12T10:00:00Z" }), deployment({ id: 1, sha: A, createdAt: "2026-10-08T10:00:00Z" })],
-    environment: "Production", creator: "vercel[bot]", integrationHeadSha: HEAD,
+    environment: "Production", creator: "platform[bot]", integrationHeadSha: HEAD,
     readStatuses: async (id) => [deploymentStatus({ id: id * 10, createdAt: id === 2 ? "2026-10-12T10:01:00Z" : "2026-10-08T10:01:00Z" })],
     containsCommit,
   });
@@ -1767,7 +1782,7 @@ test("deployment-receipt: the shared integration-merge gates run first and are u
 
 test("deployment-receipt: a reopen undoing a close after every merge is ignored only when that close came before production (.github#334)", async () => {
   const receiptAt = (statusCreatedAt, deploymentId = 900, sha = RECEIPT_SHA) => ({
-    deploymentId, sha, environment: "Production", creator: "vercel[bot]", createdAt: statusCreatedAt,
+    deploymentId, sha, environment: "Production", creator: "platform[bot]", createdAt: statusCreatedAt,
     statusId: deploymentId * 10, statusState: "success", statusCreatedAt,
   });
   // newest receipt (a later Promote) is what findReceipt returns; production time comes from the earliest one
@@ -2674,7 +2689,7 @@ test("frontend deployment-receipt is unchanged by the workflow-run verifier: no 
   assert.deepEqual(Object.keys(receipt.results[0].decision.evidence.pullRequests[0].receipt),
     ["deploymentId", "sha", "environment", "creator", "createdAt", "statusId", "statusState", "statusCreatedAt"]);
   assert.doesNotMatch(formatCompletionSummary(receipt), /verifier|latest receipt/u);
-  // the frontend still accepts an older valid receipt that contains the merge (Vercel keeps several Production records)
+  // the frontend still accepts an older valid receipt that contains the merge (a platform keeps several Production records)
   const older = deployment({ id: 800, sha: OLD_RECEIPT_SHA, createdAt: "2026-10-05T10:00:00Z" });
   const both = receiptClient({
     deployments: [deployment(), older],
@@ -2772,7 +2787,7 @@ test("early close: one comment on an Issue closed before its merge reached produ
   const [comment] = client.comments[7];
   const feProfile = (await receiptRegistry()).repositories.find((candidate) => candidate.repository === FE);
   assert.equal(comment.body, renderEarlyCloseComment(feProfile, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] },
-    "a valid Production or Production – chipin-frontend receipt by vercel[bot]"));
+    "a valid Production or Production – app receipt by platform[bot]"));
   assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
   assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
   assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./u);
@@ -2863,7 +2878,7 @@ test("early close: unverifiable or unreadable evidence and an unreadable scan wr
   const unverifiable = await earlyRun(invalid);
   assert.deepEqual(commentWrites(invalid), []);
   assert.ok(!invalid.log.includes("GET /user"));
-  assert.match(unverifiable.earlyCloseComments.skipped, /^unverifiable production evidence: no valid Production or Production – chipin-frontend receipt/u);
+  assert.match(unverifiable.earlyCloseComments.skipped, /^unverifiable production evidence: no valid Production or Production – app receipt/u);
   assert.match(formatCompletionSummary(unverifiable), /Early close comments: on \(created 0, .*\); nothing written: unverifiable/u);
 
   const compare = withEarlyClose(receiptClient({ nodes: [], compareErrors: { [MERGE_2 + "..." + RECEIPT_SHA]: "GET compare -> 502" } }),
@@ -3063,8 +3078,8 @@ function wkJobs({ runId = WK_RUN, receiptJob = {} } = {}) {
   const jobs = [{ id: runId * 10 + 1, name: "receipt", conclusion: "success", started_at: "2026-10-09T10:00:10Z", completed_at: "2026-10-09T10:05:30Z", ...receiptJob }];
   return { total_count: jobs.length, jobs };
 }
-const vercelReceipt = (options = {}) => deployment({ environment: FE_PRODUCTION, ...options });
-const vercelStatus = (options = {}) => deploymentStatus({ environment: FE_PRODUCTION, ...options });
+const platformReceipt = (options = {}) => deployment({ environment: PLATFORM_PRODUCTION, ...options });
+const platformStatus = (options = {}) => deploymentStatus({ environment: PLATFORM_PRODUCTION, ...options });
 
 /**
  * Fake chipin-frontend for the live per-environment record: Deployments per environment name (only the registry names
@@ -3115,7 +3130,7 @@ function workersClient({
       if (match) {
         const name = decodeURIComponent(match[1]);
         // the site and www receipts are informational: their environments are never read
-        assert.ok([...FE_PRODUCTION_ENVIRONMENTS, WORKERS_APP].includes(name), "unexpected environment " + name);
+        assert.ok([...PLATFORM_ENVIRONMENTS, WORKERS_APP].includes(name), "unexpected environment " + name);
         return (deployments[name] ?? []).slice((Number(match[3]) - 1) * Number(match[2]), Number(match[3]) * Number(match[2]));
       }
       if ((match = /\/deployments\/(\d+)\/statuses\?per_page=100$/u.exec(path))) return answer(statuses, match[1], path);
@@ -3142,10 +3157,11 @@ function workersClient({
     },
   };
 }
-const workersRun = async (client) => runCompletion(client, { repository: FE, registry: await liveRegistry(), reconcileProjectStatus: false });
-const workersDecision = async (options) => {
+// the live record (Workers only, .github#348) by default; `registry: await twoKindRegistry()` for the generic list
+const workersRun = async (client, registry) => runCompletion(client, { repository: FE, registry: registry ?? await liveRegistry(), reconcileProjectStatus: false });
+const workersDecision = async ({ registry, ...options } = {}) => {
   const client = workersClient(options);
-  const receipt = await workersRun(client);
+  const receipt = await workersRun(client, registry);
   return { client, receipt, decision: receipt.results[0].decision };
 };
 const workersUntrusted = async (label, options, reason) => {
@@ -3165,76 +3181,106 @@ test(".github#337: a Workers app receipt proven by its release-after-promote.yml
     statusId: 8000, statusState: "success", statusCreatedAt: "2026-10-09T10:05:01Z", runId: String(WK_RUN), jobId: WK_RUN * 10 + 1,
   });
   assert.equal(closes(client).length, 1);
-  // every registry name is read on its own (U+2013 URL-encoded); the run, the newest runs, the jobs and the job log too
+  // the live record (.github#348) reads only the Workers app environment (U+2013 URL-encoded), never the old Vercel
+  // names; the run, the newest runs, the jobs and the job log too
   for (const read of [
-    "/deployments?environment=Production&per_page=50&page=1",
-    "/deployments?environment=Production%20%E2%80%93%20chipin-frontend&per_page=50&page=1",
     "/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1",
     "/actions/runs/7000", "/actions/workflows/release-after-promote.yml/runs?per_page=100", "/actions/runs/7000/jobs?filter=all&per_page=100",
     "/actions/jobs/70001/logs",
   ]) assert.ok(client.log.includes("GET /repos/" + FE + read), read);
-  assert.deepEqual(receipt.productionEvidence.kinds, [{ environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" }, WORKERS_EVIDENCE]);
+  assert.deepEqual(client.log.filter((entry) => entry.includes("/deployments?environment=")),
+    ["GET /repos/" + FE + "/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1"]);
+  assert.deepEqual(receipt.productionEvidence.kinds, [WORKERS_EVIDENCE]);
   assert.equal(Object.hasOwn(receipt.productionEvidence, "creator"), false, "no creator (list) for the record");
-  assert.match(formatCompletionSummary(receipt), new RegExp("- Production evidence: Production or Production \u2013 chipin-frontend by vercel\\[bot\\] or "
+  assert.match(formatCompletionSummary(receipt), new RegExp("- Production evidence: "
+    + "Workers Production \u2013 chipin-app by github-actions\\[bot\\] \\(verifier workflow-run: \\.github/workflows/release-after-promote\\.yml on master, job receipt\\); "
+    + "1 deployment\\(s\\) read, 1 checked, valid receipts: 800 \\(ccccccc, status 8000\\); only the newest receipt across them counts", "u"));
+  // the generic list (.github#337) reads every name of every entry on its own and names both kinds in the summary
+  const two = await workersDecision({ registry: await twoKindRegistry() });
+  assert.equal(two.decision.code, "closed-completed");
+  for (const read of [
+    "/deployments?environment=Production&per_page=50&page=1",
+    "/deployments?environment=Production%20%E2%80%93%20app&per_page=50&page=1",
+    "/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1",
+  ]) assert.ok(two.client.log.includes("GET /repos/" + FE + read), read);
+  assert.deepEqual(two.receipt.productionEvidence.kinds, [PLATFORM_EVIDENCE, WORKERS_EVIDENCE]);
+  assert.match(formatCompletionSummary(two.receipt), new RegExp("- Production evidence: Production or Production \u2013 app by platform\\[bot\\] or "
     + "Workers Production \u2013 chipin-app by github-actions\\[bot\\] \\(verifier workflow-run: \\.github/workflows/release-after-promote\\.yml on master, job receipt\\); "
     + "1 deployment\\(s\\) read, 1 checked, valid receipts: 800 \\(ccccccc, status 8000\\); only the newest receipt across them counts", "u"));
 });
 
-test(".github#337: both kinds; a vercel[bot] receipt that is the newest across both environments closes without any run read", async () => {
+test(".github#337: both kinds; a platform[bot] receipt that is the newest across both environments closes without any run read", async () => {
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
   const { client, decision } = await workersDecision({
+    registry: two,
     deployments: {
-      [FE_PRODUCTION]: [vercelReceipt({ createdAt: "2026-10-10T10:00:00Z" })],
+      [PLATFORM_PRODUCTION]: [platformReceipt({ createdAt: "2026-10-10T10:00:00Z" })],
       [WORKERS_APP]: [wkDeployment({ sha: OLD_RECEIPT_SHA })],
     },
-    statuses: { 900: [vercelStatus({ createdAt: "2026-10-10T10:01:00Z" })], 800: [wkStatus()] },
+    statuses: { 900: [platformStatus({ createdAt: "2026-10-10T10:01:00Z" })], 800: [wkStatus()] },
   });
   assert.equal(decision.code, "closed-completed");
-  assert.match(decision.detail, /production receipt deployment 900 \(Production \u2013 chipin-frontend, vercel\[bot\]/u);
-  assert.ok(!client.log.some((entry) => entry.includes("/actions/")), "a Vercel receipt is not proven against a run");
+  assert.match(decision.detail, /production receipt deployment 900 \(Production \u2013 app, platform\[bot\]/u);
+  assert.ok(!client.log.some((entry) => entry.includes("/actions/")), "a platform receipt is not proven against a run");
   assert.ok(!client.log.some((entry) => entry.includes("/deployments/800/")), "the older Workers receipt is never read");
 });
 
 test(".github#337: the newest receipt across both environments counts, never an older one of the other kind", async () => {
-  // a Workers release newer than the Vercel receipt that contains the merge, for an older SHA (rollback): not in production
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
+  // a Workers release newer than the platform receipt that contains the merge, for an older SHA (rollback): not in production
   const rollback = await workersDecision({
+    registry: two,
     deployments: {
-      [FE_PRODUCTION]: [vercelReceipt({ createdAt: "2026-10-08T10:00:00Z" })],
+      [PLATFORM_PRODUCTION]: [platformReceipt({ createdAt: "2026-10-08T10:00:00Z" })],
       [WORKERS_APP]: [wkDeployment({ sha: OLD_RECEIPT_SHA })],
     },
-    statuses: { 900: [vercelStatus()], 800: [wkStatus()] },
+    statuses: { 900: [platformStatus()], 800: [wkStatus()] },
     jobLogs: { [WK_RUN * 10 + 1]: [receiptNotice(800, OLD_RECEIPT_SHA)] },
   });
   assert.equal(rollback.decision.code, "awaiting-production");
-  assert.ok(!rollback.client.log.some((entry) => entry.includes("/deployments/900/")), "the older Vercel receipt is not evidence");
-  // and the other way: a newer Vercel Promote (the rollback of section 9.3) for an older SHA
+  assert.ok(!rollback.client.log.some((entry) => entry.includes("/deployments/900/")), "the older platform receipt is not evidence");
+  // and the other way: a newer platform receipt for an older SHA
   const back = await workersDecision({
+    registry: two,
     deployments: {
-      [FE_PRODUCTION]: [vercelReceipt({ sha: OLD_RECEIPT_SHA, createdAt: "2026-10-10T10:00:00Z" })],
+      [PLATFORM_PRODUCTION]: [platformReceipt({ sha: OLD_RECEIPT_SHA, createdAt: "2026-10-10T10:00:00Z" })],
       [WORKERS_APP]: [wkDeployment()],
     },
-    statuses: { 900: [vercelStatus({ createdAt: "2026-10-10T10:01:00Z" })], 800: [wkStatus()] },
+    statuses: { 900: [platformStatus({ createdAt: "2026-10-10T10:01:00Z" })], 800: [wkStatus()] },
   });
   assert.equal(back.decision.code, "awaiting-production");
   assert.ok(!back.client.log.some((entry) => entry.includes("/actions/")));
 });
 
-test(".github#337: a forged newer Deployment in a Vercel environment stalls completion, no fallback to the valid Workers receipt", async () => {
+test(".github#337: a forged newer Deployment in a platform environment stalls completion, no fallback to the valid Workers receipt", async () => {
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
   const valid = { [WORKERS_APP]: [wkDeployment()] };
   const forged = (creator, statusOptions = {}) => ({
-    deployments: { ...valid, [FE_PRODUCTION]: [vercelReceipt({ id: 950, creator, createdAt: "2026-10-10T10:00:00Z" })] },
-    statuses: { 800: [wkStatus()], 950: [vercelStatus({ id: 9500, creator, createdAt: "2026-10-10T10:00:01Z", ...statusOptions })] },
+    registry: two,
+    deployments: { ...valid, [PLATFORM_PRODUCTION]: [platformReceipt({ id: 950, creator, createdAt: "2026-10-10T10:00:00Z" })] },
+    statuses: { 800: [wkStatus()], 950: [platformStatus({ id: 9500, creator, createdAt: "2026-10-10T10:00:01Z", ...statusOptions })] },
   });
   // posted by a branch workflow with deployments: write (github-actions[bot]), with a success status and on the branch
-  const { client } = await workersUntrusted("github-actions[bot] in the Vercel environment", forged("github-actions[bot]"), "creator-mismatch");
+  const { client } = await workersUntrusted("github-actions[bot] in the platform environment", forged("github-actions[bot]"), "creator-mismatch");
   assert.ok(!client.log.some((entry) => entry.includes("/deployments/800/")), "the older Workers receipt is never read");
   // also in the old `Production` name, and by any other login
   await workersUntrusted("old Production name", {
+    registry: two,
     deployments: { ...valid, Production: [deployment({ id: 950, creator: "github-actions[bot]", createdAt: "2026-10-10T10:00:00Z" })] },
     statuses: { 800: [wkStatus()], 950: [deploymentStatus({ creator: "github-actions[bot]" })] },
   }, "creator-mismatch");
   await workersUntrusted("a person's token", forged("someone"), "creator-mismatch");
-  // a newer Vercel deploy that is still running or failed is not a receipt either (fail closed until a newer valid one)
-  await workersUntrusted("Vercel in progress", forged("vercel[bot]", { state: "in_progress" }), "newest-status-in_progress");
+  // a newer platform deploy that is still running or failed is not a receipt either (fail closed until a newer valid one)
+  await workersUntrusted("platform in progress", forged("platform[bot]", { state: "in_progress" }), "newest-status-in_progress");
+  // the live record (.github#348) names no Vercel environment: a Deployment there is never read and stalls nothing
+  for (const [name, creator] of [[PLATFORM_PRODUCTION, "github-actions[bot]"], ["Production", "vercel[bot]"], ["Production \u2013 chipin-frontend", "vercel[bot]"]]) {
+    const live = await workersDecision({
+      deployments: { ...valid, [name]: [deployment({ id: 950, environment: name, creator, createdAt: "2026-10-10T10:00:00Z" })] },
+      statuses: { 800: [wkStatus()], 950: [deploymentStatus({ environment: name, creator })] },
+    });
+    assert.equal(live.decision.code, "closed-completed", name);
+    assert.ok(!live.client.log.some((entry) => entry.includes("/deployments/950/")), name);
+  }
   // a forged newer Deployment in the Workers environment (another creator, or another task) is the newest and stalls too
   await workersUntrusted("Workers by a person", {
     deployments: { [WORKERS_APP]: [wkDeployment({ id: 801, creator: "someone", createdAt: "2026-10-10T10:00:00Z" }), wkDeployment()] },
@@ -3317,18 +3363,22 @@ test(".github#337: Workers receipts are accepted only through verifyWorkflowRunR
   ]) await workersUntrusted(label, options, reason);
 });
 
-test(".github#337: an inactive status ends production (kind=rollback, or the record switch back to Vercel)", async () => {
-  // the newest Workers receipt marked inactive: Issues wait, even though an older Vercel receipt contains the merge
+test(".github#337: an inactive status ends production (kind=rollback)", async () => {
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
+  // the newest Workers receipt marked inactive: Issues wait (live record: Workers only; generic list: even though an
+  // older platform receipt contains the merge, there is no fallback to it)
   const inactive = {
-    deployments: { [FE_PRODUCTION]: [vercelReceipt()], [WORKERS_APP]: [wkDeployment()] },
-    statuses: { 900: [vercelStatus()], 800: [wkStatus({ id: 8001, state: "inactive", createdAt: "2026-10-12T10:00:00Z" }), wkStatus()] },
+    deployments: { [PLATFORM_PRODUCTION]: [platformReceipt()], [WORKERS_APP]: [wkDeployment()] },
+    statuses: { 900: [platformStatus()], 800: [wkStatus({ id: 8001, state: "inactive", createdAt: "2026-10-12T10:00:00Z" }), wkStatus()] },
   };
   await workersUntrusted("newest Workers receipt inactive", inactive, "newest-status-inactive");
-  // the next Vercel Promote writes a newer vercel[bot] receipt: that one counts
+  await workersUntrusted("newest Workers receipt inactive (two kinds)", { registry: two, ...inactive }, "newest-status-inactive");
+  // the next platform deploy writes a newer platform[bot] receipt: that one counts
   const { decision } = await workersDecision({
+    registry: two,
     ...inactive,
-    deployments: { ...inactive.deployments, [FE_PRODUCTION]: [vercelReceipt({ id: 901, createdAt: "2026-10-13T10:00:00Z" }), vercelReceipt()] },
-    statuses: { ...inactive.statuses, 901: [vercelStatus({ id: 9010, createdAt: "2026-10-13T10:01:00Z" })] },
+    deployments: { ...inactive.deployments, [PLATFORM_PRODUCTION]: [platformReceipt({ id: 901, createdAt: "2026-10-13T10:00:00Z" }), platformReceipt()] },
+    statuses: { ...inactive.statuses, 901: [platformStatus({ id: 9010, createdAt: "2026-10-13T10:01:00Z" })] },
   });
   assert.equal(decision.code, "closed-completed");
   assert.match(decision.detail, /production receipt deployment 901 /u);
@@ -3413,25 +3463,28 @@ test(".github#337/#334: a close at or after the first post-merge Deployment coun
   assert.equal(decision.code, "closed-completed");
 });
 
-test(".github#337/#334: Vercel first, Workers newest; Workers first, Vercel newest: the first post-merge Deployment bounds it", async () => {
-  // Vercel Promote (10-04) is the first post-merge Deployment, the Workers receipt (10-09) is the newest and is validated
-  const vercelFirst = (closedAt) => workersDecision({
+test(".github#337/#334: platform first, Workers newest; Workers first, platform newest: the first post-merge Deployment bounds it", async () => {
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
+  // a platform receipt (10-04) is the first post-merge Deployment, the Workers receipt (10-09) is the newest and is validated
+  const platformFirst = (closedAt) => workersDecision({
+    registry: two,
     nodes: [reopenNode(closedAt, "2026-10-11T10:00:00Z")],
-    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 901, createdAt: "2026-10-04T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    deployments: { [PLATFORM_PRODUCTION]: [platformReceipt({ id: 901, createdAt: "2026-10-04T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
   });
-  const counted = await vercelFirst("2026-10-05T10:00:00Z");
+  const counted = await platformFirst("2026-10-05T10:00:00Z");
   assert.equal(counted.decision.code, "scope-changed-after-implementation");
   assert.match(counted.decision.detail, /at or after the first Deployment after the merge \(2026-10-04T10:00:00Z\)/u);
   assert.ok(!counted.client.log.some((entry) => entry.includes("/deployments/901/statuses")), "the bound needs no status read");
-  const ignored = await vercelFirst("2026-10-03T10:00:00Z");
+  const ignored = await platformFirst("2026-10-03T10:00:00Z");
   assert.equal(ignored.decision.code, "closed-completed");
   assert.match(ignored.decision.detail, /production receipt deployment 800 /u);
 
-  // Workers receipt (10-09) first, a later valid Vercel Promote (10-12) is the newest receipt
+  // Workers receipt (10-09) first, a later valid platform receipt (10-12) is the newest receipt
   const workersFirst = (closedAt) => workersDecision({
+    registry: two,
     nodes: [reopenNode(closedAt, "2026-10-13T10:00:00Z")],
-    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 902, createdAt: "2026-10-12T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
-    statuses: { 800: [wkStatus()], 902: [vercelStatus({ id: 9020, createdAt: "2026-10-12T10:01:00Z" })] },
+    deployments: { [PLATFORM_PRODUCTION]: [platformReceipt({ id: 902, createdAt: "2026-10-12T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    statuses: { 800: [wkStatus()], 902: [platformStatus({ id: 9020, createdAt: "2026-10-12T10:01:00Z" })] },
   });
   const afterWorkers = await workersFirst("2026-10-10T10:00:00Z");
   assert.equal(afterWorkers.decision.code, "scope-changed-after-implementation");
@@ -3442,14 +3495,16 @@ test(".github#337/#334: Vercel first, Workers newest; Workers first, Vercel newe
 });
 
 test(".github#337/#334: several PRs: the bound is the first Deployment after the latest merge, not the first one", async () => {
-  // PR A merges 10-01, a Vercel Deployment 10-02, PR B merges 10-03, human close 10-04, the Workers receipt 10-09:
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
+  // PR A merges 10-01, a platform Deployment 10-02, PR B merges 10-03, human close 10-04, the Workers receipt 10-09:
   // the bound is 10-09 (after PR B), so the reopen is ignored
   const twoPrs = (closedAt) => workersDecision({
+    registry: two,
     nodes: [{
       ...reopenNode(closedAt, "2026-10-11T10:00:00Z"),
       closedByPullRequestsReferences: { totalCount: 2, nodes: [receiptPrNode(101), receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-03T10:00:00Z" })] },
     }],
-    deployments: { [FE_PRODUCTION]: [vercelReceipt({ id: 906, createdAt: "2026-10-02T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
+    deployments: { [PLATFORM_PRODUCTION]: [platformReceipt({ id: 906, createdAt: "2026-10-02T10:00:00Z" })], [WORKERS_APP]: [wkDeployment()] },
     ancestry: [MERGE + "..." + HEAD, MERGE_2 + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, OLD_RECEIPT_SHA + "..." + HEAD, RUN_HEAD + "..." + HEAD,
       MERGE + "..." + RECEIPT_SHA, MERGE_2 + "..." + RECEIPT_SHA],
   });
@@ -3463,12 +3518,14 @@ test(".github#337/#334: several PRs: the bound is the first Deployment after the
 });
 
 test(".github#337/#334: a forged early Deployment by another login only moves the bound earlier (fail closed)", async () => {
-  // a write user creates a Deployment in a Vercel environment (10-04) before the close (10-05): the reopen now counts
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
+  // a write user creates a Deployment in a platform environment (10-04) before the close (10-05): the reopen now counts
   for (const forged of [
-    { [FE_PRODUCTION]: [vercelReceipt({ id: 903, creator: "mallory", createdAt: "2026-10-04T10:00:00Z" })] },
+    { [PLATFORM_PRODUCTION]: [platformReceipt({ id: 903, creator: "mallory", createdAt: "2026-10-04T10:00:00Z" })] },
     { Production: [deployment({ id: 904, creator: "github-actions[bot]", sha: OLD_RECEIPT_SHA, createdAt: "2026-10-04T10:00:00Z" })] },
   ]) {
     const { client, decision } = await workersDecision({
+    registry: two,
       nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
       deployments: { [WORKERS_APP]: [wkDeployment()], ...forged },
     });
@@ -3477,23 +3534,39 @@ test(".github#337/#334: a forged early Deployment by another login only moves th
     assert.equal(closes(client).length, 0);
   }
   // the same Issue without the forgery is closed (the bound is the Workers receipt)
-  const { decision } = await workersDecision({ nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")] });
+  const { decision } = await workersDecision({ registry: two, nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")] });
   assert.equal(decision.code, "closed-completed");
+  // the live record (.github#348): only the Workers environment bounds it; a Deployment in an old Vercel name is not
+  // read, a forged one in the Workers environment still moves the bound earlier
+  const liveOld = await workersDecision({
+    nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment()], Production: [deployment({ id: 904, creator: "vercel[bot]", createdAt: "2026-10-04T10:00:00Z" })] },
+  });
+  assert.equal(liveOld.decision.code, "closed-completed");
+  const liveForged = await workersDecision({
+    nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
+    deployments: { [WORKERS_APP]: [wkDeployment(), wkDeployment({ id: 799, runId: 6990, creator: "mallory", sha: OLD_RECEIPT_SHA, createdAt: "2026-10-04T10:00:00Z" })] },
+  });
+  assert.equal(liveForged.decision.code, "scope-changed-after-implementation");
+  assert.match(liveForged.decision.detail, /at or after the first Deployment after the merge \(2026-10-04T10:00:00Z\)/u);
   // a Deployment created before the merge is no bound
   const before = await workersDecision({
+    registry: two,
     nodes: [reopenNode("2026-10-05T10:00:00Z", "2026-10-11T10:00:00Z")],
-    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: [vercelReceipt({ id: 905, creator: "mallory", createdAt: "2026-09-30T10:00:00Z" })] },
+    deployments: { [WORKERS_APP]: [wkDeployment()], [PLATFORM_PRODUCTION]: [platformReceipt({ id: 905, creator: "mallory", createdAt: "2026-09-30T10:00:00Z" })] },
   });
   assert.equal(before.decision.code, "closed-completed");
 });
 
 test(".github#337/#334: a cut-off Deployment window, a merge in between, a rename or a text edit count the reopen", async () => {
+  const two = await twoKindRegistry(); // the generic list: a platform entry next to the Workers entry
   // truncated, but the oldest Deployment read in the cut-off environment predates the merge: every Deployment after the
   // merge was read, so the bound is known (the .github#334 truncatedOldest rule) and the early close is ignored
-  const full = Array.from({ length: RECEIPT_PAGE_SIZE * RECEIPT_MAX_PAGES }, (_, n) => vercelReceipt({ id: 5000 + n, createdAt: "2026-09-01T10:00:00Z" }));
+  const full = Array.from({ length: RECEIPT_PAGE_SIZE * RECEIPT_MAX_PAGES }, (_, n) => platformReceipt({ id: 5000 + n, createdAt: "2026-09-01T10:00:00Z" }));
   const cutOld = await workersDecision({
+    registry: two,
     nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-11T10:00:00Z")],
-    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: full },
+    deployments: { [WORKERS_APP]: [wkDeployment()], [PLATFORM_PRODUCTION]: full },
   });
   assert.equal(cutOld.receipt.productionEvidence.truncated, true);
   assert.equal(cutOld.decision.code, "closed-completed");
@@ -3501,18 +3574,20 @@ test(".github#337/#334: a cut-off Deployment window, a merge in between, a renam
   // so the bound is unknown and the reopen counts
   const fullAfterMerge = full.map((entry) => ({ ...entry, created_at: "2026-10-03T10:00:00Z" }));
   const cut = await workersDecision({
+    registry: two,
     nodes: [reopenNode("2026-10-01T12:00:00Z", "2026-10-11T10:00:00Z")],
-    deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: fullAfterMerge },
+    deployments: { [WORKERS_APP]: [wkDeployment()], [PLATFORM_PRODUCTION]: fullAfterMerge },
   });
   assert.equal(cut.receipt.productionEvidence.truncated, true);
   assert.equal(cut.decision.code, "scope-changed-after-implementation");
   assert.match(cut.decision.detail, /the time the merges reached production is unknown/u);
   // the same window without the reopen still closes (newest receipt valid)
-  const cutNoReopen = await workersDecision({ deployments: { [WORKERS_APP]: [wkDeployment()], [FE_PRODUCTION]: fullAfterMerge } });
+  const cutNoReopen = await workersDecision({ registry: two, deployments: { [WORKERS_APP]: [wkDeployment()], [PLATFORM_PRODUCTION]: fullAfterMerge } });
   assert.equal(cutNoReopen.decision.code, "closed-completed");
 
   // a linked PR merged between the close and the reopen: counts (the #178 floor), no bound needed
   const twoPrs = await workersDecision({
+    registry: two,
     nodes: [{
       ...reopenNode("2026-10-02T10:00:00Z", "2026-10-05T10:00:00Z"),
       closedByPullRequestsReferences: { totalCount: 2, nodes: [receiptPrNode(101), receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-04T10:00:00Z" })] },
@@ -3526,6 +3601,7 @@ test(".github#337/#334: a cut-off Deployment window, a merge in between, a renam
 
   // a title rename after the merge counts, next to an otherwise ignored reopen
   const renamed = await workersDecision({
+    registry: two,
     nodes: [reopenNode("2026-10-02T10:00:00Z", "2026-10-03T10:00:00Z", [{ __typename: "RenamedTitleEvent", createdAt: "2026-10-04T10:00:00Z" }])],
   });
   assert.equal(renamed.decision.code, "scope-changed-after-implementation");
@@ -3535,14 +3611,14 @@ test(".github#337/#334: a cut-off Deployment window, a merge in between, a renam
 test(".github#337/#334: the list-form bound (createLatestReceiptResolver) fails closed on unreadable times", async () => {
   const deployments = [
     { id: 3, environment: WORKERS_APP, created_at: "2026-10-09T10:00:00Z" },
-    { id: 2, environment: FE_PRODUCTION, created_at: "2026-10-04T10:00:00Z" },
+    { id: 2, environment: PLATFORM_PRODUCTION, created_at: "2026-10-04T10:00:00Z" },
     { id: 1, environment: "Production", created_at: "2026-09-30T10:00:00Z" },
   ];
   const make = (options) => createLatestReceiptResolver({ deployments, validate: async () => ({ valid: false }), containsCommit: async () => true, ...options });
   assert.equal(make({}).findEarliestReceipt, undefined, "no bound without boundByFirstDeployment (the workflow-run mapping record)");
   const bound = make({ boundByFirstDeployment: true });
   assert.deepEqual(await bound.findEarliestReceipt(MERGE, "2026-10-01T10:00:00Z"),
-    { receipt: { deploymentId: 2, environment: FE_PRODUCTION, createdAt: "2026-10-04T10:00:00Z" }, complete: true, firstDeployment: true });
+    { receipt: { deploymentId: 2, environment: PLATFORM_PRODUCTION, createdAt: "2026-10-04T10:00:00Z" }, complete: true, firstDeployment: true });
   // a Deployment created in the merge second counts as after the merge
   assert.equal((await bound.findEarliestReceipt(MERGE, "2026-10-04T10:00:00Z")).receipt.deploymentId, 2);
   assert.deepEqual(await bound.findEarliestReceipt(MERGE, "2026-10-10T10:00:00Z"), { receipt: null, complete: true, firstDeployment: true });
@@ -3568,14 +3644,14 @@ test(".github#337: a per-environment record the engine cannot apply is refused b
     ...registry,
     repositories: registry.repositories.map((profile) => (profile.repository === FE ? { ...profile, productionEvidence } : profile)),
   });
-  const vercel = { environment: FE_PRODUCTION_ENVIRONMENTS, creator: "vercel[bot]" };
+  const platform = { environment: PLATFORM_ENVIRONMENTS, creator: "platform[bot]" };
   const { verifier: _v, task: _t, workflow: _w, branch: _b, job: _j, payload: _p, ...bare } = WORKERS_EVIDENCE;
   for (const [label, evidence, message] of [
-    ["github-actions[bot] without the verifier", [vercel, bare], /github-actions\[bot\] needs verifier workflow-run/u],
+    ["github-actions[bot] without the verifier", [platform, bare], /github-actions\[bot\] needs verifier workflow-run/u],
     ["github-actions[bot] without the verifier, mapping form", bare, /github-actions\[bot\] needs verifier workflow-run/u],
-    ["a name in two entries", [vercel, { ...WORKERS_EVIDENCE, environment: FE_PRODUCTION }], /more than one productionEvidence entry/u],
-    ["verifier without its keys", [vercel, { ...WORKERS_EVIDENCE, job: undefined }], /without verifier workflow-run/u],
-    ["verifier branch is not the integration branch", [vercel, { ...WORKERS_EVIDENCE, branch: "release" }], /branch release is not the integration branch master/u],
+    ["a name in two entries", [platform, { ...WORKERS_EVIDENCE, environment: PLATFORM_PRODUCTION }], /more than one productionEvidence entry/u],
+    ["verifier without its keys", [platform, { ...WORKERS_EVIDENCE, job: undefined }], /without verifier workflow-run/u],
+    ["verifier branch is not the integration branch", [platform, { ...WORKERS_EVIDENCE, branch: "release" }], /branch release is not the integration branch master/u],
     ["an empty list", [], /without productionEvidence/u],
   ]) {
     const client = workersClient();

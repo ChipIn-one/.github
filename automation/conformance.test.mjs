@@ -98,7 +98,7 @@ const receiptProfile = () => validateRegistry({
   schemaVersion: 1, standardVersion: 'v1', project: { number: 5, statuses: ['Backlog', 'Done'] },
   repositories: [{
     repository: FE, kind: 'code', visibility: 'public', owner: 'syllik', branches: { default: 'master', integration: 'master' },
-    deploymentProfile: 'production', completion: 'deployment-receipt', productionEvidence: { environment: 'Production', creator: 'vercel[bot]' },
+    deploymentProfile: 'production', completion: 'deployment-receipt', productionEvidence: { environment: 'Production', creator: 'platform[bot]' },
     protection: 'ruleset', requiredChecks: ['frontend-ci'], release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' },
   }],
 }).repositories[0];
@@ -838,9 +838,13 @@ test('audit: an untagged production state is drift unless explained; 403 evidenc
   assert.equal(unreadable.repositories[0].status, 'UNREADABLE');
 });
 
-// The frontend record before .github#337: one productionEvidence mapping, Vercel receipts only (the mapping form stays
-// supported; the live per-environment record has its own tests, ".github#337")
-const vercelOnlyFE = () => ({ ...profile(FE), productionEvidence: profile(FE).productionEvidence[0] });
+// A mapping record without verifier (a platform receipt; the frontend shape before .github#337, Vercel until 2026-12-16).
+// The mapping form stays supported; the live per-environment record (Workers only since .github#348) and the generic
+// multi-entry list have their own tests (".github#337").
+const PLATFORM_EVIDENCE = Object.freeze({ environment: Object.freeze(['Production', 'Production – app']), creator: 'platform[bot]' });
+const platformFE = () => ({ ...profile(FE), productionEvidence: PLATFORM_EVIDENCE });
+// the generic multi-entry list (.github#337): the platform entry next to the live Workers entry
+const twoKindFE = () => ({ ...profile(FE), productionEvidence: [PLATFORM_EVIDENCE, ...profile(FE).productionEvidence] });
 
 // fake client for productionState: deployments per environment (newest created first) and statuses per deployment
 const productionClient = ({ deployments, statuses, onBranch = () => true, calls = [] }) => ({
@@ -859,37 +863,37 @@ const productionClient = ({ deployments, statuses, onBranch = () => true, calls 
 const dep = (id, sha, environment, login, created_at, task = 'deploy') => ({ id, sha, environment, creator: { login }, created_at, task });
 const st = (state, login, created_at, id = 1) => [{ id, state, creator: { login }, created_at }];
 
-test('GitHubConformanceSource.productionState: release branch head; Vercel newest success status wins, in-progress newer passed over', async () => {
+test('GitHubConformanceSource.productionState: release branch head; platform newest success status wins, in-progress newer passed over', async () => {
   const P = 'Production';
-  const vercel = 'vercel[bot]';
+  const platform = 'platform[bot]';
   const S9 = '9'.repeat(40);
   const src = (deployments, statuses, onBranch) => new GitHubConformanceSource(productionClient({ deployments: { [P]: deployments }, statuses, onBranch }));
   assert.deepEqual(await src([], {}).productionState(profile(META)), { sha: 'f'.repeat(40), label: 'the head of master' }, 'semver-by-impact: release branch head');
   // newest in progress -> the older successful one; a foreign creator is ignored
-  const progress = await src([dep(10, V1, P, 'someone', '2026-11-05T11:00:00Z'), dep(9, S9, P, vercel, '2026-11-05T10:00:00Z'), dep(8, PROD, P, vercel, '2026-11-05T08:00:00Z')],
-    { 9: st('in_progress', vercel, '2026-11-05T10:01:00Z'), 8: st('success', vercel, '2026-11-05T08:05:00Z') }).productionState(vercelOnlyFE());
+  const progress = await src([dep(10, V1, P, 'someone', '2026-11-05T11:00:00Z'), dep(9, S9, P, platform, '2026-11-05T10:00:00Z'), dep(8, PROD, P, platform, '2026-11-05T08:00:00Z')],
+    { 9: st('in_progress', platform, '2026-11-05T10:01:00Z'), 8: st('success', platform, '2026-11-05T08:05:00Z') }).productionState(platformFE());
   assert.deepEqual(progress, { sha: PROD, label: 'Production deployment 8', successAt: '2026-11-05T08:05:00Z' });
-  // Vercel re-posted success on an older deployment (rollback / redeploy): the newest success status wins
-  const redeploy = await src([dep(9, S9, P, vercel, '2026-11-05T10:00:00Z'), dep(8, PROD, P, vercel, '2026-11-05T08:00:00Z')],
-    { 9: st('success', vercel, '2026-11-05T10:05:00Z'), 8: st('success', vercel, '2026-11-05T12:00:00Z') }).productionState(vercelOnlyFE());
+  // a platform re-posted success on an older deployment (rollback / redeploy): the newest success status wins
+  const redeploy = await src([dep(9, S9, P, platform, '2026-11-05T10:00:00Z'), dep(8, PROD, P, platform, '2026-11-05T08:00:00Z')],
+    { 9: st('success', platform, '2026-11-05T10:05:00Z'), 8: st('success', platform, '2026-11-05T12:00:00Z') }).productionState(platformFE());
   assert.equal(redeploy.sha, PROD);
   // the newest successful deployment off the integration branch is drift, never skipped for an older one
-  const off = await src([dep(9, S9, P, vercel, '2026-11-05T10:00:00Z'), dep(8, PROD, P, vercel, '2026-11-05T08:00:00Z')],
-    { 9: st('success', vercel, '2026-11-05T10:05:00Z'), 8: st('success', vercel, '2026-11-05T08:05:00Z') }, sha => sha !== S9).productionState(vercelOnlyFE());
+  const off = await src([dep(9, S9, P, platform, '2026-11-05T10:00:00Z'), dep(8, PROD, P, platform, '2026-11-05T08:00:00Z')],
+    { 9: st('success', platform, '2026-11-05T10:05:00Z'), 8: st('success', platform, '2026-11-05T08:05:00Z') }, sha => sha !== S9).productionState(platformFE());
   assert.deepEqual([off.sha, off.untrusted], [S9, 'not-on-integration-branch']);
   // a success status written by another creator than the evidence creator is untrusted
-  const foreign = await src([dep(9, S9, P, vercel, '2026-11-05T10:00:00Z')], { 9: st('success', 'someone', '2026-11-05T10:05:00Z') }).productionState(vercelOnlyFE());
+  const foreign = await src([dep(9, S9, P, platform, '2026-11-05T10:00:00Z')], { 9: st('success', 'someone', '2026-11-05T10:05:00Z') }).productionState(platformFE());
   assert.equal(foreign.untrusted, 'status-creator-mismatch');
-  await assert.rejects(src([dep(9, S9, P, vercel, '2026-11-05T10:00:00Z')], { 9: st('failure', vercel, '2026-11-05T10:05:00Z') }).productionState(vercelOnlyFE()), e => e.code === 'RELEASE_PRODUCTION_UNVERIFIABLE' && e.phase === 'production');
+  await assert.rejects(src([dep(9, S9, P, platform, '2026-11-05T10:00:00Z')], { 9: st('failure', platform, '2026-11-05T10:05:00Z') }).productionState(platformFE()), e => e.code === 'RELEASE_PRODUCTION_UNVERIFIABLE' && e.phase === 'production');
 });
 
 test('GitHubConformanceSource.productionState: status reads are bounded by the lookahead once a success is found', async () => {
-  const vercel = 'vercel[bot]';
+  const platform = 'platform[bot]';
   const reads = async firstSuccess => {
     const calls = [];
-    const deployments = { Production: Array.from({ length: 8 }, (_, i) => dep(100 - i, String(i).repeat(40), 'Production', vercel, `2026-11-05T1${9 - i}:00:00Z`)) };
-    const statuses = Object.fromEntries(deployments.Production.map((d, i) => [d.id, st(i >= firstSuccess ? 'success' : 'failure', vercel, d.created_at)]));
-    const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(vercelOnlyFE());
+    const deployments = { Production: Array.from({ length: 8 }, (_, i) => dep(100 - i, String(i).repeat(40), 'Production', platform, `2026-11-05T1${9 - i}:00:00Z`)) };
+    const statuses = Object.fromEntries(deployments.Production.map((d, i) => [d.id, st(i >= firstSuccess ? 'success' : 'failure', platform, d.created_at)]));
+    const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(platformFE());
     assert.equal(state.sha, String(firstSuccess).repeat(40));
     return calls.filter(path => /\/statuses/.test(path)).length;
   };
@@ -928,8 +932,8 @@ test('GitHubConformanceSource.productionState: the backend reads productionEvide
     assert.deepEqual([foreign.sha, foreign.untrusted], [PROD, 'status-creator-mismatch'], label);
   }
   // productionEvidence with a verifier is a receipt source too
-  const verified = { ...profile(FE), productionEvidence: { environment: 'Production', creator: 'vercel[bot]', verifier: 'workflow-run' } };
-  await assert.rejects(new GitHubConformanceSource(productionClient({ deployments: { Production: [dep(9, S9, 'Production', 'vercel[bot]', 'x'), dep(8, PROD, 'Production', 'vercel[bot]', 'x')] }, statuses: { 9: st('failure', 'vercel[bot]', 'x'), 8: st('success', 'vercel[bot]', 'x') } })).productionState(verified),
+  const verified = { ...profile(FE), productionEvidence: { environment: 'Production', creator: 'platform[bot]', verifier: 'workflow-run' } };
+  await assert.rejects(new GitHubConformanceSource(productionClient({ deployments: { Production: [dep(9, S9, 'Production', 'platform[bot]', 'x'), dep(8, PROD, 'Production', 'platform[bot]', 'x')] }, statuses: { 9: st('failure', 'platform[bot]', 'x'), 8: st('success', 'platform[bot]', 'x') } })).productionState(verified),
     e => e.code === 'RELEASE_PRODUCTION_UNVERIFIABLE');
   // a deploy-tag record without productionEvidence or productionSource
   await assert.rejects(new GitHubConformanceSource(productionClient({ deployments, statuses })).productionState({ ...beBase, release: profile(BE).release }),
@@ -1172,11 +1176,11 @@ const closedIssue = (number, { closedBy = 'syllik', merge = M1, base = 'master',
   number, closedAt, stateReason, closedBy,
   linkedPullRequests: [{ number: number + 1000, repository, headRepository, mergedAt, baseRefName: base, mergeCommitSha: merge }],
 });
-const inProduction = (...shas) => async () => ({ label: 'a valid Production receipt by vercel[bot]', contains: async pr => shas.includes(pr.mergeCommitSha) });
+const inProduction = (...shas) => async () => ({ label: 'a valid Production receipt by platform[bot]', contains: async pr => shas.includes(pr.mergeCommitSha) });
 const scanOf = (issues, truncated = false) => ({ since: SINCE, issues, truncated });
 
 test('CLOSED_BEFORE_PRODUCTION: a human close before the merge reached production is a note with remediation', async () => {
-  const findings = await checkClosedBeforeProduction(vercelOnlyFE(), scanOf([closedIssue(464, { merge: M2 }), closedIssue(470)]), inProduction(M1));
+  const findings = await checkClosedBeforeProduction(platformFE(), scanOf([closedIssue(464, { merge: M2 }), closedIssue(470)]), inProduction(M1));
   assert.deepEqual(findings.map(f => [f.check, f.severity]), [['CLOSED_BEFORE_PRODUCTION', 'note']]);
   assert.match(findings[0].message, /^1 Issue\(s\) closed as completed/);
   assert.match(findings[0].message, /#464 \(closed \d{4}-\d{2}-\d{2} by syllik; PR #1464 2222222 not in production\)/);
@@ -1187,7 +1191,7 @@ test('CLOSED_BEFORE_PRODUCTION: a human close before the merge reached productio
   assert.doesNotMatch(findings[0].remediation, /fresh linked PR/);
   // backend (workflow-run verifier, only the newest receipt trusted): a reopen after the merge counts (.github#334)
   assert.equal(profile(BE).productionEvidence?.verifier, 'workflow-run');
-  const workflowRun = { ...vercelOnlyFE(), productionEvidence: { ...vercelOnlyFE().productionEvidence, verifier: 'workflow-run' } };
+  const workflowRun = { ...platformFE(), productionEvidence: { ...platformFE().productionEvidence, verifier: 'workflow-run' } };
   const backend = await checkClosedBeforeProduction(workflowRun, scanOf([closedIssue(464, { merge: M2 })]), inProduction(M1));
   assert.match(backend[0].remediation, /Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository \(only the newest production receipt is trusted\), so the Issue then needs a fresh linked PR\./);
 });
@@ -1298,53 +1302,53 @@ test('GitHubConformanceSource: production containment reuses the completion rece
   const receipt = M2;
   const responses = (statusState) => async path => {
     if (path === `/repos/${FE}/commits/heads/master`) return { sha: head };
-    // the live record lists `Production` and `Production – chipin-frontend` (.github#287): each is read on its own
-    if (path.startsWith(`/repos/${FE}/deployments?environment=Production&`)) return [{ id: 7, sha: receipt, environment: 'Production', creator: { login: 'vercel[bot]' }, created_at: RECENT }];
-    if (path.startsWith(`/repos/${FE}/deployments?environment=Production%20%E2%80%93%20chipin-frontend&`)) return [];
-    if (path.startsWith(`/repos/${FE}/deployments/7/statuses`)) return [{ id: 1, state: statusState, creator: { login: 'vercel[bot]' }, created_at: RECENT }];
+    // the live record lists `Production` and `Production – app` (.github#287): each is read on its own
+    if (path.startsWith(`/repos/${FE}/deployments?environment=Production&`)) return [{ id: 7, sha: receipt, environment: 'Production', creator: { login: 'platform[bot]' }, created_at: RECENT }];
+    if (path.startsWith(`/repos/${FE}/deployments?environment=Production%20%E2%80%93%20app&`)) return [];
+    if (path.startsWith(`/repos/${FE}/deployments/7/statuses`)) return [{ id: 1, state: statusState, creator: { login: 'platform[bot]' }, created_at: RECENT }];
     const compare = /\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(path);
     if (compare) return compare[2] === head || compare[1] === M1 ? { status: 'ahead', merge_base_commit: { sha: compare[1] } } : { status: 'diverged', merge_base_commit: { sha: '0'.repeat(40) } };
     throw new Error(`unexpected ${path}`);
   };
-  const ok = await new GitHubConformanceSource({ request: responses('success') }).productionContainment(vercelOnlyFE());
+  const ok = await new GitHubConformanceSource({ request: responses('success') }).productionContainment(platformFE());
   assert.equal(await ok.contains({ mergeCommitSha: M1, mergedAt: RECENT }), true);
   assert.equal(await ok.contains({ mergeCommitSha: '3'.repeat(40), mergedAt: RECENT }), false);
-  const none = await new GitHubConformanceSource({ request: responses('failure') }).productionContainment(vercelOnlyFE());
-  await assert.rejects(none.contains({ mergeCommitSha: M1, mergedAt: RECENT }), e => /no valid Production or Production \u2013 chipin-frontend receipt/.test(e.message) && e.code === 'CLOSED_BEFORE_PRODUCTION_UNVERIFIABLE');
-  await assert.rejects(new GitHubConformanceSource({ request: async () => { throw new Error('GET x -> 403'); } }).productionContainment(vercelOnlyFE()), /403/);
+  const none = await new GitHubConformanceSource({ request: responses('failure') }).productionContainment(platformFE());
+  await assert.rejects(none.contains({ mergeCommitSha: M1, mergedAt: RECENT }), e => /no valid Production or Production \u2013 app receipt/.test(e.message) && e.code === 'CLOSED_BEFORE_PRODUCTION_UNVERIFIABLE');
+  await assert.rejects(new GitHubConformanceSource({ request: async () => { throw new Error('GET x -> 403'); } }).productionContainment(platformFE()), /403/);
 });
 
 test('#287 GitHubConformanceSource: production containment and state read every listed name and match it exactly', async () => {
-  const FE_PROD = 'Production – chipin-frontend';
-  const SITE_PROD = 'Production – chipin-site';
-  const vercel = 'vercel[bot]';
+  const FE_PROD = 'Production – app';
+  const SITE_PROD = 'Production – site';
+  const platform = 'platform[bot]';
   const S9 = '9'.repeat(40);
   const calls = [];
   // GitHub answers each name; the site's record (newest, success, SHA on the branch) and lookalikes are filtered out
   const deployments = {
-    Production: [dep(5, V1, 'Production', vercel, '2026-11-05T08:00:00Z')],
-    [FE_PROD]: [dep(11, S9, SITE_PROD, vercel, '2026-11-05T12:00:00Z'), dep(10, S9, 'Production - chipin-frontend', vercel, '2026-11-05T11:30:00Z'),
-      dep(9, S9, 'production – chipin-frontend', vercel, '2026-11-05T11:00:00Z'), dep(8, PROD, FE_PROD, vercel, '2026-11-05T10:00:00Z')],
+    Production: [dep(5, V1, 'Production', platform, '2026-11-05T08:00:00Z')],
+    [FE_PROD]: [dep(11, S9, SITE_PROD, platform, '2026-11-05T12:00:00Z'), dep(10, S9, 'Production - app', platform, '2026-11-05T11:30:00Z'),
+      dep(9, S9, 'production – app', platform, '2026-11-05T11:00:00Z'), dep(8, PROD, FE_PROD, platform, '2026-11-05T10:00:00Z')],
   };
-  const statuses = { 11: st('success', vercel, '2026-11-05T12:01:00Z'), 10: st('success', vercel, '2026-11-05T11:31:00Z'),
-    9: st('success', vercel, '2026-11-05T11:01:00Z'), 8: st('success', vercel, '2026-11-05T10:01:00Z'), 5: st('success', vercel, '2026-11-05T08:01:00Z') };
-  const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(vercelOnlyFE());
+  const statuses = { 11: st('success', platform, '2026-11-05T12:01:00Z'), 10: st('success', platform, '2026-11-05T11:31:00Z'),
+    9: st('success', platform, '2026-11-05T11:01:00Z'), 8: st('success', platform, '2026-11-05T10:01:00Z'), 5: st('success', platform, '2026-11-05T08:01:00Z') };
+  const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(platformFE());
   assert.deepEqual(state, { sha: PROD, label: `${FE_PROD} deployment 8`, successAt: '2026-11-05T10:01:00Z' });
   assert.ok(calls.includes(`/repos/${FE}/deployments?environment=Production&per_page=50&page=1`));
-  assert.ok(calls.includes(`/repos/${FE}/deployments?environment=Production%20%E2%80%93%20chipin-frontend&per_page=50&page=1`));
+  assert.ok(calls.includes(`/repos/${FE}/deployments?environment=Production%20%E2%80%93%20app&per_page=50&page=1`));
   assert.ok(!calls.some(path => /deployments\/(9|10|11)\/statuses/.test(path)), 'site and lookalike records are never read');
   // the old Production name still counts when it is the newest success
-  const old = await new GitHubConformanceSource(productionClient({ deployments: { Production: [dep(12, V1, 'Production', vercel, '2026-11-06T08:00:00Z')], [FE_PROD]: deployments[FE_PROD] },
-    statuses: { ...statuses, 12: st('success', vercel, '2026-11-06T08:01:00Z') } })).productionState(vercelOnlyFE());
+  const old = await new GitHubConformanceSource(productionClient({ deployments: { Production: [dep(12, V1, 'Production', platform, '2026-11-06T08:00:00Z')], [FE_PROD]: deployments[FE_PROD] },
+    statuses: { ...statuses, 12: st('success', platform, '2026-11-06T08:01:00Z') } })).productionState(platformFE());
   assert.deepEqual([old.sha, old.label], [V1, 'Production deployment 12']);
   // only the site's receipt: unverifiable, never the site's SHA
-  await assert.rejects(new GitHubConformanceSource(productionClient({ deployments: { [FE_PROD]: [dep(11, S9, SITE_PROD, vercel, '2026-11-05T12:00:00Z')] }, statuses })).productionState(vercelOnlyFE()),
-    e => e.code === 'RELEASE_PRODUCTION_UNVERIFIABLE' && /Production or Production – chipin-frontend deployment/.test(e.message));
+  await assert.rejects(new GitHubConformanceSource(productionClient({ deployments: { [FE_PROD]: [dep(11, S9, SITE_PROD, platform, '2026-11-05T12:00:00Z')] }, statuses })).productionState(platformFE()),
+    e => e.code === 'RELEASE_PRODUCTION_UNVERIFIABLE' && /Production or Production – app deployment/.test(e.message));
 
   // containment: a receipt under the per-project name contains the merge; the site's receipt never does
-  const contained = { [FE_PROD]: [dep(8, PROD, FE_PROD, vercel, RECENT)] };
-  const site = { [FE_PROD]: [dep(11, PROD, SITE_PROD, vercel, RECENT)], Production: [] };
-  const containsOn = deploymentsByName => new GitHubConformanceSource(productionClient({ deployments: deploymentsByName, statuses, onBranch: () => true })).productionContainment(vercelOnlyFE());
+  const contained = { [FE_PROD]: [dep(8, PROD, FE_PROD, platform, RECENT)] };
+  const site = { [FE_PROD]: [dep(11, PROD, SITE_PROD, platform, RECENT)], Production: [] };
+  const containsOn = deploymentsByName => new GitHubConformanceSource(productionClient({ deployments: deploymentsByName, statuses, onBranch: () => true })).productionContainment(platformFE());
   assert.equal(await (await containsOn(contained)).contains({ mergeCommitSha: M1, mergedAt: RECENT }), true);
   await assert.rejects((await containsOn(site)).contains({ mergeCommitSha: M1, mergedAt: RECENT }), e => e.code === 'CLOSED_BEFORE_PRODUCTION_UNVERIFIABLE');
 });
@@ -1391,43 +1395,64 @@ test('CLOSED_BEFORE_PRODUCTION: the detection is the one the completion engine u
   assert.ok(!source.includes('chipin-completion:closed-before-production'));
 });
 
-test('#337 GitHubConformanceSource: the live per-environment frontend record uses the newest receipt across both kinds', async () => {
-  const FE_PROD = 'Production – chipin-frontend';
+test('#337 GitHubConformanceSource: the generic per-environment list uses the newest receipt across both kinds', async () => {
+  const FE_PROD = 'Production – app';
   const WORKERS = 'Workers Production – chipin-app';
-  const vercel = 'vercel[bot]';
+  const platform = 'platform[bot]';
   const bot = 'github-actions[bot]';
   const S9 = '9'.repeat(40);
-  assert.ok(Array.isArray(profile(FE).productionEvidence), 'the live record has per-environment evidence');
+  const fe = twoKindFE();
   const calls = [];
   const deployments = {
-    [FE_PROD]: [dep(8, V1, FE_PROD, vercel, '2026-11-05T08:00:00Z')],
+    [FE_PROD]: [dep(8, V1, FE_PROD, platform, '2026-11-05T08:00:00Z')],
     [WORKERS]: [dep(20, PROD, WORKERS, bot, '2026-11-06T10:00:00Z', 'deploy:workers-production')],
   };
-  const statuses = { 8: st('success', vercel, '2026-11-05T08:01:00Z'), 20: st('success', bot, '2026-11-06T10:00:01Z') };
-  const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(profile(FE));
+  const statuses = { 8: st('success', platform, '2026-11-05T08:01:00Z'), 20: st('success', bot, '2026-11-06T10:00:01Z') };
+  const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(fe);
   assert.deepEqual(state, { sha: PROD, label: `${WORKERS} deployment 20`, successAt: '2026-11-06T10:00:01Z' });
   assert.ok(calls.includes(`/repos/${FE}/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1`));
-  assert.ok(!calls.some(path => /deployments\/8\/statuses/.test(path)), 'the older Vercel receipt is not read');
-  // a forged newer Deployment in the Vercel environment by github-actions[bot]: untrusted drift, never skipped
+  assert.ok(!calls.some(path => /deployments\/8\/statuses/.test(path)), 'the older platform receipt is not read');
+  // a forged newer Deployment in the platform environment by github-actions[bot]: untrusted drift, never skipped
   const forgedDeployments = { ...deployments, [FE_PROD]: [dep(30, S9, FE_PROD, bot, '2026-11-07T10:00:00Z'), ...deployments[FE_PROD]] };
   const forgedStatuses = { ...statuses, 30: st('success', bot, '2026-11-07T10:00:01Z') };
-  const forged = await new GitHubConformanceSource(productionClient({ deployments: forgedDeployments, statuses: forgedStatuses })).productionState(profile(FE));
+  const forged = await new GitHubConformanceSource(productionClient({ deployments: forgedDeployments, statuses: forgedStatuses })).productionState(fe);
   assert.deepEqual([forged.sha, forged.untrusted], [S9, 'creator-mismatch']);
   // the newest receipt not successful (inactive): unverifiable, no fallback
-  await assert.rejects(new GitHubConformanceSource(productionClient({ deployments, statuses: { ...statuses, 20: st('inactive', bot, '2026-11-06T11:00:00Z') } })).productionState(profile(FE)),
+  await assert.rejects(new GitHubConformanceSource(productionClient({ deployments, statuses: { ...statuses, 20: st('inactive', bot, '2026-11-06T11:00:00Z') } })).productionState(fe),
     e => e.code === 'RELEASE_PRODUCTION_UNVERIFIABLE' && /newest receipt only/.test(e.message));
 
   // containment: the newest receipt only, labelled with both kinds
-  const containsOn = (deploymentsByName, statusesById) => new GitHubConformanceSource(productionClient({ deployments: deploymentsByName, statuses: statusesById, onBranch: () => true })).productionContainment(profile(FE));
+  const containsOn = (deploymentsByName, statusesById) => new GitHubConformanceSource(productionClient({ deployments: deploymentsByName, statuses: statusesById, onBranch: () => true })).productionContainment(fe);
   const ok = await containsOn(deployments, statuses);
-  assert.equal(ok.label, `the latest valid receipt of Production or ${FE_PROD} by vercel[bot] or ${WORKERS} by github-actions[bot]`);
+  assert.equal(ok.label, `the latest valid receipt of Production or ${FE_PROD} by platform[bot] or ${WORKERS} by github-actions[bot]`);
   assert.equal(await ok.contains({ mergeCommitSha: M1, mergedAt: RECENT }), true);
   await assert.rejects((await containsOn(forgedDeployments, forgedStatuses)).contains({ mergeCommitSha: M1, mergedAt: RECENT }),
     e => e.code === 'CLOSED_BEFORE_PRODUCTION_UNVERIFIABLE' && /creator-mismatch/.test(e.message));
 
   // CLOSED_BEFORE_PRODUCTION: the engine bounds production time by the first Deployment after the merge (.github#334
   // kept for the list form), so a reopen that undoes an early close is not a scope change
-  const findings = await checkClosedBeforeProduction(profile(FE), scanOf([closedIssue(464, { merge: M2 })]), inProduction(M1));
+  const findings = await checkClosedBeforeProduction(fe, scanOf([closedIssue(464, { merge: M2 })]), inProduction(M1));
   assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title or body text change is\)/);
   assert.doesNotMatch(findings[0].remediation, /Reopen only if the work is really not done/);
+});
+
+test('#337/#348 GitHubConformanceSource: the live frontend record reads only the Workers app receipt', async () => {
+  const WORKERS = 'Workers Production – chipin-app';
+  const bot = 'github-actions[bot]';
+  const live = profile(FE).productionEvidence;
+  assert.ok(Array.isArray(live) && live.length === 1 && live[0].environment === WORKERS, 'the live record: the Workers app receipt only');
+  const calls = [];
+  // Deployments under the old Vercel names are never read, even a newer one
+  const deployments = {
+    Production: [dep(40, M1, 'Production', 'vercel[bot]', '2026-11-08T10:00:00Z')],
+    'Production – chipin-frontend': [dep(41, M1, 'Production – chipin-frontend', 'vercel[bot]', '2026-11-08T11:00:00Z')],
+    [WORKERS]: [dep(20, PROD, WORKERS, bot, '2026-11-06T10:00:00Z', 'deploy:workers-production')],
+  };
+  const statuses = { 20: st('success', bot, '2026-11-06T10:00:01Z'), 40: st('success', 'vercel[bot]', '2026-11-08T10:00:01Z'), 41: st('success', 'vercel[bot]', '2026-11-08T11:00:01Z') };
+  const state = await new GitHubConformanceSource(productionClient({ deployments, statuses, calls })).productionState(profile(FE));
+  assert.deepEqual(state, { sha: PROD, label: `${WORKERS} deployment 20`, successAt: '2026-11-06T10:00:01Z' });
+  assert.deepEqual(calls.filter(path => path.includes('/deployments?environment=')),
+    [`/repos/${FE}/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1`]);
+  const ok = await new GitHubConformanceSource(productionClient({ deployments, statuses, onBranch: () => true })).productionContainment(profile(FE));
+  assert.equal(ok.label, `the latest valid receipt of ${WORKERS} by github-actions[bot]`);
 });
