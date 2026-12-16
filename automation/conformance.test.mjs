@@ -248,6 +248,11 @@ test('capability-aware change filter ignores tests and docs', () => {
   assert.equal(touchesCapability('completion-action', ['workflow-registry.yaml']), true);
   assert.equal(touchesCapability('completion-action', ['automation/completion.test.mjs', 'docs/workflow/completion.md']), false);
   assert.equal(touchesCapability('completion-action', ['automation/release.mjs']), false);
+  // the scope policy imports these (#223, #350), so a change there touches both completion actions
+  for (const file of ['automation/issue-admission.mjs', 'automation/relationships.mjs']) {
+    assert.equal(touchesCapability('completion-action', [file]), true);
+    assert.equal(touchesCapability('frontend-production-completion-action', [file]), true);
+  }
   // the reusable release workflow (pin name `release`) has its own entry, not the automation/ fallback
   assert.equal(touchesCapability('release', ['automation/conformance.mjs']), false);
   for (const file of ['.github/workflows/release.yml', 'automation/release.mjs', 'automation/release-action/action.yml', 'automation/github-metadata.mjs', 'automation/registry.mjs', 'workflow-registry.yaml']) {
@@ -1186,7 +1191,7 @@ test('CLOSED_BEFORE_PRODUCTION: a human close before the merge reached productio
   assert.match(findings[0].message, /#464 \(closed \d{4}-\d{2}-\d{2} by syllik; PR #1464 2222222 not in production\)/);
   assert.doesNotMatch(findings[0].message, /#470/);
   assert.match(findings[0].remediation, /^Leave the Issue closed/);
-  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\)\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./);
+  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title change or an edit of Problem, Outcome or Acceptance is\)\. If the work is not done, edit Problem, Outcome or Acceptance or link a new branch or PR to keep it open\./);
   assert.doesNotMatch(findings[0].remediation, /a production deployment was made between the merge and this close/);
   assert.doesNotMatch(findings[0].remediation, /fresh linked PR/);
   // backend (workflow-run verifier, only the newest receipt trusted): a reopen after the merge counts (.github#334)
@@ -1432,7 +1437,7 @@ test('#337 GitHubConformanceSource: the generic per-environment list uses the ne
   // CLOSED_BEFORE_PRODUCTION: the engine bounds production time by the first Deployment after the merge (.github#334
   // kept for the list form), so a reopen that undoes an early close is not a scope change
   const findings = await checkClosedBeforeProduction(fe, scanOf([closedIssue(464, { merge: M2 })]), inProduction(M1));
-  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title or body text change is\)/);
+  assert.match(findings[0].remediation, /Reopening the Issue lets the completion engine close it after the release \(a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title change or an edit of Problem, Outcome or Acceptance is\)/);
   assert.doesNotMatch(findings[0].remediation, /Reopen only if the work is really not done/);
 });
 

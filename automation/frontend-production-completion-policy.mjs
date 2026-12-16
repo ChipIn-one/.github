@@ -1,3 +1,4 @@
+import { CONTRACT_SECTIONS, ISSUE_SECTION_HEADING } from "./issue-admission.mjs";
 import { parseDeclarations, stripDeclarationLines } from "./relationships.mjs";
 
 export const FRONTEND_REPOSITORY = "ChipIn-one/chipin-frontend";
@@ -101,18 +102,83 @@ export function normalizeCheckboxes(text) {
   return String(text ?? "").replace(/\r\n/gu, "\n").replace(CHECKBOX_PATTERN, "$1[ ]");
 }
 
-// The scope-relevant projection of a body revision: CRLF and checkbox toggles normalized (#178), and the
-// well-formed relationship declaration lines of `## Dependencies` removed (#223: intake/reconciler mirror
-// lines are relationship data, not scope). null when the projection is not well defined (ambiguous
-// Dependencies section); such a revision pair counts as a scope change.
-export function scopeProjection(text) {
+// Lines that can hide a recognized heading from a Markdown reader: a line whose content (after any `>` and list
+// markers) starts a code fence or any HTML block (
+// `<!--`, `<?`, `<!X`, `<![CDATA[`, or an open or close tag such as `<div>`, `<details>`, `<img … />`, `</span>`); a
+// `<placeholder>` inside a line cannot start a block. Also
+// heading-like lines a reader does not see as headings (a non-space, non-tab gap). Their exact CommonMark reading
+// is not copied here: one of them before the last recognized heading makes the contract ambiguous (fail closed).
+const OPAQUE_LINE =
+  /^[ \t]*(?:(?:>|[*+-]|\d{1,9}[.)])[ \t]*)*(?:`{3}|~{3}|<(?:[!?]|\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)))/u;
+const PLAIN_HEADING = /^#{2,3}[ \t]+[A-Za-z]+[ \t]*$/u;
+
+/**
+ * The scope contract of a body revision (.github#350): the text of `## Problem`, `## Outcome` and `## Acceptance`,
+ * CRLF and checkbox toggles normalized. Sections are parsed as validateBody of issue-admission.mjs parses
+ * them, line by line (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive): a section runs
+ * from its heading to the next recognized section heading, so text under any other heading inside that range
+ * (`## Scope`, `## Spec`, `## Checklist`, ...) is contract text. Blank lines at a section's start and whitespace at
+ * its end are not part of it. Everything outside the three sections (preamble, `## Dependencies`,
+ * `## References` with a `Design:` line there) is not part of the contract.
+ * Returns null (projection ambiguous) when a contract heading is missing or repeated, the three are not in the
+ * order Problem, Outcome, Acceptance, a recognized section heading follows a code fence or HTML block line
+ * (a line starting, after any `>` or list markers, with ```, ~~~ or an HTML-like `<` such as `<!--`, `<?`, `<div>`,
+ * `<img … />`, `</span>`) or has a gap
+ * other than spaces or tabs,
+ * or the text has a U+2028/U+2029 separator; callers then fail closed.
+ */
+export function contractProjection(text) {
+  const raw = String(text ?? "");
+  // LS and PS end a line for the `m` flag (validateBody) but not for a Markdown reader: ambiguous, fail closed.
+  if (/[\u2028\u2029]/u.test(raw)) return null;
+  // CRLF and a lone CR are line endings for both, so one split line is one regex line.
+  const lines = normalizeCheckboxes(raw.replace(/\r\n?/gu, "\n")).split("\n");
+  const markers = [];
+  let lastOpaque = -1;
+  for (const [index, line] of lines.entries()) {
+    if (OPAQUE_LINE.test(line)) lastOpaque = index;
+    const section = ISSUE_SECTION_HEADING.exec(line);
+    if (!section) continue;
+    // A recognized heading after a fence or HTML block opener may be quoted text to a reader while validateBody
+    // ends a section there; a heading with an unusual gap is no heading to a reader: ambiguous, fail closed.
+    if (lastOpaque >= 0 || !PLAIN_HEADING.test(line)) return null;
+    markers.push({ index, name: section[1].toLowerCase() });
+  }
+  const sections = [];
+  let previous = -1;
+  for (const name of CONTRACT_SECTIONS) {
+    const found = markers.filter((marker) => marker.name === name);
+    if (found.length !== 1 || found[0].index < previous) return null;
+    previous = found[0].index;
+    const end = markers.find((marker) => marker.index > found[0].index)?.index ?? lines.length;
+    sections.push(lines.slice(found[0].index + 1, end).join("\n").replace(/^(?:[ \t]*\n)+/u, "").trimEnd());
+  }
+  return JSON.stringify(sections);
+}
+
+// Fallback projection for a pair where the contract is ambiguous in either revision (fail closed: the pair is
+// judged by the narrower pre-#350 rule): CRLF and checkbox toggles normalized (#178) and the well-formed
+// relationship declaration lines of `## Dependencies` removed (#223). null when the Dependencies section is
+// ambiguous.
+function relationshipProjection(text) {
   return stripDeclarationLines(normalizeCheckboxes(text));
 }
 
+/**
+ * Whether two consecutive body revisions have the same scope (.github#350). Identical after checkbox
+ * normalization: same. Both contracts well defined: same exactly when the contracts are equal (text outside the
+ * three sections never counts). Otherwise (a contract heading missing, repeated or out of order, a recognized
+ * heading after a code fence or HTML block line or with an unusual gap, or a U+2028/U+2029 separator, in either revision)
+ * the contract cannot be compared and only the pre-#350 rule can make the pair the same: identical apart from
+ * well-formed declaration lines inside a single `## Dependencies` section (#223); any other byte counts.
+ */
 export function isSameScopeText(previous, next) {
   if (normalizeCheckboxes(previous) === normalizeCheckboxes(next)) return true;
-  const before = scopeProjection(previous);
-  const after = scopeProjection(next);
+  const beforeContract = contractProjection(previous);
+  const afterContract = contractProjection(next);
+  if (beforeContract !== null && afterContract !== null) return beforeContract === afterContract;
+  const before = relationshipProjection(previous);
+  const after = relationshipProjection(next);
   return before !== null && after !== null && before === after;
 }
 
@@ -138,9 +204,10 @@ function scopeHistoryUnreadable(detail) {
  * body edit history) the rule is refined:
  * - a reopen is ignored when the close it reverts happened after every PR merged before that reopen
  *   (an early manual close after the implementation merged, undone to let automation finish);
- * - a body edit counts only when the text changed beyond `- [ ]` / `- [x]` toggles and beyond adding,
- *   removing or changing well-formed relationship declaration lines inside `## Dependencies` (#223);
- *   any other byte (including whitespace and blank lines) still counts;
+ * - a body edit counts only when the contract (`## Problem`, `## Outcome`, `## Acceptance`) changed beyond
+ *   `- [ ]` / `- [x]` toggles (#350, isSameScopeText); text outside the three sections never counts. When the
+ *   contract is ambiguous in either revision, only the pre-#350 rule applies (checkbox toggles and #223
+ *   declaration lines inside `## Dependencies` ignored, any other byte counts);
  * - a title rename always counts.
  * Unreadable history fails closed.
  */

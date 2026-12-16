@@ -93,7 +93,8 @@ export function parseDeclarations(body) {
 // registry stay (they are not relationship data the automation writes). Returns
 // null when the section is ambiguous (several "## Dependencies" headings), so callers can fail closed.
 // Used by the completion scope rule (.github#223): a body revision that differs only in these lines is a
-// relationship edit (intake/reconciler mirror), not a scope change.
+// relationship edit (intake/reconciler mirror), not a scope change. Since .github#350 only the fallback for
+// bodies whose Problem/Outcome/Acceptance contract is ambiguous needs it (`isSameScopeText`).
 export function stripDeclarationLines(body, registry = loadRegistry()) {
   const lines = String(body ?? '').split(/\r?\n/);
   const section = locateSection(lines);

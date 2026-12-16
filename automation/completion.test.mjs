@@ -2790,7 +2790,7 @@ test("early close: one comment on an Issue closed before its merge reached produ
     "a valid Production or Production – app receipt by platform[bot]"));
   assert.ok(comment.body.startsWith(EARLY_CLOSE_COMMENT_MARKER + "\n"));
   assert.match(comment.body, /linked PR\(s\) #200 \(3333333\) merged into `master` are not yet in production \(a valid Production/u);
-  assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title or body text change is\. If the work is not done, edit the Issue text or link a new branch or PR to keep it open\./u);
+  assert.match(comment.body, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between; a title change or an edit of Problem, Outcome or Acceptance is\. If the work is not done, edit Problem, Outcome or Acceptance or link a new branch or PR to keep it open\./u);
   assert.doesNotMatch(comment.body, /a production deployment was made between the merge and this close/u, "mapping form: no list-form clause");
   assert.doesNotMatch(comment.body, /fresh linked PR/u);
   // the backend's workflow-run verifier trusts only the newest receipt: production time is unknown, a reopen counts (.github#334)
@@ -3447,7 +3447,7 @@ test(".github#337/#334: an early close then reopen is ignored when the close cam
   // the early close comment and the conformance remedy say so again for the list form
   const live = (await liveRegistry()).repositories.find((profile) => profile.repository === FE);
   const comment = renderEarlyCloseComment(live, { pending: [{ number: 200, mergeCommitSha: MERGE_2 }] }, "x");
-  assert.match(comment, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title or body text change is\./u);
+  assert.match(comment, /Reopen it if it should stay open until production\. The completion engine then closes it after the release: a reopen that undoes this close is not a scope change, unless another linked PR merged in between or a production deployment was made between the merge and this close \(then a reopen needs a fresh linked PR\); a title change or an edit of Problem, Outcome or Acceptance is\./u);
   assert.doesNotMatch(comment, /Reopen it only if the work is not done/u);
 });
 
@@ -3659,4 +3659,38 @@ test(".github#337: a per-environment record the engine cannot apply is refused b
       (error) => error instanceof CompletionBlocked && error.code === "PRODUCTION_EVIDENCE_UNDECLARED" && message.test(error.message), label);
     assert.ok(!client.log.some((entry) => entry.includes("/deployments")), label);
   }
+});
+
+// .github#350: every engine path judges scope by the contract sections only (shared isSameScopeText).
+const CONTRACT = "## Problem\n\nNo desktop shell.\n\n## Outcome\n\nA three-pane shell.\n\n## Acceptance\n\n- [ ] Panes render.\n\n"
+  + "## Dependencies\n\nParent: ChipIn-one/chipin-frontend#1357\n\n## References\n\nDesign: https://claude.ai/artifact/old#d1235\n";
+const DESIGN_MOVED = CONTRACT.replace("artifact/old", "artifact/new");
+const OUTCOME_CHANGED = DESIGN_MOVED.replace("A three-pane shell.", "A two-pane shell.");
+
+test("integration-merge and deployment-receipt: text outside Problem/Outcome/Acceptance is not a scope change (#350)", async () => {
+  assert.equal((await evaluateIssueForIntegrationCompletion(issue(relationshipEdit(CONTRACT, DESIGN_MOVED)), context())).action,
+    "close-completed");
+  assert.equal((await evaluateIssueForIntegrationCompletion(issue(relationshipEdit(CONTRACT, OUTCOME_CHANGED)), context())).code,
+    "scope-changed-after-implementation");
+  // a missing contract heading fails closed
+  assert.equal((await evaluateIssueForIntegrationCompletion(issue(relationshipEdit(CONTRACT.replace("## Outcome\n", ""),
+    DESIGN_MOVED.replace("## Outcome\n", ""))), context())).code, "scope-changed-after-implementation");
+
+  const receiptContext = context({ repository: FE, findReceipt: async () => null });
+  const pr = linkedPr({ repository: FE, headRepository: FE });
+  assert.equal((await evaluateIssueForDeploymentReceiptCompletion(
+    issue({ linkedPullRequests: [pr], ...relationshipEdit(CONTRACT, DESIGN_MOVED) }), receiptContext)).code, "awaiting-production");
+  assert.equal((await evaluateIssueForDeploymentReceiptCompletion(
+    issue({ linkedPullRequests: [pr], ...relationshipEdit(CONTRACT, OUTCOME_CHANGED) }), receiptContext)).code,
+  "scope-changed-after-implementation");
+});
+
+test("awaiting release: a Design-line rewrite keeps the candidate eligible, a contract edit does not (#350)", async () => {
+  const candidate = (after) => feCandidate({ lastEditedAt: "2026-10-03T10:00:00Z", scopeHistory: { ...READABLE_HISTORY, bodyRevisions: [
+    { editedAt: "2026-09-01T10:00:00Z", body: CONTRACT },
+    { editedAt: "2026-10-03T10:00:00Z", body: after },
+  ] } });
+  assert.deepEqual(await evaluateAwaitingReleaseCandidate(candidate(DESIGN_MOVED), { repository: FE }), { eligible: true });
+  assert.equal((await evaluateAwaitingReleaseCandidate(candidate(OUTCOME_CHANGED), { repository: FE })).code,
+    "scope-changed-after-implementation");
 });
