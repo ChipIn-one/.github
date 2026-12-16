@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
+  contractProjection,
   evaluateIssueForCompletion,
   isSameScopeText,
   normalizeCheckboxes,
@@ -1182,4 +1183,94 @@ test("production-merge shares the #223 projection: relationship-only revisions a
   // creating the Dependencies section changes the heading lines too -> counts (fail closed)
   assert.equal(isSameScopeText("x\n", "x\n\n## Dependencies\n\nRelates to: ChipIn-one/.github#217\n"), false);
   assert.equal(isSameScopeText("## Dependencies\n## Dependencies\n", "## Dependencies\nParent: ChipIn-one/.github#1\n## Dependencies\n"), false);
+});
+
+// .github#350: scope freshness compares only the contract sections (Problem, Outcome, Acceptance).
+const CONTRACT_BODY = "## Problem\r\n\r\nThe shell has no desktop layout.\r\n\r\n## Outcome\r\n\r\nA three-pane desktop shell.\r\n\r\n"
+  + "## Acceptance\r\n\r\n- [ ] Canvas mockup approved.\r\n- [ ] Shell renders three panes at 1280.\r\n\r\n"
+  + "## Dependencies\r\n\r\nParent: ChipIn-one/chipin-frontend#1357\r\n\r\n"
+  + "## References\r\n\r\n- Plan note.\r\nDesign: https://claude.ai/artifact/old#artboard-d1235-Home · shell/desktop-three-pane\r\n";
+const DESIGN_REWRITTEN = CONTRACT_BODY.replace("artifact/old#artboard-d1235-Home", "artifact/new#artboard-d1235-Home");
+
+test("contractProjection returns Problem, Outcome and Acceptance only, CRLF and checkboxes normalized (#350)", () => {
+  assert.equal(contractProjection(CONTRACT_BODY), JSON.stringify([
+    "The shell has no desktop layout.", "A three-pane desktop shell.",
+    "- [ ] Canvas mockup approved.\n- [ ] Shell renders three panes at 1280.",
+  ]));
+  assert.equal(contractProjection(CONTRACT_BODY.replace("- [ ] Canvas", "- [x] Canvas")), contractProjection(CONTRACT_BODY));
+  assert.equal(contractProjection(DESIGN_REWRITTEN), contractProjection(CONTRACT_BODY));
+  // same heading recognition as validateBody: `###` and any case
+  assert.equal(contractProjection(CONTRACT_BODY.replace("## Problem", "### problem")), contractProjection(CONTRACT_BODY));
+  // another `##` heading ends a section; a `###` sub-heading or a heading inside a code fence does not
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] a\n## Design\nDesign: x\n"),
+    JSON.stringify(["p", "o", "- [ ] a"]));
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n#### Detail\nmore\n## Acceptance\n- [ ] a\n```\n## not a heading\n```\n- [ ] b\n"),
+    JSON.stringify(["p", "o\n#### Detail\nmore", "- [ ] a\n```\n## not a heading\n```\n- [ ] b"]));
+  // ambiguous structure -> null
+  assert.equal(contractProjection(CONTRACT_BODY.replace("## Outcome", "## Result")), null, "missing Outcome");
+  assert.equal(contractProjection(CONTRACT_BODY + "\r\n## Acceptance\r\n\r\n- [ ] extra\r\n"), null, "duplicated Acceptance");
+  assert.equal(contractProjection("## Outcome\no\n## Problem\np\n## Acceptance\n- [ ] a\n"), null, "reordered");
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n```\n## Acceptance\n```\n## Acceptance\n- [ ] a\n"), null,
+    "a recognized heading inside a fence still counts, as in validateBody");
+  assert.equal(contractProjection(""), null);
+  assert.equal(contractProjection(undefined), null);
+});
+
+test("isSameScopeText: only contract edits count; ambiguous contracts fail closed (#350)", () => {
+  // no edit at all
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY), true);
+  // Design line rewrite in References (the chipin-frontend#1359 canvas migration)
+  assert.equal(isSameScopeText(CONTRACT_BODY, DESIGN_REWRITTEN), true);
+  // References edit, and a new References section
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("- Plan note.", "- Plan note, revised.\r\n- Run 49688914859.")), true);
+  const noReferences = CONTRACT_BODY.slice(0, CONTRACT_BODY.indexOf("## References"));
+  assert.equal(isSameScopeText(noReferences, CONTRACT_BODY), true);
+  // Dependencies edits: declaration mirror, free text, creating the section (#223 cases are now a consequence)
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("#1357\r\n", "#1357\r\nRelates to: ChipIn-one/.github#350\r\n")), true);
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("#1357\r\n", "#1357\r\nPart of the shell epic.\r\n\r\n")), true);
+  const noDependencies = CONTRACT_BODY.replace("## Dependencies\r\n\r\nParent: ChipIn-one/chipin-frontend#1357\r\n\r\n", "");
+  assert.equal(isSameScopeText(noDependencies, CONTRACT_BODY), true);
+  // preamble text above Problem is outside the contract
+  assert.equal(isSameScopeText(CONTRACT_BODY, "Imported from the plan.\r\n\r\n" + CONTRACT_BODY), true);
+  // checkbox toggle
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("- [ ] Shell", "- [X] Shell")), true);
+  // a new Acceptance item, an Outcome wording change, a Problem change, whitespace inside a section
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("1280.\r\n", "1280.\r\n- [ ] Sidebar collapses.\r\n")), false);
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("A three-pane desktop shell.", "A two-pane desktop shell.")), false);
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("no desktop layout", "no tablet layout")), false);
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("approved.\r\n", "approved.\r\n\r\n")), false);
+  // a Design line moved into Acceptance is contract text
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("1280.\r\n", "1280.\r\nDesign: https://claude.ai/artifact/new\r\n")), false);
+  // a new `##` heading inside Acceptance cuts the items after it out of the contract -> changed
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("- [ ] Shell", "## Notes\r\n- [ ] Shell")), false);
+  // missing or duplicated contract heading in either revision: a Design-line rewrite fails closed
+  const missing = CONTRACT_BODY.replace("## Problem\r\n", "");
+  assert.equal(isSameScopeText(missing, missing.replace("artifact/old", "artifact/new")), false);
+  assert.equal(isSameScopeText(CONTRACT_BODY, DESIGN_REWRITTEN.replace("## Problem\r\n", "")), false);
+  const duplicated = CONTRACT_BODY + "\r\n## Outcome\r\n\r\nSecond outcome.\r\n";
+  assert.equal(isSameScopeText(duplicated, duplicated.replace("artifact/old", "artifact/new")), false);
+  assert.equal(isSameScopeText(CONTRACT_BODY, CONTRACT_BODY.replace("## Problem", "## Outcome")), false);
+  // ...but the pre-#350 rules still apply to such bodies: checkbox toggles and #223 declaration lines
+  assert.equal(isSameScopeText(missing, missing.replace("- [ ] Shell", "- [x] Shell")), true);
+  assert.equal(isSameScopeText(missing, missing.replace("#1357\r\n", "#1357\r\nRelates to: ChipIn-one/.github#350\r\n")), true);
+});
+
+test("production-merge: a Design-line rewrite after the merge does not block, an Acceptance item does (#350)", async () => {
+  const options = {
+    repository,
+    releases: [release({ number: 20, mergedAt: "2026-10-06T10:00:00Z" })],
+    containsCommit: async () => true,
+  };
+  const edited = (after) => issue({
+    lastEditedAt: "2026-10-03T10:00:00Z",
+    linkedPullRequests: [linkedPr({ mergedAt: "2026-10-01T10:00:00Z" })],
+    scopeHistory: scopeHistory({ bodyRevisions: [
+      { editedAt: "2026-09-20T10:00:00Z", body: CONTRACT_BODY },
+      { editedAt: "2026-10-03T10:00:00Z", body: after },
+    ] }),
+  });
+  assert.equal((await evaluateIssueForCompletion(edited(DESIGN_REWRITTEN), options)).action, "close-completed");
+  const item = await evaluateIssueForCompletion(edited(DESIGN_REWRITTEN.replace("1280.\r\n", "1280.\r\n- [ ] More.\r\n")), options);
+  assert.equal(item.code, "scope-changed-after-implementation");
+  assert.match(item.detail, /text edited at 2026-10-03T10:00:00Z/u);
 });

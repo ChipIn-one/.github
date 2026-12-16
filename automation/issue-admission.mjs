@@ -33,19 +33,25 @@ export function parseAdmissionIssue(value) {
 }
 const PLACEHOLDER = /^(?:tbd|todo|n\/a|none|placeholder|coming soon|\.\.\.|-)\s*[.!]?$/i;
 
+// The recognized Issue body section headings (`##` or `###`, case-insensitive). The contract sections are
+// Problem, Outcome and Acceptance; validateBody requires them and the completion scope rule compares only them
+// (`contractProjection` in frontend-production-completion-policy.mjs, .github#350).
+export const ISSUE_SECTION_HEADING = /^#{2,3}\s+(Problem|Outcome|Acceptance|Dependencies|References)\s*$/gim;
+export const CONTRACT_SECTIONS = Object.freeze(['problem', 'outcome', 'acceptance']);
+
 export function validateBody(title, body) {
   const blockers = [];
   if (typeof title !== 'string' || title.trim().length < 8 || PLACEHOLDER.test(title.trim())) blockers.push('Durable Issue title is missing or placeholder.');
   if (typeof body !== 'string' || body.trim().length < 70) blockers.push('Durable Issue body is missing or too short.');
   const sections = {};
-  const matches = [...String(body ?? '').matchAll(/^#{2,3}\s+(Problem|Outcome|Acceptance|Dependencies|References)\s*$/gim)];
+  const matches = [...String(body ?? '').matchAll(ISSUE_SECTION_HEADING)];
   for (let i = 0; i < matches.length; i++) {
     const current = matches[i];
     const name = current[1].toLowerCase();
     if (sections[name] !== undefined) blockers.push('Repeated Issue section: ' + name + '.');
     sections[name] = String(body).slice(current.index + current[0].length, matches[i + 1]?.index ?? String(body).length).trim();
   }
-  for (const key of ['problem', 'outcome', 'acceptance']) {
+  for (const key of CONTRACT_SECTIONS) {
     if (!sections[key] || sections[key].length < 15 || PLACEHOLDER.test(sections[key])) blockers.push('Issue body needs substantive ## ' + key + '.');
   }
   if (sections.acceptance && !/^(?:\s*[-*]\s+(?:\[[ xX]\]\s*)?\S|\s*\d+[.)]\s+\S)/m.test(sections.acceptance)) {

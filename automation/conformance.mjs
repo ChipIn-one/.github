@@ -63,10 +63,11 @@ const TOUCHES = {
   'development-link-action': [/^automation\/development-link(-action\/|\.mjs$)/, ...ADMISSION_CORE],
   'pr-metadata-action': [/^automation\/pr-metadata(-action\/|[a-z.-]*\.(mjs|json)$)/, /^automation\/development-link\.mjs$/, ...ADMISSION_CORE],
   'create-milestone-action': [/^automation\/create-milestone(-action\/|\.mjs$)/, /^automation\/registry\.mjs$/, /^workflow-registry\.yaml$/],
-  'frontend-production-completion-action': [/^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/, /^automation\/github-metadata\.mjs$/],
-  // the shared completion engine reuses the frontend readers and the registry
+  // the scope policy imports the relationship parser (#223) and the Issue section headings of issue-admission.mjs (#350)
+  'frontend-production-completion-action': [/^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/, ...ADMISSION_CORE],
+  // the shared completion engine reuses the frontend readers (and so their imports) and the registry
   'completion-action': [/^automation\/completion(-action\/|\.mjs$)/, /^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/,
-    /^automation\/github-metadata\.mjs$/, /^automation\/registry\.mjs$/, /^workflow-registry\.yaml$/],
+    ...ADMISSION_CORE],
   'pr-gate': [/^\.github\/workflows\/pr-gate\.yml$/, /^automation\//, /^workflow-registry\.yaml$/],
   'issue-gate': [/^\.github\/workflows\/issue-gate\.yml$/, /^automation\//, /^workflow-registry\.yaml$/],
   // reusable release workflow (.github/workflows/release.yml, pin name `release`): the engine, its client and the registry
@@ -617,7 +618,7 @@ export async function checkClosedBeforeProduction(profile, scan, production) {
   const list = early.map(r => `#${r.number} (closed ${r.closedAt.slice(0, 10)} by ${r.closedBy}; ${r.pending.map(pr => `PR #${pr.number} ${pr.mergeCommitSha.slice(0, 7)}`).join(', ')} not in production)`);
   findings.push(finding('CLOSED_BEFORE_PRODUCTION', 'note',
     `${early.length} Issue(s) closed as completed in the last ${CLOSED_BEFORE_PRODUCTION_DAYS} days while a linked PR merged into ${profile.branches.integration} is not yet in ${outcome.label}: ${list.join('; ')}.`,
-    `Leave the Issue closed: the finding clears after the production release (Promote) that contains the merge. ${profile.productionEvidence?.verifier === 'workflow-run' ? 'Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository (only the newest production receipt is trusted), so the Issue then needs a fresh linked PR.' : `Reopening the Issue lets the completion engine close it after the release (a reopen that undoes this close is not a scope change, unless another linked PR merged in between${Array.isArray(profile.productionEvidence) ? ' or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)' : ''}; a title or body text change is). If the work is not done, edit the Issue text or link a new branch or PR to keep it open.`} Close ${profile.repository} Issues by hand only after production (docs/workflow/completion.md). When the early close comment is on, the completion engine also explains this on the Issue (.github#263; not for keyword closes).`));
+    `Leave the Issue closed: the finding clears after the production release (Promote) that contains the merge. ${profile.productionEvidence?.verifier === 'workflow-run' ? 'Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository (only the newest production receipt is trusted), so the Issue then needs a fresh linked PR.' : `Reopening the Issue lets the completion engine close it after the release (a reopen that undoes this close is not a scope change, unless another linked PR merged in between${Array.isArray(profile.productionEvidence) ? ' or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)' : ''}; a title change or an edit of Problem, Outcome or Acceptance is). If the work is not done, edit Problem, Outcome or Acceptance or link a new branch or PR to keep it open.`} Close ${profile.repository} Issues by hand only after production (docs/workflow/completion.md). When the early close comment is on, the completion engine also explains this on the Issue (.github#263; not for keyword closes).`));
   return findings;
 }
 

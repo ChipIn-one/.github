@@ -1899,7 +1899,7 @@ export function renderEarlyCloseComment(profile, row, label) {
         + (Array.isArray(profile.productionEvidence)
           ? " or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)"
           : "")
-        + "; a title or body text change is. If the work is not done, edit the Issue text or link a new branch or PR"
+        + "; a title change or an edit of Problem, Outcome or Acceptance is. If the work is not done, edit Problem, Outcome or Acceptance or link a new branch or PR"
         + " to keep it open.",
     "- Close Issues of " + profile.repository + " by hand only after production ([completion rules](" + COMPLETION_DOCS_URL + ")).",
     "",
