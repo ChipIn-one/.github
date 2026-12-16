@@ -102,31 +102,49 @@ export function normalizeCheckboxes(text) {
   return String(text ?? "").replace(/\r\n/gu, "\n").replace(CHECKBOX_PATTERN, "$1[ ]");
 }
 
+const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/u;
+
 /**
  * The scope contract of a body revision (.github#350): the text of `## Problem`, `## Outcome` and `## Acceptance`,
  * CRLF and checkbox toggles normalized. Sections are parsed exactly as validateBody of issue-admission.mjs parses
- * them (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive, code fences not special): a section runs
+ * them (shared `ISSUE_SECTION_HEADING`: `##` or `###`, case-insensitive; fences never move a section end): a section runs
  * from its heading to the next recognized section heading, so text under any other heading inside that range
  * (`## Scope`, `## Spec`, `## Checklist`, ...) is contract text. Blank lines at a section's start and whitespace at
  * its end are not part of it. Everything outside the three sections (preamble, `## Dependencies`,
  * `## References` with a `Design:` line there) is not part of the contract.
  * Returns null (projection ambiguous) when a contract heading is missing or repeated, the three are not in the
- * order Problem, Outcome, Acceptance, or any recognized section heading sits inside a code fence; callers then
- * fail closed.
+ * order Problem, Outcome, Acceptance, any recognized section heading sits inside a code fence, or the text has a
+ * U+2028/U+2029 separator; callers then fail closed.
  */
 export function contractProjection(text) {
-  // Every line terminator the `m` flag knows (CR, LS, PS) becomes LF first, so one split line is one regex line.
-  const lines = normalizeCheckboxes(String(text ?? "").replace(/\r\n?|[\u2028\u2029]/gu, "\n")).split("\n");
+  const raw = String(text ?? "");
+  // LS and PS end a line for the `m` flag (validateBody) but not for a Markdown reader: ambiguous, fail closed.
+  if (/[\u2028\u2029]/u.test(raw)) return null;
+  // CRLF and a lone CR are line endings for both, so one split line is one regex line.
+  const lines = normalizeCheckboxes(raw.replace(/\r\n?/gu, "\n")).split("\n");
   const markers = [];
-  let fenced = false;
+  // Code fences as CommonMark reads them: an opener of 3+ backticks or tildes (a backtick opener's info string has
+  // no backtick: otherwise it is inline code), closed only by the same character, at least as long, with nothing
+  // after it. Any indentation counts as a fence here, which can only make more bodies ambiguous, never fewer.
+  let fence = null;
   for (const [index, line] of lines.entries()) {
-    if (/^ {0,3}(?:```|~~~)/u.test(line)) fenced = !fenced;
+    const fenceLine = FENCE_LINE.exec(line);
+    if (fence) {
+      if (fenceLine && fenceLine[1][0] === fence.char && fenceLine[1].length >= fence.length && fenceLine[2].trim() === "") {
+        fence = null;
+      } else if (ISSUE_SECTION_HEADING.test(line)) {
+        // A recognized heading inside a code fence ends a section for validateBody but is quoted text to a
+        // reader: the contract is ambiguous, fail closed.
+        return null;
+      }
+      continue;
+    }
+    if (fenceLine && !(fenceLine[1][0] === "`" && fenceLine[2].includes("`"))) {
+      fence = { char: fenceLine[1][0], length: fenceLine[1].length };
+      continue;
+    }
     const section = ISSUE_SECTION_HEADING.exec(line);
-    if (!section) continue;
-    // A recognized heading inside a code fence ends a section for validateBody but is quoted text to a reader:
-    // the contract is ambiguous, fail closed.
-    if (fenced) return null;
-    markers.push({ index, name: section[1].toLowerCase() });
+    if (section) markers.push({ index, name: section[1].toLowerCase() });
   }
   const sections = [];
   let previous = -1;

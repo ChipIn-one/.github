@@ -1219,7 +1219,7 @@ test("contractProjection returns Problem, Outcome and Acceptance only, CRLF and 
   assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\r## References\n"),
     contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\n## References\n"), "lone CR is a line break");
   assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\u2028## References\n"),
-    JSON.stringify(["p", "o", "- [ ] x A"]), "LS is a line break");
+    null, "LS or PS makes the contract ambiguous");
   assert.equal(contractProjection(""), null);
   assert.equal(contractProjection(undefined), null);
 });
@@ -1262,6 +1262,22 @@ test("isSameScopeText: only contract edits count; ambiguous contracts fail close
   assert.equal(isSameScopeText(checklist, checklist.replace("- [ ] a", "- [x] a")), true);
   const fenced = "## Problem\np\n## Outcome\no\n## Acceptance\n```\n## Dependencies\n```\n- [ ] Avatar placeholder is grey.\n";
   assert.equal(isSameScopeText(fenced, fenced.replace("is grey.", "removed entirely.")), false, "edit after a fenced Dependencies heading");
+  // fences as CommonMark reads them (.github#352 R3): a heading inside a real fence is never a section end
+  const head = "## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] a\n";
+  const tail = "- [ ] Avatar placeholder is grey.\n## References\nr\n";
+  for (const [label, fenced] of [
+    ["``` not closed by ~~~", "```\n~~~\n## Dependencies\n```\n"],
+    ["balanced ~~~ pair inside ```", "```\n~~~\nx\n~~~\n## Dependencies\n```\n"],
+    ["````md holding a ``` pair", "````md\n```\n## Dependencies\n```\n````\n"],
+    ["```js line inside an open ``` block", "```\n```js\n## Dependencies\n```\n"],
+    ["inline ```code``` before a real fence", "```code```\n```\n## Dependencies\n```\n"],
+  ]) {
+    const body = head + fenced + tail;
+    assert.equal(contractProjection(body), null, label);
+    assert.equal(isSameScopeText(body, body.replace("is grey.", "removed entirely.")), false, label);
+  }
+  const closedFence = head + "```md\nquoted\n```\n" + tail;
+  assert.equal(isSameScopeText(closedFence, closedFence.replace("r\n", "Design: x\n")), true, "a closed fence keeps the contract");
   const loneCr = "## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\r## References\nr\n";
   assert.equal(isSameScopeText(loneCr, loneCr.replace("x A", "x B")), false, "edit before a lone CR heading");
   // missing or duplicated contract heading in either revision: a Design-line rewrite fails closed
