@@ -33,8 +33,8 @@ export function parseAdmissionIssue(value) {
 }
 const PLACEHOLDER = /^(?:tbd|todo|n\/a|none|placeholder|coming soon|\.\.\.|-)\s*[.!]?$/i;
 
-// The recognized Issue body section headings (`##` or `###`, case-insensitive; one line, not global: add `g` to scan). The contract sections are
-// Problem, Outcome and Acceptance; validateBody requires them and the completion scope rule compares only them
+// The recognized Issue body section headings (`##` or `###`, case-insensitive; one line, not global: add `g` to
+// scan). The contract sections are Problem, Outcome and Acceptance; validateBody requires them and the completion scope rule compares only them
 // (`contractProjection` in frontend-production-completion-policy.mjs, .github#350).
 export const ISSUE_SECTION_HEADING = /^#{2,3}\s+(Problem|Outcome|Acceptance|Dependencies|References)\s*$/im;
 export const CONTRACT_SECTIONS = Object.freeze(['problem', 'outcome', 'acceptance']);

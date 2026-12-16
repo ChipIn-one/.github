@@ -1213,7 +1213,13 @@ test("contractProjection returns Problem, Outcome and Acceptance only, CRLF and 
   assert.equal(contractProjection(CONTRACT_BODY + "\r\n## Acceptance\r\n\r\n- [ ] extra\r\n"), null, "duplicated Acceptance");
   assert.equal(contractProjection("## Outcome\no\n## Problem\np\n## Acceptance\n- [ ] a\n"), null, "reordered");
   assert.equal(contractProjection("## Problem\np\n## Outcome\no\n```\n## Acceptance\n```\n## Acceptance\n- [ ] a\n"), null,
-    "a recognized heading inside a fence still counts, as in validateBody");
+    "a recognized heading inside a fence makes the contract ambiguous");
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] a\n~~~\n## Dependencies\n~~~\n- [ ] b\n"), null,
+    "fenced Dependencies inside Acceptance is ambiguous");
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\r## References\n"),
+    contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\n## References\n"), "lone CR is a line break");
+  assert.equal(contractProjection("## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\u2028## References\n"),
+    JSON.stringify(["p", "o", "- [ ] x A"]), "LS is a line break");
   assert.equal(contractProjection(""), null);
   assert.equal(contractProjection(undefined), null);
 });
@@ -1254,6 +1260,10 @@ test("isSameScopeText: only contract edits count; ambiguous contracts fail close
   const checklist = "## Problem\np\n## Outcome\no\n## Acceptance\n## Checklist\n- [ ] a\n## References\nr\n";
   assert.equal(isSameScopeText(checklist, checklist.replace("- [ ] a", "- [ ] a\n- [ ] b")), false, "## Checklist under Acceptance");
   assert.equal(isSameScopeText(checklist, checklist.replace("- [ ] a", "- [x] a")), true);
+  const fenced = "## Problem\np\n## Outcome\no\n## Acceptance\n```\n## Dependencies\n```\n- [ ] Avatar placeholder is grey.\n";
+  assert.equal(isSameScopeText(fenced, fenced.replace("is grey.", "removed entirely.")), false, "edit after a fenced Dependencies heading");
+  const loneCr = "## Problem\np\n## Outcome\no\n## Acceptance\n- [ ] x A\r## References\nr\n";
+  assert.equal(isSameScopeText(loneCr, loneCr.replace("x A", "x B")), false, "edit before a lone CR heading");
   // missing or duplicated contract heading in either revision: a Design-line rewrite fails closed
   const missing = CONTRACT_BODY.replace("## Problem\r\n", "");
   assert.equal(isSameScopeText(missing, missing.replace("artifact/old", "artifact/new")), false);

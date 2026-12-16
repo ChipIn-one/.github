@@ -110,16 +110,24 @@ export function normalizeCheckboxes(text) {
  * (`## Scope`, `## Spec`, `## Checklist`, ...) is contract text. Blank lines at a section's start and whitespace at
  * its end are not part of it. Everything outside the three sections (preamble, `## Dependencies`,
  * `## References` with a `Design:` line there) is not part of the contract.
- * Returns null (projection ambiguous) when a contract heading is missing or repeated, or the three are not in
- * the order Problem, Outcome, Acceptance; callers then fail closed.
+ * Returns null (projection ambiguous) when a contract heading is missing or repeated, the three are not in the
+ * order Problem, Outcome, Acceptance, or any recognized section heading sits inside a code fence; callers then
+ * fail closed.
  */
 export function contractProjection(text) {
-  const lines = normalizeCheckboxes(text).split("\n");
+  // Every line terminator the `m` flag knows (CR, LS, PS) becomes LF first, so one split line is one regex line.
+  const lines = normalizeCheckboxes(String(text ?? "").replace(/\r\n?|[\u2028\u2029]/gu, "\n")).split("\n");
   const markers = [];
-  lines.forEach((line, index) => {
+  let fenced = false;
+  for (const [index, line] of lines.entries()) {
+    if (/^ {0,3}(?:```|~~~)/u.test(line)) fenced = !fenced;
     const section = ISSUE_SECTION_HEADING.exec(line);
-    if (section) markers.push({ index, name: section[1].toLowerCase() });
-  });
+    if (!section) continue;
+    // A recognized heading inside a code fence ends a section for validateBody but is quoted text to a reader:
+    // the contract is ambiguous, fail closed.
+    if (fenced) return null;
+    markers.push({ index, name: section[1].toLowerCase() });
+  }
   const sections = [];
   let previous = -1;
   for (const name of CONTRACT_SECTIONS) {
