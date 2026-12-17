@@ -96,7 +96,7 @@ test("qa-bug.yml keeps the issue field order and required flags", () => {
     ["Problem", "textarea", true],
     ["Устройство", "dropdown", true],
     ["Preview URL", "input", true],
-    ["Сборка (sha7)", "input", true],
+    ["Сборка (sha7)", "input", false],
     ["Насколько мешает", "dropdown", true],
     ["Скриншоты или видео", "textarea", false],
     ["Outcome", "textarea", true],
@@ -111,6 +111,8 @@ test("qa-bug.yml keeps the issue field order and required flags", () => {
   assert.doesNotMatch(JSON.stringify(qaForm), /vercel\.app/);
   const buildSha = fields.find(f => f.id === "build-sha");
   assert.match(buildSha.attributes.description, /Settings/);
+  // A sign-in or onboarding bug leaves Settings out of reach: the field is optional and says what to write.
+  assert.match(buildSha.attributes.description, /нет доступа/);
   assert.match(buildSha.attributes.placeholder, /^[0-9a-f]{7}$/);
   const ids = fields.map(f => f.id);
   assert.equal(new Set(ids).size, ids.length);
@@ -120,6 +122,11 @@ test("qa-bug.yml rendered body passes canonical admission validateBody", () => {
   const body = renderIssueFormBody(qaForm, qaAnswers);
   assert.match(body, /^### Скриншоты или видео\n\n_No response_$/m);
   assert.deepEqual(validateBody("QA: расход не сохраняется", body), []);
+});
+
+test("qa-bug.yml rendered body without a build sha still passes admission", () => {
+  const body = renderIssueFormBody(qaForm, { ...qaAnswers, "build-sha": "" });
+  assert.deepEqual(validateBody("QA: не могу войти", body), []);
 });
 
 test("qa-bug.yml rendered body with an empty Outcome is rejected", () => {

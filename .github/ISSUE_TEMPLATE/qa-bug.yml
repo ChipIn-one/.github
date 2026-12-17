@@ -54,10 +54,10 @@ body:
     id: build-sha
     attributes:
       label: Сборка (sha7)
-      description: Семь символов сборки из Settings на app-preview.chipin.one (сборка за этим адресом меняется с каждым закреплением).
+      description: Семь символов сборки из Settings на app-preview.chipin.one (сборка за этим адресом меняется с каждым закреплением). Если до Settings не добраться (ошибка при входе или онбординге), напишите «нет доступа».
       placeholder: 1a2b3c4
     validations:
-      required: true
+      required: false
   - type: dropdown
     id: impact
     attributes:
