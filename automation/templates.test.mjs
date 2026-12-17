@@ -72,7 +72,8 @@ const qaForm = parseIssueForm(await readFile(resolve(root, ".github/ISSUE_TEMPLA
 const qaAnswers = {
   problem: "1. Открыл Preview и вошёл в аккаунт.\n2. Нажал «Добавить расход» в группе «Поездка».\n3. Ввёл 100 и нажал «Сохранить».\nУвидел: расход не появился в списке.",
   device: "Android Chrome",
-  "preview-url": "https://chipin-frontend-git-master-chipin.vercel.app",
+  "preview-url": "https://app-preview.chipin.one/friends",
+  "build-sha": "1a2b3c4",
   impact: "мешает, но есть обход",
   media: "",
   outcome: "После «Сохранить» расход сразу виден в списке группы.",
@@ -95,6 +96,7 @@ test("qa-bug.yml keeps the issue field order and required flags", () => {
     ["Problem", "textarea", true],
     ["Устройство", "dropdown", true],
     ["Preview URL", "input", true],
+    ["Сборка (sha7)", "input", true],
     ["Насколько мешает", "dropdown", true],
     ["Скриншоты или видео", "textarea", false],
     ["Outcome", "textarea", true],
@@ -104,6 +106,12 @@ test("qa-bug.yml keeps the issue field order and required flags", () => {
   const acceptance = fields.find(f => f.id === "acceptance");
   assert.equal(acceptance.attributes.value, "- [ ] QA: <шаг> => <как должно быть>");
   assert.match(acceptance.attributes.description, /угловы/);
+  const previewUrl = fields.find(f => f.id === "preview-url");
+  assert.match(previewUrl.attributes.placeholder, /^https:\/\/app-preview\.chipin\.one/);
+  assert.doesNotMatch(JSON.stringify(qaForm), /vercel\.app/);
+  const buildSha = fields.find(f => f.id === "build-sha");
+  assert.match(buildSha.attributes.description, /Settings/);
+  assert.match(buildSha.attributes.placeholder, /^[0-9a-f]{7}$/);
   const ids = fields.map(f => f.id);
   assert.equal(new Set(ids).size, ids.length);
 });
@@ -120,7 +128,7 @@ test("qa-bug.yml rendered body with an empty Outcome is rejected", () => {
 });
 
 test("qa-bug.yml Problem is guarded by the form, not by admission", () => {
-  // Устройство / Preview URL / Насколько мешает render as `###` headings that
+  // Устройство / Preview URL / Сборка (sha7) / Насколько мешает render as `###` headings that
   // admission does not know, so they fall inside ## Problem and keep it
   // substantive. An empty Problem is stopped only by `required: true`.
   assert.equal(qaForm.body.find(element => element.id === "problem").validations.required, true);

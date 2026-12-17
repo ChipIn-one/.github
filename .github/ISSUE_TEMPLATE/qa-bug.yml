@@ -46,8 +46,16 @@ body:
     id: preview-url
     attributes:
       label: Preview URL
-      description: Точный адрес Preview из QA Issue, на котором вы проверяли.
-      placeholder: https://chipin-frontend-….vercel.app
+      description: Адрес страницы на app-preview.chipin.one, на которой вы проверяли.
+      placeholder: https://app-preview.chipin.one/…
+    validations:
+      required: true
+  - type: input
+    id: build-sha
+    attributes:
+      label: Сборка (sha7)
+      description: Семь символов сборки из Settings на app-preview.chipin.one (сборка за этим адресом меняется с каждым закреплением).
+      placeholder: 1a2b3c4
     validations:
       required: true
   - type: dropdown
