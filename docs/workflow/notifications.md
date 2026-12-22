@@ -35,6 +35,7 @@ Owner decision, 2026-11-25: releases and CI never share a channel.
 | `#fe-releases` | frontend release QA (handoff and results) and production release announcements | `SLACK_WEBHOOK_FE_RELEASES` |
 | `#be-releases` | reserved for backend release announcements; nothing posts there yet | none yet |
 | `#ci-releases` | the GitHub Slack app feed; no workflow writes there | none |
+| `#backend-health` | the external health check of the staging and production API: down and recovered | none in GitHub; see [Outside GitHub Actions](#outside-github-actions) |
 
 A secret name always means the same channel in every repository. A new kind of message that fits neither `#ci` nor a release channel gets a new channel, a new webhook and a new secret name.
 
@@ -49,6 +50,13 @@ A secret name always means the same channel in every repository. A new kind of m
 | `chipin-backend` | `notify-deploy-failure.yml` ([chipin-backend#312](https://github.com/ChipIn-one/chipin-backend/issues/312), in progress) | `Deploy Staging`, `Redeploy Staging` or `Deploy Production` fails or times out | `#ci` | `SLACK_WEBHOOK_CI` |
 
 There is no feed of successes. Only failures, QA handoffs and results, and production releases post.
+
+### Outside GitHub Actions
+
+One source is not a workflow: the external health check of the backend, owned by olegbal. It runs on a separate host, so it still reports when a whole server is down, and it posts to `#backend-health` only when the state changes (down, recovered).
+
+- It posts through its own Incoming Webhook of the shared Slack App (ChipIn Alerts). The URL is stored in the configuration on that host. It is not a GitHub secret and is never committed.
+- Setup and operation are described in section 7a of the backend's [INFRASTRUCTURE.md](https://github.com/ChipIn-one/chipin-backend/blob/develop/deploy/INFRASTRUCTURE.md) (private repository).
 
 ## Secrets
 
