@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { GitHubClient, readIssueProjectItems, readIssueSnapshot, readProjectSnapshot, verifyOrgSchema, verifyProjectSnapshot } from './github-metadata.mjs';
+import { GitHubClient, readIssueProjectItems, readIssueSnapshot, readProjectSchema, verifyOrgSchema, verifyProjectSnapshot } from './github-metadata.mjs';
 import { dependencyBlockers } from './relationships.mjs';
 import { getRepositoryProfile, listRepositories } from './registry.mjs';
 
@@ -173,10 +173,13 @@ export async function readAdmission({ client, config, repository, number, select
     if (!Array.isArray(rows)) throw new Error('non-array result');
     return rows;
   };
+  // The Project is read for its identity and field schema only (.github#381), never its items. The override
+  // keeps its historical name: callers may pass a full readProjectSnapshot result, whose items are ignored.
+  const readProject = () => (overrides.readProjectSnapshot ?? readProjectSchema)(client, config);
   let project, snapshot, issueItems = null;
   try { blockers.push(...await (overrides.readOrgSchema ?? readOrgSchema)(client, config)); }
   catch (error) { blockers.push('Organization schema unreadable: ' + error.message); }
-  try { project = await (overrides.readProjectSnapshot ?? readProjectSnapshot)(client, config); }
+  try { project = await readProject(); }
   catch (error) { blockers.push('Project #5 unreadable: ' + error.message); }
   try { issueItems = await readItems(); }
   catch (error) { blockers.push('Project #5 Issue-side items unreadable: ' + error.message); }
@@ -190,7 +193,7 @@ export async function readAdmission({ client, config, repository, number, select
       // Re-read every authority (Issue, Project, Issue-side items) and compare the full exact-Issue revision.
       const [latest, latestProject, latestItems] = await Promise.all([
         (overrides.readIssueSnapshot ?? readIssueSnapshot)(client, repository, number, blockerProject),
-        (overrides.readProjectSnapshot ?? readProjectSnapshot)(client, config),
+        readProject(),
         readItems(),
       ]);
       const confirmed = verifyAdmission({

@@ -144,12 +144,7 @@ export class GitHubClient {
 }
 
 
-const PROJECT_QUERY = `
-query MetadataProject($org: String!, $number: Int!, $itemsAfter: String, $fieldsAfter: String) {
-  organization(login: $org) {
-    projectV2(number: $number) {
-      id
-      fields(first: 100, after: $fieldsAfter) {
+const PROJECT_FIELDS_SELECTION = `fields(first: 100, after: $fieldsAfter) {
         totalCount
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -163,7 +158,14 @@ query MetadataProject($org: String!, $number: Int!, $itemsAfter: String, $fields
             issueField { __typename ... on IssueFieldSingleSelect { fullDatabaseId name } }
           }
         }
-      }
+      }`;
+
+const PROJECT_QUERY = `
+query MetadataProject($org: String!, $number: Int!, $itemsAfter: String, $fieldsAfter: String) {
+  organization(login: $org) {
+    projectV2(number: $number) {
+      id
+      ${PROJECT_FIELDS_SELECTION}
       items(first: 100, after: $itemsAfter) {
         totalCount
         pageInfo { hasNextPage endCursor }
@@ -176,6 +178,18 @@ query MetadataProject($org: String!, $number: Int!, $itemsAfter: String, $fields
           }
         }
       }
+    }
+  }
+}`;
+
+const PROJECT_SCHEMA_QUERY = `
+query MetadataProjectSchema($org: String!, $number: Int!, $fieldsAfter: String) {
+  organization(login: $org) {
+    projectV2(number: $number) {
+      id
+      number
+      closed
+      ${PROJECT_FIELDS_SELECTION}
     }
   }
 }`;
@@ -294,7 +308,7 @@ export function projectReadBudget({ deadlineMs = PROJECT_READ_DEADLINE_MS, now =
 
 function assertWithinBudget(budget, extraMs = 0) {
   if (budget && budget.now() + extraMs > budget.deadline) {
-    throw projectReadError("PROJECT_READ_DEADLINE", `Project items read exceeded its ${budget.deadlineMs} ms budget`);
+    throw projectReadError("PROJECT_READ_DEADLINE", `Project read exceeded its ${budget.deadlineMs} ms budget`);
   }
 }
 
@@ -416,6 +430,43 @@ async function readProjectSnapshotOnce(client, config, options) {
   };
 }
 
+/**
+ * Schema-only Project read (.github#381): `{ id, fields }`, all that verifyProjectSnapshot and the Status
+ * mutation coordinates need. It never requests Project items, so its cost does not depend on their number and
+ * an item added meanwhile cannot fail it. Membership and Status come from readIssueProjectItems.
+ * Fails closed: a missing or inaccessible Project, an unreadable identity, a Project that is closed or whose
+ * closed state is unreadable, and an empty, incomplete or inconsistent field list all throw.
+ * Options: { deadlineMs, now } of projectReadBudget.
+ */
+export async function readProjectSchema(client, config, options = {}) {
+  const budget = projectReadBudget(options);
+  const name = `Project #${config.project.number}`;
+  const fields = [];
+  let projectId = null;
+  let fieldsAfter = null;
+  for (;;) {
+    assertWithinBudget(budget);
+    const data = await client.graphql(PROJECT_SCHEMA_QUERY, { org: config.organization, number: config.project.number, fieldsAfter });
+    const project = data?.organization?.projectV2;
+    if (!project) throw new Error(`${name} is unavailable`);
+    if (!project.id || project.number !== config.project.number) throw new Error(`${name} identity is unreadable`);
+    if (projectId !== null && project.id !== projectId) throw new Error(`${name} identity changed during pagination`);
+    projectId = project.id;
+    if (project.closed !== false) throw new Error(`${name} ${project.closed === true ? "is closed" : "closed state is unreadable"}`);
+    const { totalCount, pageInfo, nodes } = project.fields ?? {};
+    if (!Number.isInteger(totalCount) || typeof pageInfo?.hasNextPage !== "boolean" || !Array.isArray(nodes)) {
+      throw new Error("Project fields pagination is unreadable");
+    }
+    fields.push(...nodes.filter(Boolean));
+    if (!pageInfo.hasNextPage) {
+      if (fields.length !== totalCount) throw new Error(`Project fields pagination is incomplete: read ${fields.length} of ${totalCount}`);
+      if (!fields.length) throw new Error("Project fields are empty");
+      return { id: projectId, fields };
+    }
+    if (!pageInfo.endCursor || pageInfo.endCursor === fieldsAfter) throw new Error("Project fields pagination cursor is missing or repeated");
+    fieldsAfter = pageInfo.endCursor;
+  }
+}
 
 function compactIssue(issue) {
   if (!issue) return null;
