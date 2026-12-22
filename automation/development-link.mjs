@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 
-import { GitHubClient, partitionIssueProjectItems, readIssueProjectItems, readProjectSnapshot } from "./github-metadata.mjs";
+import { GitHubClient, partitionIssueProjectItems, readIssueProjectItems, readProjectSchema } from "./github-metadata.mjs";
 import { readAdmission, assertFreshReceipt } from "./issue-admission.mjs";
 import { getRepositoryProfile, integrationBranch, listRepositories } from "./registry.mjs";
 
@@ -534,8 +534,8 @@ function sourceStatusSkip(status) {
  * draft, closed, cross-repository, wrong-base or re-targeted PRs and closed Issues are no-ops.
  * Membership and Status come only from the Issue's own projectItems (.github#326/#328): exactly one non-archived
  * item of the organization Project #5, else blocked. The organization items listing is not consulted: it was
- * observed to omit every item added for hours. Only a Backlog/Todo item reads the full Project
- * (readProjectSnapshot, the .github#221 phantom-page reader) for the Project identity and the mutation
+ * observed to omit every item added for hours. Only a Backlog/Todo item reads the Project
+ * schema (readProjectSchema, no items, .github#381) for the Project identity and the mutation
  * coordinates; the item must belong to that Project id. At the mutation boundary the PR/Issue eligibility and
  * then the item Status are read again; after the write the Status is read back (one retry) and the PR/Issue
  * state is read once more.
@@ -545,7 +545,7 @@ export async function setInProgressAfterLink(client, {
   issueNumber,
   pullRequestNumber,
   config,
-  readProject = readProjectSnapshot,
+  readProject = readProjectSchema,
   readIssueItems = readIssueProjectItems,
   wait = (ms) => new Promise((done) => setTimeout(done, ms)),
   readBackRetryDelayMs = 1000,
@@ -579,8 +579,8 @@ export async function setInProgressAfterLink(client, {
   const settled = sourceStatusSkip(baselineStatus);
   if (settled) return settled;
 
-  // The full Project read supplies only the Project identity and the mutation coordinates; its items
-  // listing is never a membership authority (.github#328).
+  // The schema-only Project read supplies the Project identity and the mutation coordinates; the Project
+  // items listing is never a membership authority (.github#328).
   let project;
   try { project = await readProject(client, config); }
   catch (error) { throw projectReadBlocked(projectNumber, error, "schema"); }

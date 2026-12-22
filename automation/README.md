@@ -198,8 +198,8 @@ request without separate cross-repository check-run/dispatch infrastructure.
 
 ## Project #5 items reads (#221)
 
-Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion,
-intake, admission and the metadata migration; the conformance PR scan) goes through
+Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion
+and the metadata migration; the conformance PR scan) goes through
 `readProjectItemsPage`:
 
 - GitHub intermittently answers a Project items page, first page or cursor page alike, with HTTP
@@ -212,6 +212,11 @@ intake, admission and the metadata migration; the conformance PR scan) goes thro
 - One whole read (all pages, phantom re-reads and growth re-reads) has a budget of
   `PROJECT_READ_DEADLINE_MS` = 60 s; exceeding it fails with `PROJECT_READ_DEADLINE`.
 - The completeness (`read N of totalCount`), Project identity and growth re-read checks still apply.
+
+Admission, intake and the In Progress writer do not read the items (#381): `readProjectSchema` requests
+only the Project identity, closed state and fields, so its cost does not grow with the Project. A missing,
+inaccessible or closed Project and an incomplete field list fail closed. The full-read override of
+admission and intake keeps the name `readProjectSnapshot`.
 
 ## Tests
 

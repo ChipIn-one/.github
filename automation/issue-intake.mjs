@@ -7,7 +7,7 @@ import {
   partitionIssueProjectItems,
   readIssueProjectItems,
   readIssueSnapshot,
-  readProjectSnapshot,
+  readProjectSchema,
   verifyOrgSchema,
   verifyProjectSnapshot,
 } from './github-metadata.mjs';
@@ -226,7 +226,7 @@ async function readOrganizationSchema(client, config) {
 
 export async function readGlobalContext(client, config, overrides = {}) {
   const schema = await (overrides.readOrganizationSchema || readOrganizationSchema)(client, config);
-  const project = await (overrides.readProjectSnapshot || readProjectSnapshot)(client, config);
+  const project = await (overrides.readProjectSnapshot || readProjectSchema)(client, config);
   return {
     project,
     blockers: [
@@ -537,10 +537,10 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
   if (!result.blockers.length && target) {
     result.issue = key(target.repository, target.number);
     const readIssue = overrides.readIssueSnapshot || readIssueSnapshot;
-    const readProject = overrides.readProjectSnapshot || readProjectSnapshot;
+    const readProject = overrides.readProjectSnapshot || readProjectSchema;
     const readIssueItems = overrides.readIssueProjectItems || readIssueProjectItems;
-    // Project #5 membership and Status authority (.github#328): the Issue's own projectItems. The full Project
-    // read (readProject) supplies only the Project identity, field schema and mutation coordinates.
+    // Project #5 membership and Status authority (.github#328): the Issue's own projectItems. The schema-only
+    // Project read (readProject) supplies the Project identity, field schema and mutation coordinates.
     const readIssueRows = () => readIssueItems(client, target.repository, target.number, config.project.number, config.organization);
     try {
       let snapshot = await readIssue(client, target.repository, target.number);
