@@ -2,6 +2,7 @@
 // This module never reads credential stores or extracts `gh` tokens.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { ConditionalReads } from './github-metadata.mjs';
 const exec = promisify(execFile);
 
 export class PreflightError extends Error {
@@ -18,19 +19,42 @@ function error(code, transport, capability, remedy) {
   return new PreflightError(code, { principal: transport === 'gh' ? 'existing-gh-session' : 'approved-read-credential', transport, capability, remedy });
 }
 
+// `gh api -i` prints the status line (LF), the headers (CRLF), an empty line and the body. JSON never starts
+// with "HTTP/", so output without a header block is a bare body. The headers end at the first empty line.
+function parseIncluded(stdout) {
+  const output = String(stdout ?? '');
+  if (!output.startsWith('HTTP/')) return { status: null, etag: null, text: output };
+  const end = /\r?\n\r?\n/.exec(output);
+  const head = end ? output.slice(0, end.index) : output;
+  const status = /^HTTP\/[\d.]+ (\d{3})(?!\d)/.exec(head);
+  return { status: status ? Number(status[1]) : 0, etag: /^etag:[ \t]*(.*?)[ \t\r]*$/im.exec(head)?.[1] ?? null,
+    text: end ? output.slice(end.index + end[0].length) : '' };
+}
+
+function parseObject(text) {
+  const value = JSON.parse(text);
+  if (!value || typeof value !== 'object') throw Error('invalid JSON');
+  return value;
+}
+
 // The API adapter is intentionally restricted to REST GET and GraphQL query.
 export class GhReadClient {
+  #reads = new ConditionalReads();
   constructor({ run = exec, timeoutMs = 20_000, maxBuffer = 4 * 1024 * 1024 } = {}) {
     this.run = run;
     this.timeoutMs = timeoutMs;
     this.maxBuffer = maxBuffer;
   }
-  async call(args, capability) {
+  async call(args, capability, parse = parseObject) {
     try {
-      const result = await this.run('gh', ['api', ...args], { timeout: this.timeoutMs, maxBuffer: this.maxBuffer });
-      const value = JSON.parse(result.stdout);
-      if (!value || typeof value !== 'object') throw Error('invalid JSON');
-      return value;
+      let result;
+      try { result = await this.run('gh', ['api', ...args], { timeout: this.timeoutMs, maxBuffer: this.maxBuffer }); }
+      catch (failure) {
+        // gh exits non-zero on 304, with the header block on stdout; every other failure is classified below.
+        if (parseIncluded(failure?.stdout).status !== 304) throw failure;
+        result = failure;
+      }
+      return parse(result.stdout);
     } catch (cause) {
       // Never forward stdout/stderr: gh can embed API response data and secrets.
       const status = cause?.code;
@@ -46,8 +70,21 @@ export class GhReadClient {
     if (method !== 'GET' || body !== undefined || !/^\/(repos|orgs)\/[A-Za-z0-9_.\-/]+(?:\?.*)?$/.test(path)) {
       throw error('READ_ONLY_VIOLATION', 'gh', 'REST GET', 'Mutation and unsupported API routes are forbidden.');
     }
-    try { return await this.call([path, '--method', 'GET'], path.split('?')[0]); }
-    catch (e) { if (allow404 && e.code === 'NOT_FOUND') return null; throw e; }
+    try { return await this.#get(path); }
+    catch (e) { this.#reads.drop(path); if (allow404 && e.code === 'NOT_FOUND') return null; throw e; }
+  }
+  // Every GET is sent; a repeated one carries the stored ETag, and only a 304 to it returns the stored answer.
+  async #get(path) {
+    const known = this.#reads.get(path);
+    const args = [path, '--method', 'GET', '-i', ...(known ? ['-H', `If-None-Match: ${known.etag}`] : [])];
+    return this.call(args, path.split('?')[0], stdout => {
+      const answer = parseIncluded(stdout);
+      if (known && answer.status === 304) return parseObject(known.text);
+      if (answer.status !== null && answer.status !== 200) throw Error('unexpected status');
+      const value = parseObject(answer.text);
+      this.#reads.store(path, answer.etag, answer.text);
+      return value;
+    });
   }
   async listAll(path) {
     const items = [];

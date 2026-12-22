@@ -64,13 +64,54 @@ export function verifyProjectSnapshot(config, project) {
 }
 
 
+/** Characters of REST answers one client keeps for conditional GETs; least recently used answers go first. */
+export const CONDITIONAL_READS_MAX_CHARS = 8 * 1024 * 1024;
+/**
+ * ETag -> answer text per exact path, for one client instance (.github#385). Not an answer cache: a caller
+ * sends every GET with the stored ETag and uses the text only when GitHub answers 304, which does not count
+ * against the REST limit. Text, not objects: every parse is a fresh copy, and the size is known.
+ */
+export class ConditionalReads {
+  #entries = new Map();
+  #chars = 0;
+  #maxChars;
+  constructor(maxChars = CONDITIONAL_READS_MAX_CHARS) { this.#maxChars = maxChars; }
+  // The caller holds the returned entry for its whole request, so a parallel GET cannot change or evict it.
+  get(path) {
+    const entry = this.#entries.get(path);
+    if (entry) { this.#entries.delete(path); this.#entries.set(path, entry); }
+    return entry;
+  }
+  drop(path) {
+    const entry = this.#entries.get(path);
+    if (!entry) return;
+    this.#entries.delete(path);
+    this.#chars -= entry.text.length;
+  }
+  /** Replace the entry; an answer without a valid ETag, or larger than the whole limit, only drops the old one. */
+  store(path, etag, text) {
+    this.drop(path);
+    if (typeof etag !== "string" || !/^(?:W\/)?"[\x21\x23-\x7e]*"$/.test(etag) || text.length > this.#maxChars) return;
+    this.#entries.set(path, { etag, text });
+    this.#chars += text.length;
+    for (const oldest of this.#entries.keys()) {
+      if (this.#chars <= this.#maxChars) break;
+      this.drop(oldest);
+    }
+  }
+}
+
 export class GitHubClient {
+  #reads = new ConditionalReads();
   constructor(token, fetchImpl = fetch) {
     if (!token) throw new Error("GITHUB_TOKEN is required");
     this.token = token;
     this.fetchImpl = fetchImpl;
   }
+  // A GET is always sent; a repeated one is conditional, and 304 returns a fresh copy of the stored answer.
   async request(path, { method = "GET", body, allow404 = false } = {}) {
+    const conditional = method === "GET" && !body;
+    const known = conditional ? this.#reads.get(path) : undefined;
     const response = await this.fetchImpl(`${API}${path}`, {
       method,
       headers: {
@@ -78,13 +119,24 @@ export class GitHubClient {
         Authorization: `Bearer ${this.token}`,
         "X-GitHub-Api-Version": API_VERSION,
         ...(body ? { "Content-Type": "application/json" } : {}),
+        ...(known ? { "If-None-Match": known.etag } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
     });
+    if (known && response.status === 304) return JSON.parse(known.text);
+    if (conditional && response.status !== 200) this.#reads.drop(path);
     if (allow404 && response.status === 404) return null;
     if (!response.ok) throw new Error(`${method} ${path} -> ${response.status}: ${await response.text()}`);
     if (response.status === 204) return null;
-    return response.json();
+    const etag = conditional ? response.headers?.get?.("etag") : null;
+    if (!etag) {
+      if (conditional) this.#reads.drop(path);
+      return response.json();
+    }
+    const text = await response.text();
+    const value = JSON.parse(text);
+    this.#reads.store(path, etag, text);
+    return value;
   }
   // GET a plain-text answer (e.g. a job log: 302 to a signed URL, which fetch follows); errors as in request.
   // `maxChars` caps the answer in characters (String length): a Content-Length (bytes, >= characters for UTF-8)

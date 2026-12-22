@@ -218,6 +218,17 @@ only the Project identity, closed state and fields, so its cost does not grow wi
 inaccessible or closed Project and an incomplete field list fail closed. The full-read override of
 admission and intake keeps the name `readProjectSnapshot`.
 
+## Conditional REST reads (#385)
+
+`GitHubClient.request` and `GhReadClient.request` keep the ETag and text of each GET answer, per client
+instance and exact path, in memory only. A repeated GET is still sent, with `If-None-Match`: a `304` returns a
+fresh copy of the stored answer and, by GitHub's documentation, does not count against the REST limit; a `200`
+replaces it. So the second
+admission read-back still asks GitHub about every authority, and pays only for what changed and for a `404`
+(an Issue without a parent). Writes, GraphQL, `requestText`, `404` and other errors are never stored. One client keeps at most
+`CONDITIONAL_READS_MAX_CHARS` (8 Mi characters), least recently used answers go first; a dropped answer costs
+one more full read. The local preflight reads the status and ETag from `gh api -i`; `gh` exits non-zero on `304`.
+
 ## Tests
 
 ```sh
