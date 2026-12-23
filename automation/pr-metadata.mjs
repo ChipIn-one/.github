@@ -372,6 +372,9 @@ export async function requiredShaCIGreen(client, pr) {
   return {ok: blockers.length === 0, blockers, branch, headSha: sha,
     required: checks.map(x => x.context)};
 }
+// Nothing is written once the PR is seen closed: checked on the first and last PR read and before owner and
+// reviewer writes. The PR_DRIFT check, admission and the Development linker check the state themselves.
+const assertNotClosed=pr=>{if (pr?.state==="closed") throw new Error("PR: not open");};
 export async function reconcilePR(client,policy,number,expectedSha,{admissionClient,admissionConfig,admit=preflightPr,branches=FE_BRANCHES,readAdmission:readLiveAdmission}={}) {
   if (policy?.repository!==REPO || policy.project!==PROJECT || policy.ownerPolicy?.allowIssueOwner!==true
       || !Array.isArray(policy.reviewerPolicy?.implementation) || !Array.isArray(policy.reviewerPolicy?.release))
@@ -381,7 +384,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   if (!Number.isSafeInteger(n)||n<=0) throw new Error("PR: invalid PR number");
   const url=ROOT+"/pulls/"+n;
   const pr=await client.request(url);
-  if (pr?.number!==n) throw new Error("PR: unreadable or not open");
+  if (pr?.number!==n) throw new Error("PR: unreadable");
   // Before the SHA gate: a rebased dependabot PR must not turn into a SHA failure either.
   if (isDependabotPR(pr)) {
     return {number:n,kind:"dependabot",status:"SKIPPED",headSha:pr.head?.sha??null,
@@ -389,7 +392,8 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
         "): no Task identity contract; admission, Development link, labels, owner, reviewer and Project untouched",
       taskIdentity:null,project:null,blockers:[],issueStateUnchanged:true};
   }
-  if (pr.state!=="open" || !pr.node_id || !pr.head?.sha) throw new Error("PR: unreadable or not open");
+  assertNotClosed(pr);
+  if (pr.state!=="open" || !pr.node_id || !pr.head?.sha) throw new Error("PR: unreadable");
   if (!expectedSha || pr.head.sha!==expectedSha) throw new Error("SHA: event head no longer matches PR");
   const kind=classifyPR(pr,branches);
   // Org #53 is the canonical authority; PR metadata is never an alternative
@@ -448,6 +452,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   // The PR shows in its Issue's Development section; FE GITHUB_TOKEN has no Project credential.
   const project={status:"issues-only",number:5};
   const prIssue=await client.request(ROOT+"/issues/"+n);
+  assertNotClosed(prIssue);
   const currentOwners=(prIssue.assignees??[]).map(x=>x.login);
   const issueOwners=issue?(issue.assignees??[]).map(x=>x.login):[];
   try {
@@ -460,9 +465,10 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
       if (!(await client.request(ROOT+"/issues/"+n)).assignees?.some(x=>x.login===selected)) throw new Error("OWNER_READ_BACK: missing");
     }
   } catch (e) {blockers.push(e.message);}
-  const reviewers=(await client.request(url)).requested_reviewers??[];
+  const live=await client.request(url);
+  assertNotClosed(live);
+  const reviewers=live.requested_reviewers??[],teams=live.requested_teams??[];
   try {
-    const teams=(await client.request(url)).requested_teams??[];
     const selected=chooseReviewer({manual:[...reviewers.map(x=>x.login),...teams.map(x=>x.slug)],
       approved:policy.reviewerPolicy[kind],author:pr.user?.login});
     if (selected) {
@@ -484,6 +490,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     }
   } catch(e) {blockers.push(e.message);}
   const last=await client.request(url);
+  assertNotClosed(last);
   if (last.head?.sha!==pr.head.sha) throw new Error("SHA: PR changed before receipt");
   // No Project GraphQL calls: PRs are not Project #5 items.
   if (issue) {
@@ -494,7 +501,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   return {number:n,kind,headSha:pr.head.sha,taskIdentity,project,blockers,issueStateUnchanged:true,
     ...(developmentLink?{developmentLink}:{}),...(developmentLinkNotices.length?{developmentLinkNotices}:{})};
 }
-// .github#278: bounded retry of the whole reconcilePR call, and superseded-head runs.
+// .github#278: bounded retry of the whole reconcilePR call, and runs overtaken by a newer head or a closed PR.
 // reconcilePR re-reads everything on each call and its writes are idempotent (link guarded by
 // read-back, labels/assignees/reviewers are additive and skipped once present), so a retry
 // is a fresh run. Only races and transient transport failures are retried; real blockers,
@@ -543,15 +550,19 @@ const isRateLimited=error=>{
   const message=String(error?.message??"");
   return RATE_LIMIT_TEXT.test(message) || graphqlRateLimited(message);
 };
-// A run for an older head is superseded only when the PR is open and provably has a newer valid head.
-export async function supersededHead(client,number,expectedSha) {
+// One fresh read of the PR tells whether this event run still matters. Closed or merged: nothing is
+// left to reconcile, whatever the event SHA or the current head. Superseded: the PR is open and
+// provably has a newer valid head. Anything else, a failed read included, is null: the result stands.
+export async function overtakenRun(client,number,expectedSha) {
   const n=Number(number);
-  if (!Number.isSafeInteger(n) || n<=0 || !HEX_SHA.test(expectedSha??"")) return null;
+  if (!Number.isSafeInteger(n) || n<=0) return null;
   let pr;
   try { pr=await client.request(ROOT+"/pulls/"+n); } catch { return null; }
-  const current=pr?.head?.sha;
-  if (pr?.number!==n || pr.state!=="open" || !HEX_SHA.test(current??"") || current===expectedSha) return null;
-  return {eventSha:expectedSha,currentSha:current};
+  if (pr?.number!==n) return null;
+  if (pr.state==="closed") return {outcome:"closed",merged:Boolean(pr.merged||pr.merged_at)};
+  const current=pr.head?.sha;
+  if (pr.state!=="open" || !HEX_SHA.test(expectedSha??"") || !HEX_SHA.test(current??"") || current===expectedSha) return null;
+  return {outcome:"superseded",eventSha:expectedSha,currentSha:current};
 }
 // fetch for GitHubClient in this CLI only: a per-request timeout (TimeoutError is transient) and the
 // Retry-After hint of a 429/403 response, handed to onRetryAfter in milliseconds.
@@ -573,8 +584,8 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
     log=console.log,delays=RETRY_DELAYS_MS,reconcile=reconcilePR,retryAfter=()=>null,eventName=null,now=Date.now,budgetMs=RETRY_BUDGET_MS,...options}={}) {
   const maxAttempts=delays.length+1;
   const started=now();
-  // workflow_dispatch names its SHA by hand: a wrong SHA must fail, never end as superseded.
-  const supersedable=eventName!=="workflow_dispatch";
+  // workflow_dispatch names its PR and SHA by hand: a closed PR or a wrong SHA must fail, never end as a notice.
+  const eventRun=eventName!=="workflow_dispatch";
   for (let attempt=1;;attempt++) {
     let receipt;
     retryAfter(); // drop a hint left from an earlier attempt
@@ -582,8 +593,8 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
       receipt=await reconcile(client,policy,number,expectedSha,options);
     } catch (error) {
       const hint=retryAfter();
-      const superseded=supersedable ? await supersededHead(client,number,expectedSha) : null;
-      if (superseded) return {outcome:"superseded",number:Number(number),attempts:attempt,...superseded,error};
+      const overtaken=eventRun ? await overtakenRun(client,number,expectedSha) : null;
+      if (overtaken) return {number:Number(number),attempts:attempt,...overtaken,error};
       const retryable=isRetryableError(error);
       if (!retryable || attempt>=maxAttempts)
         return {outcome:"blocked",number:Number(number),attempts:attempt,retryable,error};
@@ -597,13 +608,24 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
       continue;
     }
     if (receipt.status==="SKIPPED") return {outcome:"ok",number:receipt.number,attempts:attempt,receipt};
-    // Body/link/owner/review blockers are a returned receipt, not a race: never retried.
+    // Body/link/owner/review blockers are a returned receipt, not a race: never retried. A failed owner or
+    // review write is one of them, so a PR closed meanwhile is looked for here too.
+    if (receipt.blockers.length && eventRun) {
+      const overtaken=await overtakenRun(client,number,expectedSha);
+      if (overtaken?.outcome==="closed") return {number:receipt.number,attempts:attempt,...overtaken,receipt};
+    }
     return {outcome:receipt.blockers.length?"blocked":"ok",number:receipt.number,attempts:attempt,receipt};
   }
 }
 // Prints the result and returns the process exit code. Every human-readable line is escaped; the
 // receipt is printed only through JSON.stringify.
 export function reportOutcome(result,{log=console.log,error=console.error}={}) {
+  if (result.outcome==="closed") {
+    log("::notice title=PR metadata not needed::"+escapeCommand("PR METADATA CLOSED: PR #"+result.number+
+      " is "+(result.merged?"merged":"closed without a merge")+"; nothing is left to reconcile (this run stopped on: "+
+      (result.error?.message??result.receipt.blockers.join("; "))+")"));
+    return 0;
+  }
   if (result.outcome==="superseded") {
     log("::notice title=PR metadata superseded::"+escapeCommand("PR METADATA SUPERSEDED: PR #"+result.number+
       " event head "+result.eventSha+" is no longer the PR head; current head is "+result.currentSha+
