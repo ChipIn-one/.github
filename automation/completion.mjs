@@ -60,7 +60,7 @@ import {
   resolveScopeFreshnessFloor,
   unreconciledDeclaredBlockers,
 } from "./frontend-production-completion-policy.mjs";
-import { publicErrorText, selectReleasedOpenIssues, writeReleasedOpenList } from "./released-open-list.mjs";
+import { publicErrorText, readListRows, selectReleasedOpenIssues, writeReleasedOpenList } from "./released-open-list.mjs";
 
 export const COMPLETION_CONTRACT = "chipin-completion/v1";
 const SHA_PATTERN = /^[0-9a-f]{40}$/u;
@@ -614,7 +614,7 @@ export async function reconcileAwaitingRelease(client, results, {
  * right before the close; the close is abandoned when the Issue changed since the snapshot. `evaluate`
  * decides one candidate with `{ integrationHeadSha, containsCommit }`; an exception it throws leaves only that
  * Issue open with `unreadableCode`. The released-but-open list Issue (.github#387) is taken out before any decision.
- * `observed` (optional, filled here, never read) gets `lists` (the open list Issues) and `facts` (Issue number ->
+ * `observed` (optional, filled here, never read) gets `lists` (the open Issues with the list marker) and `facts` (Issue number ->
  * { status, subIssues, blockedBy }) for that list.
  */
 async function runOpenIssueSweep(client, profile, {
@@ -637,7 +637,8 @@ async function runOpenIssueSweep(client, profile, {
     reconcileProjectStatus ? readProjectSnapshot(client, projectConfig) : Promise.resolve(null),
   ]);
 
-  const issues = openIssues.filter((issue) => !issue.releasedOpenList);
+  // only the exact list Issue is hidden; one that merely carries the marker is evaluated like any other
+  const issues = openIssues.filter((issue) => !issue.releasedOpenList?.titled);
   observed.lists.push(...openIssues.map((issue) => issue.releasedOpenList).filter(Boolean));
   for (const item of project?.items ?? []) {
     if (item?.repository === repository) observed.facts.set(item.number, { status: item.status ?? null });
@@ -2059,17 +2060,17 @@ export async function reconcileEarlyCloseComments(client, profile, {
 
 /**
  * Keep the released-but-open list (.github#387) after the closing pass, from its results and reads (`observed`).
- * Unverifiable production evidence (no valid receipt, an untrusted latest one) or a temporary refusal of an Issue that
- * could belong on the list (TEMPORARY_REFUSALS) leaves the list as it is (`skipped`);
- * any other error is `failed`, which makes the CLI exit 1. Never throws, so the receipt of the closes is always kept.
+ * An Issue that could not be judged in this run only keeps its own row (`unjudged`, selectReleasedOpenIssues). A failed
+ * read of sub-issues or of the list, a refused or a failed write is `failed`, which makes the CLI exit 1. Never throws, so
+ * the receipt of the closes is always kept.
  */
 export async function reconcileReleasedOpenList(client, { repository, results, observed, production }) {
-  const receipt = { enabled: true, action: null, issue: null, listed: [], skipped: null, failed: null };
+  const receipt = { enabled: true, action: null, issue: null, listed: [], unjudged: [], failed: null };
   let evidence = null;
   const isInProduction = async (mergeCommitSha) => {
-    evidence ??= await production();
+    evidence ??= production();
     try {
-      return await evidence.contains({ mergeCommitSha });
+      return await (await evidence).contains({ mergeCommitSha });
     } catch (error) {
       // a merge commit GitHub no longer has or cannot compare (history rewritten) is in no release
       if (isNotFound(error)) return false;
@@ -2077,18 +2078,15 @@ export async function reconcileReleasedOpenList(client, { repository, results, o
     }
   };
   try {
-    const { rows, unsettled } = await selectReleasedOpenIssues(client, {
-      repository, results, facts: observed.facts, isInProduction,
+    const existing = readListRows(observed.lists.find((list) => list.titled)?.body);
+    const { rows, unjudged } = await selectReleasedOpenIssues(client, {
+      repository, results, facts: observed.facts, existing, isInProduction,
     });
-    if (unsettled > 0) {
-      receipt.skipped = unsettled + " Issue(s) could not be judged in this run; the list is left as it is";
-      return receipt;
-    }
+    receipt.unjudged = unjudged;
     receipt.listed = rows.map((row) => row.number);
     Object.assign(receipt, await writeReleasedOpenList(client, { repository, rows, openLists: observed.lists }));
   } catch (error) {
-    if (error?.code === EVIDENCE_UNVERIFIABLE) receipt.skipped = "production evidence cannot be verified: " + publicErrorText(error);
-    else receipt.failed = publicErrorText(error);
+    receipt.failed = publicErrorText(error);
   }
   return receipt;
 }
@@ -2248,9 +2246,9 @@ function formatEarlyCloseComments(block) {
 // Numbers only: this summary is public, the list Issue is not.
 function formatReleasedOpenList(block) {
   const outcome = block.failed ? "failed: " + block.failed
-    : block.skipped ? "not checked, " + block.skipped
-      : block.action + (block.issue ? " (Issue #" + block.issue + ")" : "") + ", " + block.listed.length + " Issue(s) listed";
-  return "- Released but still open list: " + outcome;
+    : block.action + (block.issue ? " (Issue #" + block.issue + ")" : "") + ", " + block.listed.length + " Issue(s) listed";
+  return "- Released but still open list: " + outcome
+    + (block.unjudged.length > 0 ? "; " + block.unjudged.length + " Issue(s) could not be judged in this run, their rows are unchanged" : "");
 }
 
 // GitHub Actions annotation for a skipped run, so the green no-op is visible on the run page (null otherwise)

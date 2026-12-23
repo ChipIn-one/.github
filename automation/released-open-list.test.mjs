@@ -5,7 +5,7 @@ import test from "node:test";
 import { completionFailures, completionOptionsFromEnv, formatCompletionSummary, runCompletion } from "./completion.mjs";
 import { loadRegistry } from "./registry.mjs";
 import {
-  RELEASED_OPEN_LIST_LABEL, RELEASED_OPEN_LIST_MARKER, TEMPORARY_REFUSALS, inertTitle, publicErrorText,
+  RELEASED_OPEN_LIST_LABEL, RELEASED_OPEN_LIST_MARKER, RELEASED_OPEN_LIST_TITLE, TEMPORARY_REFUSALS, inertTitle, publicErrorText,
   renderReleasedOpenList, selectReleasedOpenIssues,
 } from "./released-open-list.mjs";
 
@@ -35,13 +35,13 @@ const sub = (number, state = "open", stateReason = null) => ({
 });
 
 /**
- * Fake frontend. `issues`: { number: { title, state, prs, subs, status, body, labels, viewer } }. Every write is applied
+ * Fake frontend. `issues`: { number: { title, state, prs, subs, blockers, status, type, body, labels, viewer } }. Every write is applied
  * to it, so a second run sees the result of the first.
  */
 function frontend(issues, { deployments = true, failWrite = () => false, failRead = () => false } = {}) {
   const log = [];
   const all = new Map(Object.entries(issues).map(([number, issue]) => [Number(number), {
-    state: "open", title: "Issue title", prs: [], subs: [], labels: [], body: "", viewer: true, ...issue,
+    state: "open", title: "Issue title", prs: [], subs: [], blockers: [], labels: [], body: "", viewer: true, ...issue,
   }]));
   const linked = (issue) => ({ totalCount: issue.prs.length, nodes: issue.prs });
   const node = ([number, issue]) => ({
@@ -87,12 +87,22 @@ function frontend(issues, { deployments = true, failWrite = () => false, failRea
           alias, { issue: { closedByPullRequestsReferences: linked(all.get(Number(number))) } },
         ]));
       }
+      if (name === "query CompletionReleasedOpenListIdentity") {
+        const issue = all.get(variables.number);
+        return { repository: { issue: {
+          ...node([variables.number, issue]), issueType: issue.type ? { name: issue.type } : null, projectItems: { totalCount: issue.status ? 1 : 0 },
+        } } };
+      }
       if (name === "query CompletionClosedReleasedOpenLists") {
         return { repository: { issues: { nodes: inState("closed").filter(([, issue]) => issue.labels.includes(variables.label)).map(node) } } };
       }
       throw new Error("unexpected GraphQL: " + name);
     },
-    listAll: async (path) => (failRead(path) ? Promise.reject(new Error("GET " + path + " -> 502: x")) : path.endsWith("/sub_issues") ? all.get(Number(/\/issues\/(\d+)\//u.exec(path)[1])).subs : []),
+    listAll: async (path) => {
+      if (failRead(path)) throw new Error("GET " + path + " -> 502: x");
+      const issue = all.get(Number(/\/issues\/(\d+)\//u.exec(path)[1]));
+      return path.endsWith("/sub_issues") ? issue.subs : issue.blockers;
+    },
     request: async (path, { method = "GET", body } = {}) => {
       log.push(method + " " + path);
       if (method !== "GET" && failWrite(method)) throw new Error(method + " " + path + " -> 502: {\"message\":\"private answer\"}\nmore");
@@ -107,7 +117,7 @@ function frontend(issues, { deployments = true, failWrite = () => false, failRea
         return { status: contained ? "ahead" : "diverged", merge_base_commit: { sha: compare[1] } };
       }
       if (method === "POST" && path.endsWith("/issues")) {
-        all.set(LIST, { state: "open", prs: [], subs: [], viewer: true, ...body });
+        all.set(LIST, { state: "open", prs: [], subs: [], blockers: [], viewer: true, ...body });
         return { number: LIST };
       }
       const issue = all.get(Number(/\/issues\/(\d+)$/u.exec(path)?.[1]));
@@ -123,7 +133,9 @@ function frontend(issues, { deployments = true, failWrite = () => false, failRea
 
 const run = (client) => runCompletion(client, { repository: FE, registry, releasedOpenList: true });
 const PATCH_LIST = "PATCH /repos/" + FE + "/issues/" + LIST;
-const oldList = (overrides = {}) => ({ title: "list", body: RELEASED_OPEN_LIST_MARKER + "\nold", labels: [RELEASED_OPEN_LIST_LABEL], ...overrides });
+const ROW = (number) => "- **[Issue " + number + "](https://redirect.github.com/x)** `old title`\n  - Why it is open: old reason.\n  - Next step: old step.";
+const listWith = (...numbers) => oldList({ body: RELEASED_OPEN_LIST_MARKER + "\nold\n\n" + numbers.map(ROW).join("\n") + "\n" });
+const oldList = (overrides = {}) => ({ title: RELEASED_OPEN_LIST_TITLE, body: RELEASED_OPEN_LIST_MARKER + "\nold", labels: [RELEASED_OPEN_LIST_LABEL], ...overrides });
 
 test("listed: own linked PR released, Status Awaiting release, or a sub-issue's linked PR released", async () => {
   const client = frontend({
@@ -137,7 +149,7 @@ test("listed: own linked PR released, Status Awaiting release, or a sub-issue's 
     12: { state: "closed", prs: [pr(112)] },
   });
   const receipt = await run(client);
-  assert.deepEqual(receipt.releasedOpenList, { enabled: true, action: "created", issue: LIST, listed: [1, 2, 3, 6], skipped: null, failed: null });
+  assert.deepEqual(receipt.releasedOpenList, { enabled: true, action: "created", issue: LIST, listed: [1, 2, 3, 6], unjudged: [], failed: null });
   assert.equal(client.log.filter((entry) => entry === "query CompletionSubIssuePullRequests").length, 1, "one read for all sub-issues");
   assert.deepEqual(client.writes(), ["POST /repos/" + FE + "/issues"], "nothing is closed or moved");
   const { body, labels } = client.all.get(LIST);
@@ -189,11 +201,11 @@ test("an empty list closes the Issue once; a later row reopens the same Issue", 
   assert.deepEqual(client.writes(), [PATCH_LIST]);
 });
 
-test("only an Issue by the token's account with the marker as its first line is the list; two of them fail", async () => {
+test("only an Issue by the token's account with the marker as its first line and the exact title is the list; two of them fail", async () => {
   const client = frontend({
     1: { status: "Awaiting release" },
-    2: { body: RELEASED_OPEN_LIST_MARKER, viewer: false },
-    3: { body: "quoted:\n" + RELEASED_OPEN_LIST_MARKER },
+    2: { title: RELEASED_OPEN_LIST_TITLE, body: RELEASED_OPEN_LIST_MARKER, viewer: false },
+    3: { title: RELEASED_OPEN_LIST_TITLE, body: "quoted:\n" + RELEASED_OPEN_LIST_MARKER },
   });
   const receipt = await run(client);
   assert.deepEqual(receipt.results.map((result) => result.issue.number), [1, 2, 3], "ordinary Issues stay in the sweep");
@@ -224,47 +236,98 @@ test("a failed list write keeps the closes, makes the run red and does not print
   assert.deepEqual(completionFailures(await run(frontend({ 2: { status: "Awaiting release" } }))), []);
 });
 
-test("without a valid receipt the list is left as it is and the run stays green", async () => {
-  const client = frontend({ 1: { prs: [pr(101)], subs: [sub(2)] }, 2: {}, [LIST]: oldList() }, { deployments: false });
+test("without a valid receipt PR evidence is not judged: existing rows stay, a Status row is still written, the run is green", async () => {
+  const client = frontend({ 1: { prs: [pr(101)], subs: [sub(4)] }, 2: { prs: [pr(102)], subs: [sub(4)] }, 3: { title: "by status", status: "Awaiting release" }, 4: {}, [LIST]: listWith(1) }, { deployments: false });
   const receipt = await run(client);
-  assert.match(receipt.releasedOpenList.skipped, /no valid Production receipt/u);
-  assert.deepEqual(client.writes(), []);
+  assert.deepEqual([receipt.releasedOpenList.listed, receipt.releasedOpenList.unjudged], [[1, 3], [1, 2]]);
+  assert.ok(client.all.get(LIST).body.includes(ROW(1)));
   assert.deepEqual(completionFailures(receipt), []);
 });
 
-test("a temporary refusal of an Issue that could belong keeps the list unchanged, without a red run", async () => {
-  const cases = {
-    "sub-issues unreadable, Status Awaiting release": [{ status: "Awaiting release" }, "/issues/1/sub_issues"],
-    "sub-issues unreadable, nothing else known": [{ title: "new title" }, "/issues/1/sub_issues"],
-    "compare unreadable": [{ prs: [pr(101)] }, "/compare/" + RELEASED + "..." + HEAD],
-  };
-  for (const [label, [issue, broken]] of Object.entries(cases)) {
-    // Issue 2 is a new row of its own: it also waits for the next run
-    const client = frontend({ 1: issue, 2: { status: "Awaiting release" }, [LIST]: oldList() }, { failRead: (path) => path.endsWith(broken) });
+test("a sub-issue or blocker closed later in the same run is not reported as open", async () => {
+  for (const relation of ["subs", "blockers"]) {
+    const client = frontend({ 1: { title: "first", prs: [pr(101)], [relation]: [sub(11)] }, 11: { prs: [pr(111)] } });
     const receipt = await run(client);
-    assert.ok(TEMPORARY_REFUSALS.includes(receipt.results[0].decision.code), label);
-    assert.equal(receipt.releasedOpenList.skipped, "1 Issue(s) could not be judged in this run; the list is left as it is", label);
-    assert.deepEqual(client.writes(), [], label);
-    assert.deepEqual(completionFailures(receipt), [], label);
+    assert.deepEqual(receipt.results.map((result) => result.decision.code),
+      [relation === "subs" ? "required-sub-issue-incomplete" : "blocked-by-open-issue", "closed-completed"]);
+    assert.deepEqual([receipt.releasedOpenList.action, receipt.releasedOpenList.unjudged], ["none", []], relation);
+
+    // another one is still open: the row names only that one
+    const partly = frontend({ 1: { prs: [pr(101)], [relation]: [sub(11), sub(12)] }, 11: { prs: [pr(111)] }, 12: {} });
+    assert.deepEqual((await run(partly)).releasedOpenList.listed, [1], relation);
+    assert.match(partly.all.get(LIST).body, /Issue 12/u);
+    assert.doesNotMatch(partly.all.get(LIST).body, /Issue 11/u);
   }
 });
 
-test("a temporary refusal of an Issue that cannot belong does not hold the list; an unclassified code is listed", async () => {
-  const issue = (number, code, prs) => ({
-    issue: { number, title: "t", linkedPullRequests: prs.map((sha) => ({ number: 1, repository: FE, mergedAt: "2026-10-01T10:00:00Z", mergeCommitSha: sha })) },
-    decision: { action: "leave-open", code },
-  });
-  const select = (results) => selectReleasedOpenIssues({ graphql: async () => ({}) }, {
+test("an Issue that could not be judged keeps its row word for word and does not hold another row", async () => {
+  const failRead = (path) => path.endsWith("/issues/1/sub_issues") || path.endsWith("/issues/4/sub_issues");
+  const client = frontend({
+    1: { title: "renamed meanwhile", status: "Awaiting release" }, 2: { title: "settled", status: "Awaiting release" },
+    3: { title: "no longer released", status: "Todo" }, 4: { title: "no signal" }, [LIST]: listWith(1, 3),
+  }, { failRead });
+  const receipt = await run(client);
+  assert.deepEqual(receipt.releasedOpenList, { enabled: true, action: "updated", issue: LIST, listed: [1, 2], unjudged: [1, 4], failed: null });
+  const { body } = client.all.get(LIST);
+  assert.ok(body.includes("\n" + ROW(1) + "\n"), "kept word for word");
+  assert.match(body, /`settled`/u);
+  assert.doesNotMatch(body, /Issue 3|Issue 4|renamed/u);
+  assert.match(formatCompletionSummary(receipt), /2 Issue\(s\) could not be judged in this run, their rows are unchanged/u);
+  client.log.length = 0;
+  assert.equal((await run(client)).releasedOpenList.action, "unchanged");
+  assert.deepEqual(client.writes(), []);
+});
+
+test("a code that can be permanent gets a stable row with a release signal; stale-snapshot and an untrusted receipt never add one", async () => {
+  const client = frontend({ 1: { title: "hidden sub-issue", status: "Awaiting release" } }, { failRead: (path) => path.endsWith("/issues/1/sub_issues") });
+  assert.equal((await run(client)).releasedOpenList.action, "created");
+  assert.match(client.all.get(LIST).body, /`hidden sub-issue`\n {2}- Why it is open: It could not be checked \(required-relationships-unreadable\): .*\n {2}- Next step: \S/u);
+  assert.equal((await run(client)).releasedOpenList.action, "unchanged");
+
+  const select = (code, sha, existing) => selectReleasedOpenIssues({ graphql: async () => ({}) }, {
     repository: FE,
-    results,
-    facts: new Map(results.map((result) => [result.issue.number, { status: "Todo", subIssues: [], blockedBy: [] }])),
-    isInProduction: async (sha) => sha === RELEASED,
-  });
-  const { rows, unsettled } = await select([issue(1, "brand-new-code", [RELEASED]), issue(2, "stale-snapshot", [PENDING])]);
-  assert.deepEqual([rows.map((row) => row.number), unsettled], [[1], 0]);
-  assert.match(renderReleasedOpenList(rows, FE), /The sweep refused to close it \(code brand-new-code\)\./u);
+    results: [{
+      issue: { number: 1, title: "t", linkedPullRequests: [{ number: 1, repository: FE, mergedAt: "2026-10-01T10:00:00Z", mergeCommitSha: sha }] },
+      decision: { action: "leave-open", code },
+    }],
+    facts: new Map(),
+    existing,
+    isInProduction: async (merge) => merge === RELEASED,
+  }).then(({ rows, unjudged }) => [rows.map((row) => row.text ?? row.code), unjudged]);
   for (const code of TEMPORARY_REFUSALS) {
-    assert.deepEqual(await select([issue(1, code, [RELEASED])]), { rows: [], unsettled: 1 }, code);
+    const canBePermanent = !["stale-snapshot", "production-evidence-untrusted"].includes(code);
+    assert.deepEqual(await select(code, RELEASED), [canBePermanent ? [code] : [], [1]], code);
+    assert.deepEqual(await select(code, PENDING), [[], [1]], code + " without a signal");
+    assert.deepEqual(await select(code, RELEASED, new Map([[1, "old row"]])), [["old row"], [1]], code + " with a row");
+  }
+  assert.deepEqual(await select("brand-new-code", RELEASED), [["brand-new-code"], []], "an unclassified code is a real refusal");
+  assert.deepEqual(await select("brand-new-code", PENDING, new Map([[1, "old row"]])), [[], []]);
+});
+
+test("an Issue that only carries the marker is evaluated as work and never written; no second list is made beside it", async () => {
+  const work = { title: "work", body: RELEASED_OPEN_LIST_MARKER + "\n## Problem\nx" };
+  const client = frontend({ 1: { status: "Awaiting release" }, 5: { ...work, prs: [pr(105)] }, 6: work });
+  const receipt = await run(client);
+  assert.deepEqual(receipt.results.map((result) => result.decision.code), ["missing-development", "closed-completed", "missing-development"]);
+  assert.match(receipt.releasedOpenList.failed, /#5, #6 carry the list marker under another title/u);
+  assert.equal(completionFailures(receipt).length, 1);
+  assert.deepEqual(client.writes(), ["PATCH /repos/" + FE + "/issues/5"], "only the close");
+  assert.equal(client.all.get(6).body, work.body);
+  assert.equal((await run(frontend({ 6: work }))).releasedOpenList.action, "none", "nothing to list: no failure");
+});
+
+test("a list Issue with a linked PR, an Issue Type or a Project item is not written, and the run is red", async () => {
+  for (const [label, extra] of Object.entries({ "linked pull request": { prs: [pr(101)] }, "Issue Type": { type: "Task" }, "in a Project": { status: "Todo" } })) {
+    for (const state of ["open", "closed"]) {
+      const client = frontend({ 1: { status: "Awaiting release" }, [LIST]: oldList({ ...extra, state }) });
+      const receipt = await run(client);
+      assert.match(receipt.releasedOpenList.failed, new RegExp("Issue #900 is not written as the list: .*" + label, "u"), state);
+      assert.equal(completionFailures(receipt).length, 1);
+      assert.deepEqual(client.writes(), [], label + " " + state);
+    }
+    const empty = frontend({ 1: { status: "Todo" }, [LIST]: oldList(extra) });
+    assert.match((await run(empty)).releasedOpenList.failed, new RegExp(label, "u"));
+    assert.deepEqual(empty.writes(), [], "not closed either");
   }
 });
 
@@ -283,6 +346,7 @@ test("only the frontend org sweep switches the list on", async () => {
   assert.equal(completionOptionsFromEnv({ CHIPIN_COMPLETION_RELEASED_OPEN_LIST: "1" }).releasedOpenList, true);
   const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
   assert.match(await read("../.github/workflows/frontend-production-completion.yml"), /^ {10}CHIPIN_COMPLETION_RELEASED_OPEN_LIST: "1"$/mu);
+  assert.match(await read("../.github/workflows/frontend-production-completion.yml"), /^ {4}timeout-minutes: 20$/mu);
   assert.doesNotMatch(await read("../.github/workflows/integration-completion.yml"), /RELEASED_OPEN_LIST/u);
   assert.doesNotMatch(await read("./completion-action/action.yml"), /RELEASED_OPEN_LIST/u);
 });
