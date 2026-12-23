@@ -447,7 +447,7 @@ test("reconcilePR runs the QA blocker only for implementation PRs",async()=>{
 });
 
 // .github#278: bounded retry of the whole reconciliation and superseded-head runs.
-import {runReconcile,isRetryableError,supersededHead,reportOutcome,MAX_ATTEMPTS} from "./pr-metadata.mjs";
+import {runReconcile,isRetryableError,overtakenRun,reportOutcome,MAX_ATTEMPTS} from "./pr-metadata.mjs";
 const RUN_SHA="a".repeat(40), NEW_SHA="f".repeat(40);
 const goodBody="Included implementation PRs: "+repo+"#10\nIncluded Issues: "+repo+"#5\n"
   +"## Summary\nrelease\n## Tests\nCI\n## Version impact\nnone\n## Dependencies\nnone";
@@ -502,7 +502,7 @@ test("#278 retry classifier: races and transient transport only",()=>{
   const no=["IDENTITY: exactly one canonical frontend Task identity line required",
     "CONFIG: explicit FE Project #5, owner and reviewer policy required","NATIVE_LINK: missing exact userLinkedOnly read-back",
     "ISSUE_STATE: changed during reconciliation","ADMISSION: read-only org credential and canonical config required",
-    "SHA: event head no longer matches PR","PR: unreadable or not open","NATIVE_IDENTITY: PR linked-Issue read is unavailable",
+    "SHA: event head no longer matches PR","PR: unreadable","PR: not open","NATIVE_IDENTITY: PR linked-Issue read is unavailable",
     repo+"#5 BLOCKED: Missing Priority; STALE: admission read-back outside freshness window.",
     repo+"#5 BLOCKED: Native Issue unreadable: GET /repos/x/issues/5 -> 403: Resource not accessible",
     "GET /repos/x -> 404: Not Found","POST /repos/x -> 422: Validation Failed","GET /repos/x -> 403: Forbidden",
@@ -583,7 +583,7 @@ test("#278 a head change during the run (STALE) is detected as superseded, not r
   assert.equal(result.outcome,"superseded");assert.equal(result.attempts,1);assert.deepEqual(sleeps,[]);
   assert.equal(result.currentSha,NEW_SHA);
 });
-test("#278 an invalid event SHA, a closed PR or an unreadable PR still fails",async()=>{
+test("#278 an invalid event SHA of an open PR or an unreadable PR still fails",async()=>{
   for (const expected of ["","not-a-sha","A".repeat(40),undefined]) {
     const client=recordingClient(dependencyPR({login:"human",ref:"feat/x",sha:NEW_SHA}));
     const {opts}=runOpts(client,admitOk,{branches:undefined});
@@ -591,12 +591,8 @@ test("#278 an invalid event SHA, a closed PR or an unreadable PR still fails",as
     assert.equal(result.outcome,"blocked",String(expected));assert.equal(result.attempts,1);
     assert.match(result.error.message,/^SHA:/u);
   }
-  const closed=recordingClient({...dependencyPR({login:"human",ref:"feat/x",sha:NEW_SHA}),state:"closed"});
-  const {opts}=runOpts(closed,admitOk,{branches:undefined});
-  const result=await runReconcile(closed,feOnlyPolicy,463,RUN_SHA,opts);
-  assert.equal(result.outcome,"blocked");assert.match(result.error.message,/^PR: unreadable or not open/u);
-  assert.equal(await supersededHead({async request(){throw new TypeError("fetch failed");}},463,RUN_SHA),null);
-  assert.equal(await supersededHead(recordingClient(dependencyPR({login:"human",ref:"feat/x",sha:"zz"})),463,RUN_SHA),null);
+  assert.equal(await overtakenRun({async request(){throw new TypeError("fetch failed");}},463,RUN_SHA),null);
+  assert.equal(await overtakenRun(recordingClient(dependencyPR({login:"human",ref:"feat/x",sha:"zz"})),463,RUN_SHA),null);
 });
 
 // .github#278 review R1.
@@ -880,4 +876,222 @@ test("#390 reconcilePR blocks an implementation PR without the line; release and
   assert.equal((await runReconcile(release,relPolicy,20,RUN_SHA,runOpts(release,admitOk).opts)).outcome,"ok");
   const dependabot=recordingClient(dependencyPR());
   assert.equal((await runReconcile(dependabot,feOnlyPolicy,463,RUN_SHA,runOpts(dependabot,admitOk,{branches:undefined}).opts)).receipt.status,"SKIPPED");
+});
+
+// .github#393: an event run whose PR is closed or merged ends as a notice, judged by the PR's own state.
+const NOT_NEEDED="::notice title=PR metadata not needed::PR METADATA CLOSED: PR #";
+function assertClosedNotice(result,text) {
+  assert.equal(result.outcome,"closed",result.error?.message);
+  const logs=[];
+  assert.equal(reportOutcome(result,{log:x=>logs.push(x),error:()=>assert.fail("no error line")}),0);
+  assert.equal(logs.length,1);
+  assert.ok(logs[0].startsWith(NOT_NEEDED+result.number+" is "+text),logs[0]);
+}
+function assertRed(result,pattern) {
+  assert.equal(result.outcome,"blocked");
+  const errors=[];
+  assert.equal(reportOutcome(result,{log:()=>{},error:x=>errors.push(x)}),1);
+  assert.match(errors[0],pattern);
+}
+const merge=pr=>Object.assign(pr,{state:"closed",merged:true,merged_at:"2026-12-22T12:00:00Z"});
+test("#393 a PR closed or merged before the start is a notice, also with a changed head or no event SHA",async()=>{
+  const human=dependencyPR({login:"human",ref:"feat/x",sha:RUN_SHA});
+  for (const [fields,sha,text] of [[{state:"closed",merged:true},RUN_SHA,"merged;"],[{state:"closed",merged:false},RUN_SHA,"closed without a merge;"],
+    [{state:"closed",merged_at:"2026-12-22T12:00:00Z"},NEW_SHA,"merged;"],[{state:"closed",merged:true},"","merged;"]]) {
+    const client=recordingClient({...human,...fields});
+    const {sleeps,opts}=runOpts(client,async()=>{throw new Error("must not admit");},{branches:undefined,eventName:"workflow_run"});
+    const result=await runReconcile(client,feOnlyPolicy,463,sha,opts);
+    assertClosedNotice(result,text);
+    assert.equal(result.error.message,"PR: not open");
+    assert.equal(result.attempts,1);assert.deepEqual(sleeps,[]);
+    assert.equal(client.calls.filter(x=>x.method!=="GET").length,0);
+  }
+});
+test("#393 a PR merged during the work is a notice whatever the error says, and nothing is written",async()=>{
+  for (const message of ["STALE: PR identity/body/owner or branch changed during admission.","PR identity/state mismatch or unreadable.","fetch failed"]) {
+    const client=releaseRun();
+    const {sleeps,opts}=runOpts(client,async()=>{merge(client.pr);throw new Error(message);},{eventName:"pull_request"});
+    const result=await runReconcile(client,relPolicy,20,RUN_SHA,opts);
+    assertClosedNotice(result,"merged;");
+    assert.equal(result.error.message,message);
+    assert.deepEqual(sleeps,[]);assert.deepEqual(client.writes,[]);
+  }
+});
+test("#393 a STALE attempt retried into a merged PR is a notice",async()=>{
+  const client=releaseRun();
+  const {sleeps,opts}=runOpts(client,async()=>{throw new Error("STALE admission receipt.");},{eventName:"workflow_run"});
+  const result=await runReconcile(client,relPolicy,20,RUN_SHA,{...opts,sleep:async ms=>{sleeps.push(ms);merge(client.pr);}});
+  assertClosedNotice(result,"merged;");
+  assert.equal(result.attempts,2);assert.deepEqual(sleeps,[2000]);assert.deepEqual(client.writes,[]);
+});
+// A release run with an owner and a reviewer still to be written; onRequest may close the PR at any request.
+function writingRun(onRequest) {
+  const P="/repos/"+repo,base=releaseRun(),{pr}=base;
+  pr.base.sha=CI_BASE;
+  const assignees=[];
+  const reads={
+    ["/branches/main"]:()=>classicBranch("main","main-ci"),
+    ["/rules/branches/main?per_page=100"]:()=>[],
+    ["/commits/"+RUN_SHA+"/check-runs?per_page=100&filter=latest"]:()=>({total_count:1,check_runs:[{id:2,name:"main-ci",
+      app:{id:15368,slug:"github-actions"},head_sha:RUN_SHA,status:"completed",conclusion:"success",
+      details_url:"https://github.com/"+repo+"/actions/runs/1/job/2"}]}),
+    ["/actions/runs/1"]:()=>({id:1,repository:{full_name:repo},path:".github/workflows/main-ci.yml",event:"pull_request",
+      head_sha:RUN_SHA,head_branch:"dev",status:"completed",conclusion:"success",
+      pull_requests:[{number:20,head:{sha:RUN_SHA,ref:"dev"},base:{ref:"main",sha:CI_BASE}}]}),
+    ["/assignees/boss"]:()=>({}),
+    ["/collaborators/helper/permission"]:()=>({permission:"write"}),
+  };
+  const seen={closed:false,writesAfter:[],pulls:0};
+  const client={pr,writes:base.writes,seen,graphql:base.graphql,
+    async listAll(path){return path.endsWith("/reviews")?[]:base.listAll(path);},
+    async request(path,opts={}) {
+      const key=path.slice(P.length);
+      if (key==="/pulls/20") seen.pulls++;
+      const fail=onRequest(key,opts,client);
+      if (opts.method && seen.closed) seen.writesAfter.push(key);
+      if (fail) throw fail;
+      if (["/pulls/20","/issues/20"].includes(key) && pr.state==="closed") seen.closed=true;
+      if (key==="/issues/20") return {number:20,state:pr.state,assignees:[...assignees]};
+      if (key==="/issues/20/assignees") {base.writes.push("POST "+path);assignees.push({login:"boss"});return {};}
+      if (key==="/pulls/20/requested_reviewers") {base.writes.push("POST "+path);pr.requested_reviewers=[{login:"helper"}];return {};}
+      if (reads[key]) return reads[key]();
+      return base.request(path,opts);
+    }};
+  return client;
+}
+const writingPolicy={...relPolicy,ownerPolicy:{...relPolicy.ownerPolicy,releaseOwner:"boss"},reviewerPolicy:{implementation:[],release:["helper"]}};
+const runWriting=(client,eventName="workflow_run")=>runReconcile(client,writingPolicy,20,RUN_SHA,runOpts(client,admitOk,{eventName}).opts);
+test("#393 nothing is written after any read that shows the PR closed",async()=>{
+  let total=0;
+  const open=writingRun(key=>{if(["/pulls/20","/issues/20"].includes(key))total++;});
+  const fine=await runWriting(open);
+  assert.equal(fine.outcome,"ok",fine.error?.message??fine.receipt?.blockers.join());
+  assert.deepEqual(open.writes.map(x=>x.split("/").pop()),["labels","assignees","requested_reviewers"]);
+  assert.ok(total>=7,"PR reads: "+total);
+  for (let at=1;at<=total;at++) {
+    let count=0;
+    const client=writingRun((key,opts,self)=>{if(["/pulls/20","/issues/20"].includes(key)&&++count===at)merge(self.pr);});
+    assertClosedNotice(await runWriting(client),"merged;");
+    assert.deepEqual(client.seen.writesAfter,[],"closed at PR read "+at);
+  }
+});
+test("#393 implementation: no Development link or label is written after any read that shows the PR closed",async()=>{
+  let total=1;
+  for (let at=0;at<=total;at++) { // 0: the PR stays open, only counts the reads
+    const base=implementationRun();let reads=0,closed=false;const after=[],writes=[];
+    const note=what=>{writes.push(what);if(closed)after.push(what);};
+    const client={...base,
+      async graphql(query,...rest){if(query.includes("mutation AddNative"))note("link");return base.graphql(query,...rest);},
+      async request(path,opts={}) {
+        if (opts.method) note(path);
+        const value=await base.request(path,opts);
+        if (path.endsWith("/pulls/30") && ++reads===at) {merge(value);closed=true;}
+        return value;
+      }};
+    const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,
+      runOpts(client,admitImpl,{branches:undefined,eventName:"workflow_run",readAdmission:async()=>({blockers:[],receipt:liveReceipt()})}).opts);
+    if (at===0) {total=reads;assert.equal(result.outcome,"ok",result.error?.message);assert.equal(writes.length,2);assert.equal(writes[0],"link");continue;}
+    assertClosedNotice(result,"merged;");
+    assert.deepEqual(after,[],"closed at PR read "+at);
+  }
+  assert.ok(total>=5,"PR reads: "+total);
+});
+test("#393 a write that fails because the PR was merged meanwhile is a notice; on an open PR it stays red",async()=>{
+  const refused=new Error("POST /x -> 422: Validation Failed");
+  for (const target of ["/issues/20/labels","/issues/20/assignees","/pulls/20/requested_reviewers"]) {
+    const failing=close=>writingRun((key,opts,self)=>{
+      if(key!==target||opts.method!=="POST")return null;
+      if(close)merge(self.pr);
+      return refused;});
+    const closed=await runWriting(failing(true));
+    assertClosedNotice(closed,"merged;");
+    assertRed(await runWriting(failing(false)),/422: Validation Failed/u);
+    assertRed(await runWriting(failing(true),"workflow_dispatch"),/^PR METADATA BLOCKED: /u);
+  }
+});
+test("#393 receipt blockers: a notice only when the PR is closed by the fresh read",async()=>{
+  const receipt={number:20,blockers:["QA: no steps\n::error::x"]};
+  const run=(request,eventName="workflow_run")=>runReconcile({request},relPolicy,20,RUN_SHA,{reconcile:async()=>receipt,eventName});
+  const closed=await run(async()=>({number:20,state:"closed",merged:false}));
+  assertClosedNotice(closed,"closed without a merge; this check no longer applies (this run stopped on: QA: no steps%0A::error::x)");
+  assertRed(await run(async()=>({number:20,state:"open",head:{sha:RUN_SHA}})),/receipt blockers/u);
+  assertRed(await run(async()=>({number:20,state:"open",head:{sha:NEW_SHA}})),/receipt blockers/u);
+  assertRed(await run(async()=>{throw new TypeError("fetch failed");}),/receipt blockers/u);
+  assertRed(await run(async()=>({number:20,state:"closed"}),"workflow_dispatch"),/receipt blockers/u);
+});
+test("#393 a requested team counts as a manual reviewer: no reviewer is requested",async()=>{
+  const client=writingRun(()=>null);
+  client.pr.requested_teams=[{slug:"x"}];
+  const result=await runWriting(client);
+  assert.equal(result.outcome,"ok",result.error?.message??result.receipt?.blockers.join());
+  assert.deepEqual(client.writes.map(x=>x.split("/").pop()),["labels","assignees"]);
+});
+test("#393 a skipped Development link is still reported when the PR is merged after the skip",async()=>{
+  const LIMIT="::warning title=Development link skipped (GitHub limit)::Native Development link skipped: ";
+  // Merged at once (thrown), after a failed attempt (the next one sees only a closed PR), or with a receipt blocker.
+  for (const [when,body,attempts] of [["now",implBody,1],["retry",implBody,2],["receipt",implBody.replace("## Tests\nx\n",""),1]]) {
+    const client=implementationRun({mutationError:new Error(LIMIT_ERROR),body}),{request}=client;
+    let reads=0,pr;
+    client.request=async(path,opts)=>{
+      if (path.endsWith("/issues/5")) {
+        if (when==="now") merge(pr);
+        if (when==="retry") throw new Error("fetch failed");
+      }
+      const value=await request(path,opts);
+      if (path.endsWith("/pulls/30")) {pr=value;reads++;}
+      return value;
+    };
+    if (when==="receipt") { // count the reads of a run that stays open, then merge at the fresh read after them
+      await runReconcile(client,feOnlyPolicy,30,RUN_SHA,{...limitOpts(client).opts,eventName:"workflow_dispatch"});
+      const last=reads,counted=client.request;reads=0;
+      client.request=async(path,opts)=>{if(path.endsWith("/pulls/30")&&reads===last)merge(pr);return counted(path,opts);};
+    }
+    const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,{...limitOpts(client).opts,sleep:async()=>{merge(pr);}});
+    assert.equal(result.outcome,"closed",when);assert.equal(result.attempts,attempts,when);
+    assert.equal(Boolean(result.receipt),when==="receipt",when);
+    const logs=[];
+    assert.equal(reportOutcome(result,{log:x=>logs.push(x),error:()=>assert.fail("no error line")}),0);
+    assert.equal(logs.length,2,when);
+    assert.ok(logs[0].startsWith(NOT_NEEDED+"30 is merged;"),logs[0]);assert.ok(logs[1].startsWith(LIMIT),logs[1]);
+  }
+});
+test("#393 a link confirmed by a later attempt drops the skip warning of an earlier one",async()=>{
+  const client=implementationRun({mutationError:new Error(LIMIT_ERROR)}),{request}=client;let issueReads=0,pr;
+  client.request=async(path,opts)=>{
+    if (path.endsWith("/issues/5")) {
+      if (++issueReads===1) {client.state.linked=true;throw new Error("fetch failed");}
+      merge(pr);
+    }
+    const value=await request(path,opts);
+    if (path.endsWith("/pulls/30")) pr=value;
+    return value;
+  };
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+  assert.equal(result.attempts,2);
+  assertClosedNotice(result,"merged;"); // exactly one line
+});
+test("#393 workflow_dispatch for a closed PR still fails",async()=>{
+  const client=recordingClient(merge(dependencyPR({login:"human",ref:"feat/x",sha:RUN_SHA})));
+  const {opts}=runOpts(client,admitOk,{branches:undefined,eventName:"workflow_dispatch"});
+  assertRed(await runReconcile(client,feOnlyPolicy,463,RUN_SHA,opts),/^PR METADATA BLOCKED: PR: not open \(after 1 attempt; not retryable\)$/u);
+});
+test("#393 an unreadable PR still fails",async()=>{
+  const closed=merge(dependencyPR({login:"human",ref:"feat/x",sha:RUN_SHA}));
+  const failWith=error=>async()=>{throw error;};
+  for (const [request,pattern] of [
+    [failWith(new Error("GET /x -> 404: Not Found")),/404/u],[failWith(new Error("GET /x -> 403: Forbidden")),/403/u],
+    [failWith(new TypeError("fetch failed")),/fetch failed \(after 3 attempts; retries exhausted\)/u],
+    [async()=>null,/PR: unreadable \(/u],[async()=>({...closed,number:464}),/PR: unreadable \(/u],
+    [async()=>({...closed,state:undefined}),/PR: unreadable \(/u]]) {
+    const client={request};
+    const {opts}=runOpts(client,admitOk,{branches:undefined,eventName:"workflow_run"});
+    assertRed(await runReconcile(client,feOnlyPolicy,463,RUN_SHA,opts),pattern);
+  }
+});
+test("#393 when the fresh read fails, the original error stays and the run is red",async()=>{
+  const closed=merge(dependencyPR({login:"human",ref:"feat/x",sha:RUN_SHA}));let reads=0;
+  const client={async request(){if(++reads===1)return closed;throw new TypeError("fetch failed");}};
+  const {opts}=runOpts(client,admitOk,{branches:undefined,eventName:"workflow_run"});
+  assertRed(await runReconcile(client,feOnlyPolicy,463,RUN_SHA,opts),/^PR METADATA BLOCKED: PR: not open \(after 1 attempt/u);
+  assert.equal(reads,2);
 });
