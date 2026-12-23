@@ -240,7 +240,7 @@ const REFUSALS = {
 const UNCHECKED = {
   "required-relationships-unreadable": [
     "its sub-issues or blockers could not be read in full.",
-    "Check whether it has a sub-issue or blocker in a repository the sweep cannot see. If the work is done, close this Issue by hand as completed.",
+    "Check whether it has a sub-issue or blocker in a repository the sweep cannot see. If its pull requests are in production and the work is done, close this Issue by hand as completed.",
   ],
   "scope-history-unreadable": [
     "its edit history could not be read in full, so a later change of the task cannot be ruled out.",
