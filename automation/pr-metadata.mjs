@@ -375,7 +375,7 @@ export async function requiredShaCIGreen(client, pr) {
 // Nothing is written once the PR is seen closed: checked on the first and last PR read and before owner and
 // reviewer writes. The PR_DRIFT check, admission and the Development linker check the state themselves.
 const assertNotClosed=pr=>{if (pr?.state==="closed") throw new Error("PR: not open");};
-export async function reconcilePR(client,policy,number,expectedSha,{admissionClient,admissionConfig,admit=preflightPr,branches=FE_BRANCHES,readAdmission:readLiveAdmission}={}) {
+export async function reconcilePR(client,policy,number,expectedSha,{admissionClient,admissionConfig,admit=preflightPr,branches=FE_BRANCHES,readAdmission:readLiveAdmission,developmentLinkNotices=[]}={}) {
   if (policy?.repository!==REPO || policy.project!==PROJECT || policy.ownerPolicy?.allowIssueOwner!==true
       || !Array.isArray(policy.reviewerPolicy?.implementation) || !Array.isArray(policy.reviewerPolicy?.release))
     throw new Error("CONFIG: explicit FE Project #5, owner and reviewer policy required");
@@ -405,7 +405,6 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   });
   const blockers=bodyGaps(pr.body);
   let issue=null,taskIdentity=null,developmentLink=null;
-  const developmentLinkNotices=[];
   if (kind==="implementation") {
     const identity=implementationIdentity(pr.body);
     await assertSingleNativeIssue(client,n,identity.issueNumber);
@@ -421,6 +420,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     // PR -> Issue mapping (release notes read it; completion does not, see pr-metadata.md).
     const limitSkipped=native.result===REFERENCE_LIMIT_SKIPPED && native.issueNumber===identity.issueNumber;
     await assertSingleNativeIssue(client,n,identity.issueNumber,!limitSkipped);
+    developmentLinkNotices.length=0; // the caller keeps the list across attempts: only the newest link result counts
     if (limitSkipped) {
       developmentLink={status:REFERENCE_LIMIT_SKIPPED,issue:identity.canonical};
       developmentLinkNotices.push("Native Development link skipped: GitHub's manual reference limit is reached on "+identity.canonical+
@@ -584,17 +584,19 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
     log=console.log,delays=RETRY_DELAYS_MS,reconcile=reconcilePR,retryAfter=()=>null,eventName=null,now=Date.now,budgetMs=RETRY_BUDGET_MS,...options}={}) {
   const maxAttempts=delays.length+1;
   const started=now();
+  // Filled by reconcilePR, kept here: a run that ends on a thrown error has no receipt to carry them.
+  const developmentLinkNotices=[];
   // workflow_dispatch names its PR and SHA by hand: a closed PR or a wrong SHA must fail, never end as a notice.
   const eventRun=eventName!=="workflow_dispatch";
   for (let attempt=1;;attempt++) {
     let receipt;
     retryAfter(); // drop a hint left from an earlier attempt
     try {
-      receipt=await reconcile(client,policy,number,expectedSha,options);
+      receipt=await reconcile(client,policy,number,expectedSha,{...options,developmentLinkNotices});
     } catch (error) {
       const hint=retryAfter();
       const overtaken=eventRun ? await overtakenRun(client,number,expectedSha) : null;
-      if (overtaken) return {number:Number(number),attempts:attempt,...overtaken,error};
+      if (overtaken) return {number:Number(number),attempts:attempt,...overtaken,developmentLinkNotices,error};
       const retryable=isRetryableError(error);
       if (!retryable || attempt>=maxAttempts)
         return {outcome:"blocked",number:Number(number),attempts:attempt,retryable,error};
@@ -612,7 +614,7 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
     // review write is one of them, so a PR closed meanwhile is looked for here too.
     if (receipt.blockers.length && eventRun) {
       const overtaken=await overtakenRun(client,number,expectedSha);
-      if (overtaken?.outcome==="closed") return {number:receipt.number,attempts:attempt,...overtaken,receipt};
+      if (overtaken?.outcome==="closed") return {number:receipt.number,attempts:attempt,...overtaken,developmentLinkNotices,receipt};
     }
     return {outcome:receipt.blockers.length?"blocked":"ok",number:receipt.number,attempts:attempt,receipt};
   }
@@ -620,10 +622,13 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
 // Prints the result and returns the process exit code. Every human-readable line is escaped; the
 // receipt is printed only through JSON.stringify.
 export function reportOutcome(result,{log=console.log,error=console.error}={}) {
+  const linkWarnings=notices=>{for (const notice of notices??[])
+    log("::warning title=Development link skipped (GitHub limit)::"+escapeCommand(notice));};
   if (result.outcome==="closed") {
     log("::notice title=PR metadata not needed::"+escapeCommand("PR METADATA CLOSED: PR #"+result.number+
-      " is "+(result.merged?"merged":"closed without a merge")+"; nothing is left to reconcile (this run stopped on: "+
+      " is "+(result.merged?"merged":"closed without a merge")+"; this check no longer applies (this run stopped on: "+
       (result.error?.message??result.receipt.blockers.join("; "))+")"));
+    linkWarnings(result.developmentLinkNotices); // completion does not see a merged PR without a native link
     return 0;
   }
   if (result.outcome==="superseded") {
@@ -639,8 +644,7 @@ export function reportOutcome(result,{log=console.log,error=console.error}={}) {
     return 1;
   }
   log(JSON.stringify(result.receipt,null,2));
-  for (const notice of result.receipt.developmentLinkNotices??[])
-    log("::warning title=Development link skipped (GitHub limit)::"+escapeCommand(notice));
+  linkWarnings(result.receipt.developmentLinkNotices);
   if (result.receipt.status==="SKIPPED") {
     const line=escapeCommand("PR METADATA SKIPPED: PR #"+result.receipt.number+" is a "+result.receipt.reason);
     log(line);

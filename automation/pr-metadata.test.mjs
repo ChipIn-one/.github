@@ -1013,10 +1013,62 @@ test("#393 receipt blockers: a notice only when the PR is closed by the fresh re
   const receipt={number:20,blockers:["QA: no steps\n::error::x"]};
   const run=(request,eventName="workflow_run")=>runReconcile({request},relPolicy,20,RUN_SHA,{reconcile:async()=>receipt,eventName});
   const closed=await run(async()=>({number:20,state:"closed",merged:false}));
-  assertClosedNotice(closed,"closed without a merge; nothing is left to reconcile (this run stopped on: QA: no steps%0A::error::x)");
+  assertClosedNotice(closed,"closed without a merge; this check no longer applies (this run stopped on: QA: no steps%0A::error::x)");
   assertRed(await run(async()=>({number:20,state:"open",head:{sha:RUN_SHA}})),/receipt blockers/u);
+  assertRed(await run(async()=>({number:20,state:"open",head:{sha:NEW_SHA}})),/receipt blockers/u);
   assertRed(await run(async()=>{throw new TypeError("fetch failed");}),/receipt blockers/u);
   assertRed(await run(async()=>({number:20,state:"closed"}),"workflow_dispatch"),/receipt blockers/u);
+});
+test("#393 a requested team counts as a manual reviewer: no reviewer is requested",async()=>{
+  const client=writingRun(()=>null);
+  client.pr.requested_teams=[{slug:"x"}];
+  const result=await runWriting(client);
+  assert.equal(result.outcome,"ok",result.error?.message??result.receipt?.blockers.join());
+  assert.deepEqual(client.writes.map(x=>x.split("/").pop()),["labels","assignees"]);
+});
+test("#393 a skipped Development link is still reported when the PR is merged after the skip",async()=>{
+  const LIMIT="::warning title=Development link skipped (GitHub limit)::Native Development link skipped: ";
+  // Merged at once (thrown), after a failed attempt (the next one sees only a closed PR), or with a receipt blocker.
+  for (const [when,body,attempts] of [["now",implBody,1],["retry",implBody,2],["receipt",implBody.replace("## Tests\nx\n",""),1]]) {
+    const client=implementationRun({mutationError:new Error(LIMIT_ERROR),body}),{request}=client;
+    let reads=0,pr;
+    client.request=async(path,opts)=>{
+      if (path.endsWith("/issues/5")) {
+        if (when==="now") merge(pr);
+        if (when==="retry") throw new Error("fetch failed");
+      }
+      const value=await request(path,opts);
+      if (path.endsWith("/pulls/30")) {pr=value;reads++;}
+      return value;
+    };
+    if (when==="receipt") { // count the reads of a run that stays open, then merge at the fresh read after them
+      await runReconcile(client,feOnlyPolicy,30,RUN_SHA,{...limitOpts(client).opts,eventName:"workflow_dispatch"});
+      const last=reads,counted=client.request;reads=0;
+      client.request=async(path,opts)=>{if(path.endsWith("/pulls/30")&&reads===last)merge(pr);return counted(path,opts);};
+    }
+    const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,{...limitOpts(client).opts,sleep:async()=>{merge(pr);}});
+    assert.equal(result.outcome,"closed",when);assert.equal(result.attempts,attempts,when);
+    assert.equal(Boolean(result.receipt),when==="receipt",when);
+    const logs=[];
+    assert.equal(reportOutcome(result,{log:x=>logs.push(x),error:()=>assert.fail("no error line")}),0);
+    assert.equal(logs.length,2,when);
+    assert.ok(logs[0].startsWith(NOT_NEEDED+"30 is merged;"),logs[0]);assert.ok(logs[1].startsWith(LIMIT),logs[1]);
+  }
+});
+test("#393 a link confirmed by a later attempt drops the skip warning of an earlier one",async()=>{
+  const client=implementationRun({mutationError:new Error(LIMIT_ERROR)}),{request}=client;let issueReads=0,pr;
+  client.request=async(path,opts)=>{
+    if (path.endsWith("/issues/5")) {
+      if (++issueReads===1) {client.state.linked=true;throw new Error("fetch failed");}
+      merge(pr);
+    }
+    const value=await request(path,opts);
+    if (path.endsWith("/pulls/30")) pr=value;
+    return value;
+  };
+  const result=await runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);
+  assert.equal(result.attempts,2);
+  assertClosedNotice(result,"merged;"); // exactly one line
 });
 test("#393 workflow_dispatch for a closed PR still fails",async()=>{
   const client=recordingClient(merge(dependencyPR({login:"human",ref:"feat/x",sha:RUN_SHA})));
