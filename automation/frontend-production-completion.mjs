@@ -11,6 +11,7 @@ import {
   evaluateIssueForCompletion,
   evaluateRequiredRelationships,
 } from "./frontend-production-completion-policy.mjs";
+import { releasedOpenListOf } from "./released-open-list.mjs";
 
 const OPEN_ISSUES_QUERY = [
   "query FrontendCompletionCandidates($owner: String!, $repo: String!, $after: String) {",
@@ -20,6 +21,7 @@ const OPEN_ISSUES_QUERY = [
   "      pageInfo { hasNextPage endCursor }",
   "      nodes {",
   "        number title url state createdAt updatedAt lastEditedAt",
+  "        body viewerDidAuthor labels(first: 100) { nodes { name } }",
   "        linkedBranches(first: 100) { totalCount }",
   "        timelineItems(last: 100, itemTypes: [CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT]) {",
   "          totalCount",
@@ -167,6 +169,7 @@ function normalizeIssue(node) {
   const timeline = normalizeTimeline(node.timelineItems);
   const reopenedAt = timeline.readable ? (timeline.reopenedAt.slice().sort().at(-1) ?? null) : null;
   const development = node.closedByPullRequestsReferences ?? { totalCount: 0, nodes: [] };
+  const releasedOpenList = releasedOpenListOf(node);
 
   return {
     number: node.number,
@@ -181,6 +184,8 @@ function normalizeIssue(node) {
     linkedBranchCount: Number(node.linkedBranches?.totalCount ?? 0),
     linkedPullRequestTotalCount: Number(development.totalCount ?? 0),
     linkedPullRequests: (development.nodes ?? []).filter(Boolean).map(normalizePullRequest),
+    // the engine's own list Issue (.github#387); the body of any other Issue is not kept here
+    ...(releasedOpenList ? { releasedOpenList } : {}),
   };
 }
 
@@ -364,7 +369,7 @@ export async function reconcileOpenDoneProjectStatus(
 
   const currentStatus = await readProjectItemStatus(client, itemId);
   if (currentStatus !== "Done") {
-    return { mutated: false, code: "project-status-valid", detail: "Project Status is not Done." };
+    return { mutated: false, code: "project-status-valid", detail: "Project Status is not Done.", status: currentStatus };
   }
 
   const { owner, repo } = splitRepository(repository);

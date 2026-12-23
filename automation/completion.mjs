@@ -33,6 +33,9 @@
 // The one other write (.github#263, earlyCloseComment): for production-merge and deployment-receipt, one explanatory
 // comment (marker EARLY_CLOSE_COMMENT_MARKER, upserted) on each Issue closed by hand while a linked merge is not yet
 // in production (reconcileEarlyCloseComments); the Issue itself is never reopened or edited.
+// With `releasedOpenList` on (.github#387; deployment-receipt with Project reconciliation), after the closing pass one
+// list Issue of released but still open Issues is kept in the repository (released-open-list.mjs). That Issue itself is
+// never evaluated, closed or moved as work.
 import fs from "node:fs";
 import process from "node:process";
 import { resolve } from "node:path";
@@ -57,6 +60,7 @@ import {
   resolveScopeFreshnessFloor,
   unreconciledDeclaredBlockers,
 } from "./frontend-production-completion-policy.mjs";
+import { publicErrorText, selectReleasedOpenIssues, writeReleasedOpenList } from "./released-open-list.mjs";
 
 export const COMPLETION_CONTRACT = "chipin-completion/v1";
 const SHA_PATTERN = /^[0-9a-f]{40}$/u;
@@ -609,7 +613,9 @@ export async function reconcileAwaitingRelease(client, results, {
  * Mirrors runCompletionSweep of the frontend module: relationships are read before the decision and again
  * right before the close; the close is abandoned when the Issue changed since the snapshot. `evaluate`
  * decides one candidate with `{ integrationHeadSha, containsCommit }`; an exception it throws leaves only that
- * Issue open with `unreadableCode`.
+ * Issue open with `unreadableCode`. The released-but-open list Issue (.github#387) is taken out before any decision.
+ * `observed` (optional, filled here, never read) gets `lists` (the open list Issues) and `facts` (Issue number ->
+ * { status, subIssues, blockedBy }) for that list.
  */
 async function runOpenIssueSweep(client, profile, {
   reconcileProjectStatus = true,
@@ -617,6 +623,7 @@ async function runOpenIssueSweep(client, profile, {
   evaluate,
   unreadableCode,
   unreadableDetail,
+  observed = { lists: [], facts: new Map() },
 } = {}) {
   const repository = profile.repository;
   const integrationBranch = profile.branches.integration;
@@ -624,11 +631,18 @@ async function runOpenIssueSweep(client, profile, {
     throw new Error("projectConfig is required when Project reconciliation is enabled");
   }
 
-  const [issues, integrationHeadSha, project] = await Promise.all([
+  const [openIssues, integrationHeadSha, project] = await Promise.all([
     readOpenIssues(client, repository),
     readBranchHead(client, repository, integrationBranch),
     reconcileProjectStatus ? readProjectSnapshot(client, projectConfig) : Promise.resolve(null),
   ]);
+
+  const issues = openIssues.filter((issue) => !issue.releasedOpenList);
+  observed.lists.push(...openIssues.map((issue) => issue.releasedOpenList).filter(Boolean));
+  for (const item of project?.items ?? []) {
+    if (item?.repository === repository) observed.facts.set(item.number, { status: item.status ?? null });
+  }
+  const observe = (issue, facts) => observed.facts.set(issue.number, { ...observed.facts.get(issue.number), ...facts });
 
   const reconcileProject = async (issue) => {
     if (!reconcileProjectStatus) {
@@ -638,7 +652,10 @@ async function runOpenIssueSweep(client, profile, {
         detail: "Project reconciliation is disabled for repository-local execution.",
       };
     }
-    return reconcileOpenDoneProjectStatus(client, issue, project, repository);
+    const outcome = await reconcileOpenDoneProjectStatus(client, issue, project, repository);
+    // the item's own read is fresher than the Project listing
+    if (outcome.status !== undefined) observe(issue, { status: outcome.status });
+    return outcome;
   };
 
   const ancestryCache = new Map();
@@ -660,6 +677,7 @@ async function runOpenIssueSweep(client, profile, {
       }
       relationships = { ...relationships, body };
       relationships.declaredTargetStates = await readDeclaredTargetStates(client, relationships);
+      observe(issue, { subIssues: relationships.subIssues, blockedBy: relationships.blockedBy });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       results.push({
@@ -707,6 +725,7 @@ async function runOpenIssueSweep(client, profile, {
     }
     const finalRelationshipBlocker = evaluateRequiredRelationships({ ...issue, ...relationships, ...finalRelationships });
     if (finalRelationshipBlocker) {
+      observe(issue, { subIssues: finalRelationships.subIssues, blockedBy: finalRelationships.blockedBy });
       results.push({ issue, decision: finalRelationshipBlocker });
       continue;
     }
@@ -1496,6 +1515,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
   projectConfig,
   pageSize = RECEIPT_PAGE_SIZE,
   maxPages = RECEIPT_MAX_PAGES,
+  observed,
 } = {}) {
   const repository = profile.repository;
   const integrationBranch = profile.branches.integration;
@@ -1643,6 +1663,7 @@ export async function runDeploymentReceiptCompletionSweep(client, profile, {
   const results = await runOpenIssueSweep(client, profile, {
     reconcileProjectStatus,
     projectConfig,
+    observed,
     unreadableCode: "production-evidence-unreadable",
     unreadableDetail: "Implementation or production evidence could not be read for this Issue; skipped until the next run: ",
     evaluate: (candidate, { integrationHeadSha, containsCommit }) => {
@@ -2037,6 +2058,42 @@ export async function reconcileEarlyCloseComments(client, profile, {
 }
 
 /**
+ * Keep the released-but-open list (.github#387) after the closing pass, from its results and reads (`observed`).
+ * Unverifiable production evidence (no valid receipt, an untrusted latest one) or a temporary refusal of an Issue that
+ * could belong on the list (TEMPORARY_REFUSALS) leaves the list as it is (`skipped`);
+ * any other error is `failed`, which makes the CLI exit 1. Never throws, so the receipt of the closes is always kept.
+ */
+export async function reconcileReleasedOpenList(client, { repository, results, observed, production }) {
+  const receipt = { enabled: true, action: null, issue: null, listed: [], skipped: null, failed: null };
+  let evidence = null;
+  const isInProduction = async (mergeCommitSha) => {
+    evidence ??= await production();
+    try {
+      return await evidence.contains({ mergeCommitSha });
+    } catch (error) {
+      // a merge commit GitHub no longer has or cannot compare (history rewritten) is in no release
+      if (isNotFound(error)) return false;
+      throw error;
+    }
+  };
+  try {
+    const { rows, unsettled } = await selectReleasedOpenIssues(client, {
+      repository, results, facts: observed.facts, isInProduction,
+    });
+    if (unsettled > 0) {
+      receipt.skipped = unsettled + " Issue(s) could not be judged in this run; the list is left as it is";
+      return receipt;
+    }
+    receipt.listed = rows.map((row) => row.number);
+    Object.assign(receipt, await writeReleasedOpenList(client, { repository, rows, openLists: observed.lists }));
+  } catch (error) {
+    if (error?.code === EVIDENCE_UNVERIFIABLE) receipt.skipped = "production evidence cannot be verified: " + publicErrorText(error);
+    else receipt.failed = publicErrorText(error);
+  }
+  return receipt;
+}
+
+/**
  * Run the strategy of one registry repository. Returns the receipt; throws CompletionBlocked when the
  * registry says the repository is not automatic or the strategy is not implemented.
  * `skipWhenManual` (org sweeps only, .github#216): a record with `capabilities.completion: manual` returns a
@@ -2049,6 +2106,7 @@ export async function runCompletion(client, {
   reconcileProjectStatus = true,
   awaitingRelease = false,
   earlyCloseComment = false,
+  releasedOpenList = false,
   skipWhenManual = false,
 } = {}) {
   const profile = requireRepositoryProfile(repository, registry);
@@ -2095,6 +2153,9 @@ export async function runCompletion(client, {
   // holds the Issue-write token it closes with. Off unless asked for (the CLI turns it on by default).
   const earlyCloseEnabled = earlyCloseComment === true && CLOSED_BEFORE_PRODUCTION_STRATEGIES.includes(strategy);
   let production = null;
+  // The released-but-open list (.github#387) needs a production receipt and the Project Status; off unless asked for.
+  const releasedOpenListEnabled = releasedOpenList === true && strategy === "deployment-receipt" && reconcileProjectStatus;
+  const observed = { lists: [], facts: new Map() };
 
   let results;
   let productionEvidence = null;
@@ -2113,7 +2174,7 @@ export async function runCompletion(client, {
       awaitingReleaseReceipt = reconciled.awaitingRelease;
     }
   } else if (strategy === "deployment-receipt") {
-    const sweep = await runDeploymentReceiptCompletionSweep(client, profile, { reconcileProjectStatus, projectConfig });
+    const sweep = await runDeploymentReceiptCompletionSweep(client, profile, { reconcileProjectStatus, projectConfig, observed });
     results = sweep.results;
     productionEvidence = sweep.productionEvidence;
     production = sweep.productionContainment;
@@ -2132,6 +2193,9 @@ export async function runCompletion(client, {
   const earlyCloseComments = earlyCloseEnabled
     ? await reconcileEarlyCloseComments(client, profile, { production })
     : earlyCloseReceipt(false);
+  const releasedOpenListReceipt = releasedOpenListEnabled
+    ? await reconcileReleasedOpenList(client, { repository: profile.repository, results, observed, production })
+    : null;
 
   return {
     contract: COMPLETION_CONTRACT,
@@ -2142,6 +2206,7 @@ export async function runCompletion(client, {
     projectReconciliation: reconcileProjectStatus,
     awaitingRelease: awaitingReleaseReceipt,
     earlyCloseComments,
+    ...(releasedOpenListReceipt ? { releasedOpenList: releasedOpenListReceipt } : {}),
     // deployment-receipt only: which Deployments were read and validated (audit trail of the run)
     ...(productionEvidence ? { productionEvidence } : {}),
     results,
@@ -2180,6 +2245,14 @@ function formatEarlyCloseComments(block) {
     + failed.map((entry) => "; #" + entry.number + " failed: " + entry.detail).join("");
 }
 
+// Numbers only: this summary is public, the list Issue is not.
+function formatReleasedOpenList(block) {
+  const outcome = block.failed ? "failed: " + block.failed
+    : block.skipped ? "not checked, " + block.skipped
+      : block.action + (block.issue ? " (Issue #" + block.issue + ")" : "") + ", " + block.listed.length + " Issue(s) listed";
+  return "- Released but still open list: " + outcome;
+}
+
 // GitHub Actions annotation for a skipped run, so the green no-op is visible on the run page (null otherwise)
 export function completionSkipNotice(receipt) {
   if (!receipt?.skipped) return null;
@@ -2206,6 +2279,7 @@ export function formatCompletionSummary(receipt) {
         + ", failed " + (receipt.awaitingRelease.failed ?? []).length + ")"
       : "off"),
     formatEarlyCloseComments(receipt.earlyCloseComments),
+    ...(receipt.releasedOpenList ? [formatReleasedOpenList(receipt.releasedOpenList)] : []),
     ...(receipt.productionEvidence ? [formatProductionEvidence(receipt.productionEvidence)] : []),
     "",
     "| Issue | Result | Diagnostic |",
@@ -2244,7 +2318,18 @@ export function completionOptionsFromEnv(env) {
     earlyCloseComment: env.CHIPIN_COMPLETION_EARLY_CLOSE_COMMENT !== "0",
     // org sweeps set it: a registry record switched to `capabilities.completion: manual` is a green no-op there
     skipWhenManual: env.CHIPIN_COMPLETION_SKIP_MANUAL === "1",
+    // the released-but-open list (.github#387): only the frontend org sweep sets it
+    ...(env.CHIPIN_COMPLETION_RELEASED_OPEN_LIST === "1" ? { releasedOpenList: true } : {}),
   };
+}
+
+/** What makes a finished run red (exit 1): the closes are done, but a later write failed. */
+export function completionFailures(receipt) {
+  const failed = receipt.awaitingRelease?.failed ?? [];
+  return [
+    ...(failed.length > 0 ? ["Awaiting release write failed for Issue(s) " + failed.map((number) => "#" + number).join(", ")] : []),
+    ...(receipt.releasedOpenList?.failed ? ["Released but still open list failed: " + receipt.releasedOpenList.failed] : []),
+  ];
 }
 
 async function main() {
@@ -2257,20 +2342,16 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repository = args.get("--repository") ?? process.env.GITHUB_REPOSITORY ?? null;
   if (!repository) throw new Error("--repository owner/name (or GITHUB_REPOSITORY) is required");
-  const { reconcileProjectStatus, awaitingRelease, earlyCloseComment, skipWhenManual } = completionOptionsFromEnv(process.env);
 
-  const receipt = await runCompletion(new GitHubClient(token), {
-    repository, reconcileProjectStatus, awaitingRelease, earlyCloseComment, skipWhenManual,
-  });
+  const receipt = await runCompletion(new GitHubClient(token), { repository, ...completionOptionsFromEnv(process.env) });
   const summary = formatCompletionSummary(receipt);
   const notice = completionSkipNotice(receipt);
   if (notice) process.stdout.write(notice + "\n");
   process.stdout.write(summary);
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
   if (args.get("--output")) fs.writeFileSync(args.get("--output"), JSON.stringify(receipt, null, 2) + "\n", "utf8");
-  const failed = receipt.awaitingRelease?.failed ?? [];
-  if (failed.length > 0) {
-    process.stderr.write("Awaiting release write failed for Issue(s) " + failed.map((number) => "#" + number).join(", ") + "\n");
+  for (const failure of completionFailures(receipt)) {
+    process.stderr.write(failure + "\n");
     process.exitCode = 1;
   }
   // a failed early close comment never fails the run (the closes are done); it is annotated for the run page
