@@ -72,12 +72,9 @@ export function isUiAffectingPath(path, qa) {
 }
 const qaText = value => String(value).replace(/[<>]/gu, "").replace(/\s+/gu, " ").trim();
 const itemText = text => text.replace(/^\[[ xX]\](?:\s+|$)/u, "").replace(/^QA:\s*/iu, "").trim();
-// The QA steps the release QA Issue would list for this body. Same parse as chipin-frontend
-// scripts/release-qa/core.mjs prQaSteps (without its display limits and dedupe, which never empty the
-// list); keep the two in step.
-export function qaSteps(body) {
-  const items = [];
-  let inSection = false, fence = null, comment = false, parent = null;
+// Body lines outside fenced code and HTML comments. An opening fence is reported as null: it ends a list item.
+function* visibleLines(body) {
+  let fence = null, comment = false;
   for (const raw of String(body ?? "").split("\n")) {
     const line = raw.replace(/\r$/u, "");
     if (fence) {
@@ -87,8 +84,19 @@ export function qaSteps(body) {
     }
     if (comment) { if (line.includes("-->")) comment = false; continue; }
     const open = /^\s*(`{3,}(?=[^`]*$)|~{3,})/u.exec(line)?.[1];
-    if (open) { fence = open; parent = null; continue; }
+    if (open) { fence = open; yield null; continue; }
     if (/^\s*<!--/u.test(line)) { comment = !line.includes("-->"); continue; }
+    yield line;
+  }
+}
+// The QA steps the release QA Issue would list for this body. Same parse as chipin-frontend
+// scripts/release-qa/core.mjs prQaSteps (without its display limits and dedupe, which never empty the
+// list); keep the two in step.
+export function qaSteps(body) {
+  const items = [];
+  let inSection = false, parent = null;
+  for (const line of visibleLines(body)) {
+    if (line === null) { parent = null; continue; }
     const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/u.exec(line);
     if (heading) { if (heading[1].length <= 2) inSection = QA_SECTION.test(heading[2]); parent = null; continue; }
     if (!line.trim() || THEMATIC_BREAK.test(line)) { parent = null; continue; }
@@ -135,6 +143,24 @@ function assertQaPolicy(qa) {
   const strings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item);
   if (!strings(qa?.prefixes) || !strings(qa.files) || !strings(qa.excludePrefixes) || !strings(qa.testFilePrefixes))
     throw new Error("CONFIG: qaPolicy needs prefixes, files, excludePrefixes and testFilePrefixes");
+}
+// .github#390: every implementation PR states its knowledge-base decision in one line
+// (docs/workflow/roles/core.md, "Knowledge-base sync"). Only the form is checked, not the linked item.
+const KB_MARKER = "Knowledge base:";
+const KB_LINE = /^Knowledge base: (?:ChipIn-one\/chipin-knowledge-base#[1-9]\d*|not needed [\u2014-] (?<reason>\S.*))$/u;
+const KB_FORMS = "use `Knowledge base: ChipIn-one/chipin-knowledge-base#<n>` or `Knowledge base: not needed \u2014 <reason>`";
+const NO_REASON = /^(?:reason|none|n\/?a|tbd|todo|not needed)[\s.!]*$/iu;
+const isReason = text => {
+  const plain = text.replace(/<!--.*?(?:-->|$)|<[^>]*>/gu, "").trim();
+  return /\p{L}/u.test(plain) && !NO_REASON.test(plain);
+};
+export function knowledgeBaseGap(body) {
+  const lines = [...visibleLines(body)].map(line => line?.trim()).filter(line => line?.startsWith(KB_MARKER));
+  if (lines.length === 0) return "BODY: missing " + KB_MARKER + " line on its own; " + KB_FORMS;
+  if (lines.length > 1) return "BODY: " + lines.length + " " + KB_MARKER + " lines, exactly one is allowed; " + KB_FORMS;
+  const match = KB_LINE.exec(lines[0]);
+  if (match && (match.groups.reason === undefined || isReason(match.groups.reason))) return null;
+  return "BODY: invalid " + KB_MARKER + " line; " + KB_FORMS + " with a real reason";
 }
 export function chooseOwner({manual=[],issue=[],approved=null,author=null,allowAuthor=false}) {
   if (manual.length) return null;
@@ -400,6 +426,8 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     issue=await client.request(ROOT+"/issues/"+identity.issueNumber);
     if (issue?.number!==identity.issueNumber || issue.pull_request) throw new Error("IDENTITY: target is not an Issue");
     taskIdentity=identity.canonical;
+    const kbGap=knowledgeBaseGap(pr.body);
+    if (kbGap) blockers.push(kbGap);
     if (policy.qaPolicy) {
       const gap=await prQaBlocker(client,url,pr.body,policy.qaPolicy);
       if (gap) blockers.push(gap);

@@ -395,7 +395,7 @@ function normalizeRepository(record, index) {
     fail('REGISTRY_VALUE', `${where}.requiredChecks: duplicate check name`);
   }
 
-  assertKeys(`${where}.release`, record.release, ['strategy'], ['trigger', 'tagPrefix', 'productionSource']);
+  assertKeys(`${where}.release`, record.release, ['strategy'], ['trigger', 'tagPrefix', 'tagProtection', 'productionSource']);
   assertEnum(`${where}.release.strategy`, record.release.strategy, RELEASE_STRATEGIES);
   const trigger = record.release.trigger ?? null;
   if (record.release.strategy === 'none') {
@@ -410,6 +410,13 @@ function normalizeRepository(record, index) {
   }
   const tagPrefix = record.release.tagPrefix ?? 'v';
   if (typeof tagPrefix !== 'string' || !/^[a-z]{0,8}$/.test(tagPrefix)) fail('REGISTRY_VALUE', `${where}.release.tagPrefix: invalid value ${JSON.stringify(tagPrefix)}`);
+  // release.tagProtection (.github#390, optional): an active tag ruleset must forbid moving and deleting the release
+  // tags. Read by the conformance audit only.
+  const { tagProtection } = record.release;
+  if (tagProtection !== undefined) {
+    if (tagProtection !== 'ruleset') fail('REGISTRY_VALUE', `${where}.release.tagProtection: invalid value ${JSON.stringify(tagProtection)}, only "ruleset" is supported`);
+    if (record.release.strategy === 'none') fail('REGISTRY_VALUE', `${where}.release.tagProtection: strategy none has no release tags`);
+  }
   // release.productionSource (.github#254, optional, deploy-tag only): the GitHub Deployments whose newest record names
   // the SHA running in production, for a record without productionEvidence (chipin-backend: the production-receipt
   // written by record-receipt). Read by the conformance audit only; the release caller gets its SHA from its own event.
@@ -465,8 +472,8 @@ function normalizeRepository(record, index) {
     ...(productionEvidence ? { productionEvidence: deepFreeze(productionEvidence) } : {}),
     protection: record.protection,
     requiredChecks: deepFreeze([...record.requiredChecks]),
-    // productionSource only when declared, so the other release blocks keep their exact shape
-    release: deepFreeze({ strategy: record.release.strategy, trigger, tagPrefix, ...(productionSource ? { productionSource } : {}) }),
+    // tagProtection and productionSource only when declared, so the other release blocks keep their exact shape
+    release: deepFreeze({ strategy: record.release.strategy, trigger, tagPrefix, ...(tagProtection ? { tagProtection } : {}), ...(productionSource ? { productionSource } : {}) }),
     capabilities: deepFreeze(capabilities),
   });
 }

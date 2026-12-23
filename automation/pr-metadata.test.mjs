@@ -404,7 +404,7 @@ const QA_PARITY = [
   ["## QA\n- None\n  - Open settings", 0], ["## QA\n- <>", 0], ["## QA\n- [ ] => shows", 0],
   ["## QA\n- [ ]\n  Open settings => ok", 1], ["## QA\n1. ---", 1], ["## QA\n- a\n  - b\n- c", 2],
   ["## QA\n- a\n    ```\n    - fake\n    ```\n- c\n- - -", 2], ["## QA\n- a\n  ```npm run x``` then check\n- b", 2],
-  ["## QA\n````\n```\n- x\n```\n````\n- after", 1], ["## QA\n<!--\n- hidden\n-->\n- real", 1],
+  ["## QA\n````\n```\n- x\n```\n````\n- after", 1], ["## QA\n- a\n```\nx\n```\n  - b", 2], ["## QA\n<!--\n- hidden\n-->\n- real", 1],
   ["## Summary\n- [ ] QA: Open => ok\n## QA (owner)\n- [x] QA: Reload => no flash\n* plain\n### Sub\n- nested section item", 4],
   ["## QA\n- None of the rows overflow", 1], ["## QA\n- None, docs only\n- No QA needed: CI\n- None => x", 0],
 ];
@@ -670,14 +670,14 @@ test("#278 githubFetch adds a request timeout only when no signal is given and r
 
 // The implementation path with the real reconcileDevelopmentLink under retry.
 const REVISION="1".repeat(64);
-const implBody="Task identity: "+repo+"#5\n## Summary\nx\n## Tests\nx\n## Version impact\nnone\n## Dependencies\nnone";
-function implementationRun({failFirstMutation=false,mutationError=null}={}){
+const implBody="Task identity: "+repo+"#5\nKnowledge base: not needed — test-only\n## Summary\nx\n## Tests\nx\n## Version impact\nnone\n## Dependencies\nnone";
+function implementationRun({failFirstMutation=false,mutationError=null,body=implBody}={}){
   const P="/repos/"+repo;
-  const pr={number:30,node_id:"PR_30",state:"open",body:implBody,user:{login:"syllik"},
+  const pr={number:30,node_id:"PR_30",state:"open",body,user:{login:"syllik"},
     head:{ref:"feat/issue-5-x",sha:RUN_SHA,repo:{full_name:repo}},base:{ref:"master",sha:"d".repeat(40),repo:{full_name:repo}},
     requested_reviewers:[],requested_teams:[]};
   const state={linked:false,mutations:0};const labels=[];
-  const prNode={id:"PR_30",number:30,url:"https://github.com/"+repo+"/pull/30",repository:{nameWithOwner:repo},body:implBody};
+  const prNode={id:"PR_30",number:30,url:"https://github.com/"+repo+"/pull/30",repository:{nameWithOwner:repo},body};
   const client={state,
     async graphql(query){
       if (query.includes("mutation AddNativeDevelopmentLink")) {
@@ -840,4 +840,44 @@ test("reference limit: a transient failure after the skip retries into the same 
   assert.equal(result.attempts,2);assert.deepEqual(sleeps,[2000]);
   assert.equal(client.state.mutations,2);
   assert.equal(result.receipt.developmentLink.status,"skipped-reference-limit");
+});
+
+// .github#390: every frontend implementation PR states its knowledge-base decision in one line.
+import {knowledgeBaseGap} from "./pr-metadata.mjs";
+const KB_LINK="Knowledge base: ChipIn-one/chipin-knowledge-base#61";
+test("#390 the two valid knowledge-base forms pass, with either dash",()=>{
+  for (const body of [KB_LINK,"## Summary\r\nx\r\n"+KB_LINK+"\r\n","  "+KB_LINK+"  ",
+    "Knowledge base: not needed — internal refactor","Knowledge base: not needed - CI only",
+    "Knowledge base: not needed — removed the <Avatar> wrapper",
+    KB_LINK+"\n```\nKnowledge base: not needed — example\n```\n<!--\nKnowledge base: anything\n-->"])
+    assert.equal(knowledgeBaseGap(body),null,JSON.stringify(body));
+});
+test("#390 a missing, repeated or malformed knowledge-base line is a blocker that names both forms",()=>{
+  const forms="use `Knowledge base: ChipIn-one/chipin-knowledge-base#<n>` or `Knowledge base: not needed — <reason>`";
+  const blocked=(body,start)=>{
+    const gap=knowledgeBaseGap(body);
+    assert.ok(gap?.startsWith("BODY: "+start),JSON.stringify(body)+" => "+gap);
+    assert.ok(gap.includes(forms),gap);
+  };
+  for (const body of ["",null,"## Summary\nThe Knowledge base: line is missing","```\n"+KB_LINK+"\n```","<!--\n"+KB_LINK+"\n-->","<!-- "+KB_LINK+" -->"])
+    blocked(body,"missing Knowledge base: line");
+  for (const body of [KB_LINK+"\n"+KB_LINK,KB_LINK+"\nKnowledge base: not needed — docs-only",KB_LINK+"\nKnowledge base:"])
+    blocked(body,"2 Knowledge base: lines");
+  for (const value of [""," "," yes"," #61"," ChipIn-one/chipin-knowledge-base#0"," ChipIn-one/chipin-knowledge-base#<n>"," ChipIn-one/chipin-frontend#61",
+    " ChipIn-one/chipin-knowledge-base#61, #62"," https://github.com/ChipIn-one/chipin-knowledge-base/pull/61","ChipIn-one/chipin-knowledge-base#61",
+    " not needed"," not needed —"," not needed - "," not needed: CI only"," not needed—CI only"," Not needed — CI only",
+    " not needed — <reason>"," not needed — reason"," not needed — TBD"," not needed — n/a."," not needed — none"," not needed — ..."," not needed — <!-- why -->"," not needed — <!-- why"])
+    blocked("Knowledge base:"+value,"invalid Knowledge base: line");
+});
+test("#390 reconcilePR blocks an implementation PR without the line; release and Dependabot PRs are not asked for it",async()=>{
+  const run=body=>{const client=implementationRun({body});return runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);};
+  const ok=await run(implBody);
+  assert.equal(ok.outcome,"ok",ok.error?.message);assert.deepEqual(ok.receipt.blockers,[]);
+  const missing=await run(implBody.replace(/Knowledge base:.*\n/u,""));
+  assert.equal(missing.outcome,"blocked");assert.equal(missing.attempts,1);
+  assert.equal(missing.receipt.blockers.length,1);assert.match(missing.receipt.blockers[0],/^BODY: missing Knowledge base: line/u);
+  const release=releaseRun();
+  assert.equal((await runReconcile(release,relPolicy,20,RUN_SHA,runOpts(release,admitOk).opts)).outcome,"ok");
+  const dependabot=recordingClient(dependencyPR());
+  assert.equal((await runReconcile(dependabot,feOnlyPolicy,463,RUN_SHA,runOpts(dependabot,admitOk,{branches:undefined}).opts)).receipt.status,"SKIPPED");
 });

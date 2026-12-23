@@ -88,8 +88,9 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
         verifier: 'workflow-run', workflow: '.github/workflows/release-after-promote.yml', branch: 'master', job: 'receipt', payload: 'workers-app' },
     ],
     protection: 'ruleset',
-    requiredChecks: ['frontend-ci'],
-    release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' },
+    // the four checks of the live master ruleset (.github#390)
+    requiredChecks: ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks'],
+    release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v', tagProtection: 'ruleset' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'enabled',
       dependabot: 'required', agentRouting: 'required' },
@@ -112,7 +113,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.deepEqual(getRepositoryProfile(KB), {
     repository: KB, kind: 'docs', visibility: 'private', owner: null,
     branches: { default: 'master', integration: 'master', promotion: null },
-    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [],
+    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: [],
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'off',
       relationships: 'required', completion: 'automatic', milestones: 'off',
@@ -448,10 +449,20 @@ test('release.productionSource (.github#254): deploy-tag only, environment and c
     release: deploy({ environment: 'production-receipt', creator: 'github-actions[bot]' }) })])), 'REGISTRY_VALUE');
 });
 
+test('release.tagProtection (.github#390): optional, only ruleset, only for a record with releases', () => {
+  const ok = release => validateRegistry(document([record({ deploymentProfile: 'production', release })])).repositories[0].release;
+  const deploy = { strategy: 'deploy-tag', trigger: 'production-deploy' };
+  assert.deepEqual(ok({ ...deploy, tagProtection: 'ruleset' }), { ...deploy, tagPrefix: 'v', tagProtection: 'ruleset' });
+  assert.equal(Object.hasOwn(ok(deploy), 'tagProtection'), false);
+  for (const value of ['protection', true, null, '']) rejects(() => ok({ ...deploy, tagProtection: value }), 'REGISTRY_VALUE');
+  rejects(() => ok({ strategy: 'none', tagProtection: 'ruleset' }), 'REGISTRY_VALUE');
+});
+
 test('release decisions of 2026-10-21 are recorded for every registered repository', () => {
   const by = Object.fromEntries(loadRegistry().repositories.map(p => [p.repository, p.release]));
   // FE moved from semver-by-impact / promotion-merge to deploy tags with the master cutover (.github#216)
-  assert.deepEqual(by[FE], { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' });
+  // .github#390: its release tags are protected by a tag ruleset
+  assert.deepEqual(by[FE], { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v', tagProtection: 'ruleset' });
   // the backend production SHA source moved from release.productionSource to productionEvidence (chipin-backend#184)
   assert.deepEqual(by[BE], { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' });
   assert.deepEqual(by[META], { strategy: 'semver-by-impact', trigger: 'integration-merge', tagPrefix: 'v' });
