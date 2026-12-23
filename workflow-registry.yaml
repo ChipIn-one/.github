@@ -40,9 +40,11 @@ repositories:
       - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)
     protection: ruleset                # ruleset | protection | unavailable (Free + private)
-    requiredChecks: [frontend-ci]
+    # all checks of the master ruleset; only the conformance audit reads this list. design-approval exists on PR heads
+    # only, so nothing may wait for it on a master commit (.github#390)
+    requiredChecks: [frontend-ci, design-approval, semgrep, zizmor-gitleaks]
     # tag + GitHub Release after every successful production deploy; the tags arrive with #171/#172
-    release: { strategy: deploy-tag, trigger: production-deploy, tagPrefix: v }
+    release: { strategy: deploy-tag, trigger: production-deploy, tagPrefix: v, tagProtection: ruleset }   # v* tags cannot be moved or deleted
     capabilities:
       admission: required       # required | advisory | off
       developmentLink: required
@@ -74,8 +76,8 @@ repositories:
     branches: { default: master, integration: master }
     deploymentProfile: none
     completion: integration-merge       # the Issue closes after its linked PR merged into master (#179)
-    protection: unavailable
-    requiredChecks: []
+    protection: ruleset
+    requiredChecks: []                  # its ruleset requires a pull request, no status checks
     release: { strategy: none }                                                        # documents: no versions, no releases
     capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/.github

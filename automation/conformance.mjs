@@ -550,6 +550,19 @@ export function checkProtection(profile, rules, classic) {
   return findings;
 }
 
+// Release tags (.github#390): a record with release.tagProtection needs active tag rulesets that together forbid
+// update and deletion of every release tag. A ruleset with an exclude pattern does not count as covering them.
+const TAG_RULES = ['update', 'deletion'];
+export function checkReleaseTagProtection(profile, answer) {
+  if (!profile.release.tagProtection) return [];
+  if (answer.state === 'unreadable') return [finding('RELEASE_TAGS_UNVERIFIABLE', 'note', 'The audit token cannot read the tag rulesets of this repository.', 'Grant the audit token access to rulesets or verify by hand.')];
+  const pattern = `refs/tags/${profile.release.tagPrefix}*`;
+  const covering = (answer.rulesets ?? []).filter(r => !r.exclude.length && r.include.some(p => [pattern, 'refs/tags/*', '~ALL'].includes(p)));
+  const missing = TAG_RULES.filter(rule => !covering.some(r => r.rules.includes(rule)));
+  if (!missing.length) return [];
+  return [finding('RELEASE_TAGS_UNPROTECTED', 'drift', `No active tag ruleset for ${pattern} has the rules: ${missing.join(', ')}.`, `Create or fix the tag ruleset: include ${pattern}, no exclude, rules update and deletion.`)];
+}
+
 export function checkProjectPullRequests(profile, items) {
   const own = items.filter(i => i.repository === profile.repository);
   if (!own.length) return [];
@@ -645,6 +658,7 @@ export async function auditRepository(profile, source, shared) {
       ...checkDependabot(profile, profile.capabilities.dependabot === 'required' ? await source.repoFile(profile.repository, '.github/dependabot.yml', ref) ?? await source.repoFile(profile.repository, '.github/dependabot.yaml', ref) : null),
       ...checkRouting(profile, routing ? await source.repoFile(profile.repository, 'AGENTS.md', ref) : null, routing && contextPath ? await source.repoFile(profile.repository, contextPath, ref) : null, shared.routingCanon, contextPath),
       ...checkProtection(profile, await source.branchRules(profile.repository, ref), await source.classicProtection(profile.repository, ref)),
+      ...checkReleaseTagProtection(profile, profile.release.tagProtection ? await source.tagRulesets(profile.repository) : null),
       ...checkProjectPullRequests(profile, shared.projectPullRequests),
       ...checkIntake(profile, await source.openIssues(profile.repository)),
       ...checkClosedWithOpenPrs(await source.closedIssuesWithOpenPrs(profile.repository)),
@@ -968,6 +982,19 @@ export class GitHubConformanceSource {
       if (/404/.test(String(error.message)) && /Branch not protected/.test(String(error.message))) return { state: 'unprotected' };
       return { state: 'unreadable' };
     }
+  }
+  // active rulesets for tags; the list has no patterns or rules, so each one is read by id
+  async tagRulesets(repository) {
+    try {
+      const list = await this.client.listAll(`/repos/${repository}/rulesets?targets=tag`);
+      const rulesets = [];
+      for (const { id } of list.filter(r => r.target === 'tag' && r.enforcement === 'active')) {
+        const detail = await this.client.request(`/repos/${repository}/rulesets/${id}`);
+        const { include, exclude } = detail.conditions.ref_name;
+        rulesets.push({ include: [...include], exclude: [...exclude], rules: detail.rules.map(r => r.type) });
+      }
+      return { state: 'ok', rulesets };
+    } catch (error) { return { state: notAvailable(error) ? 'unavailable' : 'unreadable' }; }
   }
   async projectPullRequests() {
     const rows = [];

@@ -4,7 +4,7 @@ import test from 'node:test';
 
 import {
   GitHubConformanceSource, GitHubConformanceStore, RELEASE_TAGS_CHECKED, audit, checkCallers, checkRelease, checkCompletionCaller, checkCompletionSweep, checkDependabot, checkIntake, checkMergedPastRed,
-  checkPins, checkProjectPullRequests, checkClosedBeforeProduction, closedBeforeProductionCandidates, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, checkProtection, checkRouting, extractPins, extractRoutingBlock, loadContextPaths, main, parseMarker, renderIssue,
+  checkPins, checkProjectPullRequests, checkClosedBeforeProduction, closedBeforeProductionCandidates, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, checkProtection, checkReleaseTagProtection, checkRouting, extractPins, extractRoutingBlock, loadContextPaths, main, parseMarker, renderIssue,
   checkProductionRelease, completionSweepCovers, readProductionReleaseFacts, readReleaseFacts, releaseBranchOf, renderSummary, sortTags, touchesCapability, upsertIssues, workflowTriggers,
 } from './conformance.mjs';
 import { getRepositoryProfile, loadRegistry, validateRegistry } from './registry.mjs';
@@ -22,6 +22,9 @@ const uses = (name, sha, comment = '') => `        uses: ChipIn-one/.github/auto
 const releaseUses = (sha, comment = '') => `    uses: ChipIn-one/.github/.github/workflows/release.yml@${sha}${comment ? ` # ${comment}` : ''}`;
 const workflow = (...lines) => ({ path: '.github/workflows/x.yml', text: lines.join('\n') });
 const checks = findings => findings.map(f => f.check);
+const FE_CHECKS = ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks'];
+// the live tag ruleset of chipin-frontend (chipin-frontend#1552)
+const TAG_RULESET = { include: ['refs/tags/v*'], exclude: [], rules: ['update', 'deletion'] };
 const ROUTING_START = '<!-- ai-workflow:agents-routing:start -->';
 const ROUTING_END = '<!-- ai-workflow:agents-routing:end -->';
 const ROUTING = `${ROUTING_START}\nChipIn AI routing: start at the organization canon [FLOW.md](https://github.com/ChipIn-one/.github/blob/master/docs/workflow/FLOW.md). If the canon cannot be read, stop.\n${ROUTING_END}`;
@@ -434,12 +437,12 @@ test('protection: unavailable is a note, stale registry is drift, checks must be
   const na = { state: 'unavailable' };
   assert.deepEqual(checkProtection(profile(BE), na, na).map(f => [f.check, f.severity]), [['PROTECTION_UNAVAILABLE', 'note']]);
   assert.deepEqual(checks(checkProtection(profile(BE), { state: 'ok', rules: [], requiredChecks: [] }, na)), ['PROTECTION_REGISTRY_STALE']);
-  assert.deepEqual(checks(checkProtection(profile(KB), na, { state: 'unprotected' })), ['PROTECTION_REGISTRY_STALE']);
+  assert.deepEqual(checks(checkProtection(profile(NOTIF), na, { state: 'unprotected' })), ['PROTECTION_REGISTRY_STALE']);
   const meta = { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'] };
   assert.deepEqual(checkProtection(profile(META), meta, { state: 'unprotected' }), []);
   assert.deepEqual(checks(checkProtection(profile(META), { ...meta, requiredChecks: [] }, { state: 'unprotected' })), ['REQUIRED_CHECKS_MISSING']);
   assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: ['required_status_checks'], requiredChecks: ['evaluate-fixtures'] }, { state: 'unprotected' })), ['RULESET_NO_PULL_REQUEST']);
-  const fe = checkProtection(profile(FE), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'ok', requiredChecks: ['frontend-ci'] });
+  const fe = checkProtection(profile(FE), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'ok', requiredChecks: FE_CHECKS });
   assert.deepEqual(fe.map(f => [f.check, f.severity]), [['PROTECTION_MECHANISM', 'note']], 'classic protection satisfies the required check');
   assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'unprotected' }).filter(f => f.severity === 'drift')), ['REQUIRED_CHECKS_MISSING']);
   assert.deepEqual(checkProtection(profile(META), { state: 'unreadable' }, { state: 'unreadable' }).map(f => f.check), ['PROTECTION_UNVERIFIABLE']);
@@ -453,6 +456,70 @@ test('protection: an unreadable mechanism turns missing required checks into a n
   assert.match(fe[0].message, /classic branch protection/);
   assert.deepEqual(checkProtection(profile(FE), { state: 'unreadable' }, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['PROTECTION_UNVERIFIABLE']);
   assert.deepEqual(checkProtection(profile(FE), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'PROTECTION_MECHANISM'], 'both readable and still missing: real drift');
+});
+
+test('protection: every required check of the frontend ruleset must be enforced; the KB ruleset requires no checks (.github#390)', () => {
+  const live = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks'], requiredChecks: FE_CHECKS };
+  assert.deepEqual(checkProtection(profile(FE), live, { state: 'unreadable' }), []);
+  const fewer = checkProtection(profile(FE), { ...live, requiredChecks: ['frontend-ci', 'semgrep'] }, { state: 'unprotected' });
+  assert.deepEqual(checks(fewer), ['REQUIRED_CHECKS_MISSING']);
+  assert.match(fewer[0].message, /design-approval, zizmor-gitleaks/);
+  const kb = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request'], requiredChecks: [] };
+  assert.deepEqual(checkProtection(profile(KB), kb, { state: 'unprotected' }), []);
+});
+
+test('release tags: a missing or incomplete tag ruleset is drift, an unreadable one is a note (.github#390)', () => {
+  const check = (...rulesets) => checkReleaseTagProtection(profile(FE), { state: 'ok', rulesets });
+  assert.deepEqual(check(TAG_RULESET), []);
+  for (const include of ['refs/tags/*', '~ALL']) assert.deepEqual(check({ ...TAG_RULESET, include: [include] }), [], include);
+  assert.deepEqual(check({ ...TAG_RULESET, rules: ['update'] }, { ...TAG_RULESET, rules: ['deletion'] }), [], 'rulesets add up');
+  for (const [rulesets, missing] of [
+    [[], /update, deletion/],
+    [[{ ...TAG_RULESET, include: ['refs/tags/x*'] }], /update, deletion/],
+    [[{ ...TAG_RULESET, exclude: ['refs/tags/v1*'] }], /update, deletion/],
+    [[{ ...TAG_RULESET, rules: ['deletion'] }], /: update\./],
+    [[{ ...TAG_RULESET, rules: ['update', 'creation'] }], /: deletion\./],
+  ]) {
+    const found = check(...rulesets);
+    assert.deepEqual(found.map(f => [f.check, f.severity]), [['RELEASE_TAGS_UNPROTECTED', 'drift']], JSON.stringify(rulesets));
+    assert.match(found[0].message, missing);
+  }
+  assert.deepEqual(checkReleaseTagProtection(profile(FE), { state: 'unavailable' }).map(f => [f.check, f.severity]), [['RELEASE_TAGS_UNPROTECTED', 'drift']]);
+  assert.deepEqual(checkReleaseTagProtection(profile(FE), { state: 'unreadable' }).map(f => [f.check, f.severity]), [['RELEASE_TAGS_UNVERIFIABLE', 'note']]);
+  for (const name of [BE, KB, META, NOTIF]) assert.deepEqual(checkReleaseTagProtection(profile(name), null), [], `${name} does not ask for it`);
+});
+
+test('audit: the tag ruleset is read for the frontend only and its absence makes the record DRIFT (.github#390)', async () => {
+  const clean = await audit({ source: fakeSource() });
+  assert.equal(clean.repositories.find(r => r.repository === FE).status, 'CONFORMANT');
+  const missing = await audit({ source: fakeSource({ tagRulesets: async () => ({ state: 'ok', rulesets: [] }) }), repositories: [FE] });
+  assert.equal(missing.repositories[0].status, 'DRIFT');
+  assert.deepEqual(checks(missing.repositories[0].findings), ['RELEASE_TAGS_UNPROTECTED']);
+  const unreadable = await audit({ source: fakeSource({ tagRulesets: async () => ({ state: 'unreadable' }) }), repositories: [FE] });
+  assert.equal(unreadable.repositories[0].status, 'CONFORMANT');
+  assert.ok(checks(unreadable.repositories[0].notes).includes('RELEASE_TAGS_UNVERIFIABLE'));
+});
+
+test('GitHubConformanceSource.tagRulesets reads the active tag rulesets with their patterns and rules', async () => {
+  const detail = { target: 'tag', enforcement: 'active', conditions: { ref_name: { include: ['refs/tags/v*'], exclude: [] } }, rules: [{ type: 'update' }, { type: 'deletion' }] };
+  const source = (list, one = detail) => {
+    const answer = value => { if (value instanceof Error) throw value; return value; };
+    const calls = [];
+    return { calls, src: new GitHubConformanceSource({ listAll: async path => { calls.push(path); return answer(list); }, request: async path => { calls.push(path); return answer(one); } }) };
+  };
+  const { src, calls } = source([{ id: 1, target: 'branch', enforcement: 'active' }, { id: 2, target: 'tag', enforcement: 'disabled' },
+    { id: 3, target: 'tag', enforcement: 'evaluate' }, { id: 4, target: 'tag', enforcement: 'active' }]);
+  assert.deepEqual(await src.tagRulesets('R'), { state: 'ok', rulesets: [TAG_RULESET] });
+  assert.deepEqual(calls, ['/repos/R/rulesets?targets=tag', '/repos/R/rulesets/4']);
+  assert.deepEqual(await source([]).src.tagRulesets('R'), { state: 'ok', rulesets: [] });
+  const active = [{ id: 4, target: 'tag', enforcement: 'active' }];
+  for (const [list, one, state] of [
+    [new Error('GET x -> 403: {"message":"Upgrade to GitHub Pro or make this repository public"}'), detail, 'unavailable'],
+    [new Error('GET x -> 403: {"message":"Resource not accessible"}'), detail, 'unreadable'],
+    [active, new Error('GET x -> 404: {"message":"Not Found"}'), 'unreadable'],
+    [active, { ...detail, rules: undefined }, 'unreadable'],
+    [active, { ...detail, conditions: undefined }, 'unreadable'],
+  ]) assert.deepEqual(await source(list, one).src.tagRulesets('R'), { state });
 });
 
 test('audit: a token without checks:read downgrades only the red-check verification, other read failures stay UNREADABLE', async () => {
@@ -509,7 +576,8 @@ function fakeSource(over = {}) {
     productionState: async () => ({ sha: V1, label: 'test' }),
     releasePlan: async () => { throw new Error('a tagged production SHA needs no release plan'); },
     branchRules: async repo => (repo === META ? { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'] } : repo === FE ? { state: 'ok', rules: [], requiredChecks: [] } : na),
-    classicProtection: async repo => (repo === FE ? { state: 'ok', requiredChecks: ['frontend-ci'] } : repo === META ? { state: 'unprotected' } : na),
+    classicProtection: async repo => (repo === FE ? { state: 'ok', requiredChecks: FE_CHECKS } : repo === META ? { state: 'unprotected' } : na),
+    tagRulesets: async repo => { assert.equal(repo, FE, 'read only where the registry asks for it'); return { state: 'ok', rulesets: [TAG_RULESET] }; },
     openIssues: async () => [],
     closedIssuesWithOpenPrs: async () => [],
     recentlyClosedIssues: async () => ({ issues: [], truncated: false }),
