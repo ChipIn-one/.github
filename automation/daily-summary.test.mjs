@@ -13,27 +13,31 @@ const FE = 'ChipIn-one/chipin-frontend';
 const BE = 'ChipIn-one/chipin-backend';
 const KB = 'ChipIn-one/chipin-knowledge-base';
 const registry = loadRegistry();
+const DAY = 86_400_000;
 const hoursAgo = hours => new Date(NOW - hours * 3_600_000).toISOString();
 
 // Rows as readSummary returns them.
-const issue = (number, more = {}) => ({ number, type: 'Task', priority: 'P0', severity: null, status: 'Todo', epic: false, ...more });
+const issue = (number, more = {}) => ({ number, title: `Title ${number}`, createdAt: NOW - DAY, type: 'Task', priority: 'P0', severity: null, status: 'Todo', epic: false, ...more });
+const pr = (number, days) => ({ number, createdAt: NOW - days * DAY });
 const repo = (repository, more = {}) => ({ repository, issues: [], openPullRequests: [], merged: 0, ...more });
 const numbers = line => [...line.matchAll(/\|#(\d+)>/g)].map(([, number]) => Number(number));
 /** The text of every block of the message. */
 const texts = summary => buildMessage(summary, NOW).blocks.map(({ text }) => text.text);
 /** The lines of one repository below its heading. */
-const linesOf = issues => texts([repo(FE, { issues })]).join('\n\n').split('\n').slice(3);
-const labels = lines => lines.map(line => /^\*(.+?):\*/.exec(line)[1]);
+const linesOf = issues => texts([repo(FE, { issues })]).join('\n').split('\n').slice(3);
+/** What the reader sees: a link is its text. */
+const plain = text => text.replace(/<[^|>]*\|([^>]*)>/g, '$1');
 
 // GraphQL nodes as GitHub returns them; a value of another field kind is an empty object.
-const node = (number, { type = 'Task', priority = 'P0', severity = null, status = 'Todo', subIssues = 0, project = 5, archived = false } = {}) => {
+const node = (number, { type = 'Task', priority = 'P0', severity = null, status = 'Todo', subIssues = 0, project = 5, archived = false, title = `Title ${number}`, createdAt = hoursAgo(24) } = {}) => {
   const values = [{}, ...Object.entries({ Priority: priority, Severity: severity }).filter(([, name]) => name).map(([field, name]) => ({ name, field: { name: field } }))];
   const items = project ? [{ isArchived: archived, project: { number: project }, fieldValueByName: status && { name: status } }] : [];
   return {
-    number, issueType: type && { name: type }, subIssuesSummary: { total: subIssues },
+    number, title, createdAt, issueType: type && { name: type }, subIssuesSummary: { total: subIssues },
     issueFieldValues: { totalCount: values.length, nodes: values }, projectItems: { totalCount: items.length, nodes: items },
   };
 };
+const openPr = number => ({ number, createdAt: hoursAgo(24) });
 const page = (nodes, { totalCount = nodes.length, next = null } = {}) => ({ totalCount, pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes });
 
 /** Answers by query name, repository and cursor: { [repository]: { OpenIssues: [page, ...], ... } }. */
@@ -53,115 +57,197 @@ function fakeClient(data) {
 }
 const read = data => readSummary({ client: fakeClient(data), registry, now: NOW });
 
-test('one section per repository in registry order, each number a link, empty lines and repositories left out', () => {
+const HEADING = '🗓️ *Open work, 25 December*';
+const PROJECT = 'https://github.com/orgs/ChipIn-one/projects/5/views/1?filterQuery=';
+const project = (repository, filter, text) => `<${PROJECT}${encodeURIComponent(`repo:${repository} is:issue is:open ${filter}`)}|${text}>`;
+const pulls = (repository, query, text) => `<https://github.com/${repository}/pulls?q=${encodeURIComponent(query)}|${text}>`;
+const WAITING = 'status:Todo,Backlog no:sub-issues-progress';
+
+test('the exact message: titled lines, the other P1, pull requests and counts, every number a link', () => {
+  const bug = (number, more) => issue(number, { priority: 'P1', type: 'Bug', severity: 'Major', ...more });
   const message = buildMessage([
-    repo(FE, {
-      issues: [issue(1, { type: 'Bug', severity: 'Major' }), issue(2, { priority: 'P1' }), issue(3, { priority: 'P2' }), issue(4, { status: 'In Progress' }), issue(5, { status: 'Awaiting release' }), issue(6, { priority: 'P3' })],
-      openPullRequests: [8, 7], merged: 3,
+    repo(FE, { issues: [issue(9, { priority: 'P3' }), issue(10, { priority: null, status: null })] }), // nothing to show
+    repo(BE, {
+      issues: [
+        issue(301, { type: 'Bug', severity: 'Critical' }), bug(371), bug(356), bug(357), bug(372), bug(373),
+        issue(400, { priority: 'P2', type: 'Bug', severity: 'Minor' }), issue(401, { priority: 'P2' }), issue(402, { priority: 'P3', type: 'Bug', severity: 'Minor' }),
+        issue(403, { status: 'In Progress' }), issue(404, { status: 'Awaiting release' }),
+      ],
+      openPullRequests: [pr(380, 1), pr(349, 8), pr(296, 30), pr(337, 9)], merged: 28,
     }),
-    repo(BE, { issues: [issue(9, { priority: 'P3' })] }),
     repo(KB, { merged: 1 }),
-    repo('ChipIn-one/.github', { openPullRequests: [10] }),
   ], NOW);
-  const url = 'https://github.com/ChipIn-one/chipin-frontend';
-  const sections = [[
-    ':spiral_calendar_pad: *Open work, 25 December*',
-  ], [
-    '*Frontend*',
-    `*P0 Bug (1):* <${url}/issues/1|#1>`,
-    `*P1 Task (1):* <${url}/issues/2|#2>`,
-    `*P2 (1):* <${url}/issues/3|#3>`,
-    `*In progress (1):* <${url}/issues/4|#4>`,
-    `*Open PRs (2):* <${url}/pull/7|#7> <${url}/pull/8|#8>`,
-    `*Awaiting release (1):* <${url}/issues/5|#5>`,
-    '*Merged 24h:* 3',
-  ], [
-    '*Knowledge base*',
-    '*Merged 24h:* 1',
-  ], [
-    '*.github*',
-    '*Open PRs (1):* <https://github.com/ChipIn-one/.github/pull/10|#10>',
-  ]];
-  assert.deepEqual(message, {
-    text: 'Open work, 25 December',
-    blocks: sections.map(lines => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text: lines.join('\n') } })),
-  });
-  assert.deepEqual(texts([repo(FE)]), [':spiral_calendar_pad: *Open work, 25 December*', 'No open work.']);
+  const url = `https://github.com/${BE}`;
+  const old = 'is:pr is:open created:<2026-12-18T03:07:00Z';
+  const merged = 'is:pr is:merged merged:>=2026-12-24T03:07:00Z';
+  assert.deepEqual(message, { text: 'Open work, 25 December', blocks: [{ type: 'section', expand: true, text: { type: 'mrkdwn', text: [
+    HEADING,
+    '',
+    '⚙️ *Backend*',
+    `:alert: <${url}/issues/301|#301> Title 301`,
+    `:gachi-bass: <${url}/issues/356|#356> Title 356`,
+    `:gachi-bass: <${url}/issues/357|#357> Title 357`,
+    `:gachi-bass: <${url}/issues/371|#371> Title 371`,
+    `➕ ${project(BE, `priority:P1 ${WAITING}`, '2 more P1')}`,
+    `:dumaju: ${pulls(BE, 'is:pr is:open', '4 PRs')} · :rage-face: ${pulls(BE, old, '3 stuck over a week')}: <${url}/pull/296|#296> <${url}/pull/337|#337> <${url}/pull/349|#349>`,
+    [
+      `:idinahuipon: ${project(BE, `priority:P2 ${WAITING}`, '2 P2')}`,
+      `🚧 ${project(BE, 'status:"In Progress"', '1 in progress')}`,
+      `:trol-facel: ${project(BE, 'status:"Awaiting release"', '1 awaiting release')}`,
+      `:amaze-gachi: ${pulls(BE, merged, '28 merged')}`,
+      `:vsem-pohui: ${project(BE, `type:Bug severity:Minor ${WAITING}`, '2 minor bugs')}`,
+    ].join(' · '),
+    '',
+    '📚 *Knowledge base*',
+    `:amaze-gachi: ${pulls(KB, merged, '1 merged')}`,
+  ].join('\n') } }] });
+  assert.deepEqual(texts([repo(FE)]), [`${HEADING}\n\nNo open work.`]);
   assert.match(buildMessage([], Date.parse('2026-12-24T17:00:00Z')).text, /25 December/, 'the date is the one in +07');
 });
 
-test('P0 and P1 have one line per type, P2 one line for all types', () => {
-  const types = ['Task', null, 'Zeta', 'Feature', 'Epic', 'Bug'];
-  const issues = ['P2', 'P1', 'P0'].flatMap((priority, at) => types.map((type, index) => issue(10 * at + index + 1, { priority, type })));
-  const each = ['Bug (1)', 'Feature (1)', 'Task (1)', 'Epic (1)', 'No type (1)', 'Zeta (1)'];
-  assert.deepEqual(labels(linesOf(issues)), [...each.map(l => `P0 ${l}`), ...each.map(l => `P1 ${l}`), 'P2 (6)']);
+test('repositories: the order and emoji of the message, then any other by its short name', () => {
+  const order = ['ChipIn-one/z-new', 'ChipIn-one/a&new', ...summaryRepositories(registry)];
+  const [text] = texts(order.map(repository => repo(repository, { merged: 1 })));
+  assert.deepEqual(plain(text).split('\n\n').slice(1).map(part => part.split('\n')[0]),
+    ['🎨 *Frontend*', '⚙️ *Backend*', '🍏 *iOS*', '🤖 *Android*', '📚 *Knowledge base*', '🛠️ *.github*', '*a&amp;new*', '*z-new*']);
 });
 
-test('order: bugs first by severity, then by number', () => {
-  const bug = (number, severity) => issue(number, { type: 'Bug', severity });
-  const bugs = [bug(1, null), bug(2, 'Minor'), bug(9, 'Critical'), bug(3, 'Critical'), bug(4, 'Major')];
-  assert.deepEqual(numbers(linesOf(bugs)[0]), [3, 9, 4, 2, 1]);
-  assert.deepEqual(numbers(linesOf([issue(12), issue(5), issue(100)])[0]), [5, 12, 100]);
-  assert.deepEqual(numbers(linesOf([issue(1), issue(2, { type: 'Feature' }), bug(8, null), bug(9, 'Major')].map(i => ({ ...i, priority: 'P2' })))[0]), [9, 8, 1, 2]);
+test('order: Bug by severity, Feature, Task, any other type; the older first', () => {
+  const bug = (number, severity, more) => issue(number, { type: 'Bug', severity, ...more });
+  const rows = [
+    issue(1, { type: null }), issue(2), issue(3, { type: 'Feature' }), bug(4, null), bug(5, 'Minor'), bug(6, 'Major'),
+    bug(7, 'Critical'), bug(8, 'Critical', { createdAt: NOW - 1_000 * DAY }), issue(9, { createdAt: NOW - 1_000 * DAY }), issue(10, { type: 'Feature', severity: 'Critical' }),
+  ];
+  assert.deepEqual(linesOf(rows).slice(0, 10).flatMap(numbers), [8, 7, 6, 5, 4, 3, 10, 9, 2, 1]);
 });
 
-test('limits: 10 numbers, 5 for P2, then +N more', () => {
+test('every P0 has a line, P1 at most three; an emoji per type', () => {
   const many = (count, more) => Array.from({ length: count }, (_, i) => issue(i + 1, more));
-  for (const [more, limit] of [[{}, 10], [{ priority: 'P1' }, 10], [{ priority: 'P2' }, 5], [{ status: 'In Progress' }, 10], [{ status: 'Awaiting release' }, 10]]) {
-    const [exact] = linesOf(many(limit, more));
-    assert.equal(numbers(exact).length, limit);
-    assert.doesNotMatch(exact, /more/);
-    const [over] = linesOf(many(limit + 2, more));
-    assert.equal(numbers(over).length, limit);
-    assert.match(over, new RegExp(`\\(${limit + 2}\\):.* \\+2 more$`));
-  }
-  const [, text] = texts([repo(FE, { openPullRequests: many(13).map(i => i.number) })]);
-  assert.match(text, /\*Open PRs \(13\):\*.* \+3 more$/);
+  assert.deepEqual(linesOf(many(12)).map(plain), many(12).map(({ number }) => `:alert: #${number} Title ${number}`), 'P0 without P1');
+  assert.deepEqual(linesOf(many(3, { priority: 'P1' })).map(plain), ['🔧 #1 Title 1', '🔧 #2 Title 2', '🔧 #3 Title 3']);
+  assert.deepEqual(linesOf(many(4, { priority: 'P1' })).map(plain).slice(2), ['🔧 #3 Title 3', '➕ 1 more P1']);
+  const types = ['Bug', 'Feature', 'Task', 'Epic', null];
+  const emoji = types.map(type => linesOf([issue(1, { priority: 'P1', type })])[0].split(' ')[0]);
+  assert.deepEqual(emoji, [':gachi-bass:', '✨', '🔧', '🔧', '🔧']);
+  assert.deepEqual(linesOf([issue(1), issue(2), issue(3, { priority: 'P1' })]).map(plain), [':alert: #1 Title 1', ':alert: #2 Title 2', '🔧 #3 Title 3']);
 });
 
-test('P0 to P2 hold only Todo and Backlog without parents; the status lines hold every Issue with the status', () => {
+test('titles, P2 and minor bugs hold only Todo and Backlog without parents; the status counts hold every Issue', () => {
+  const minor = { type: 'Bug', severity: 'Minor', priority: 'P3' };
   const lines = linesOf([
     issue(1), issue(2, { status: 'Backlog' }), issue(3, { status: null }), issue(4, { status: 'Done' }), issue(5, { epic: true }), issue(6, { priority: null }),
     issue(7, { status: 'In Progress', epic: true }), issue(8, { status: 'In Progress', priority: null }), issue(9, { status: 'Awaiting release', epic: true, type: null }),
+    issue(10, minor), issue(11, { ...minor, status: 'In Progress' }), issue(12, { ...minor, epic: true }), issue(13, { ...minor, type: 'Task' }), issue(14, { priority: 'P2', epic: true }),
   ]);
-  assert.deepEqual(lines.map(line => [/^\*(.+?):\*/.exec(line)[1], numbers(line)]), [['P0 Task (2)', [1, 2]], ['In progress (2)', [7, 8]], ['Awaiting release (1)', [9]]]);
+  assert.deepEqual(lines.map(plain), [':alert: #1 Title 1', ':alert: #2 Title 2', '🚧 3 in progress · :trol-facel: 1 awaiting release · :vsem-pohui: 1 minor bug']);
 });
 
-test('external values are escaped and an unknown repository keeps its name', () => {
-  const [, text] = texts([repo('ChipIn-one/new-repo', { issues: [issue(1, { type: '<!channel> & *x*' })] })]);
-  assert.match(text, /^\*new-repo\*\n\*P0 &lt;!channel&gt; &amp; x \(1\):\* </);
+test('pull requests: singular, older than exactly 7 days, oldest first, five numbers then a linked rest', () => {
+  const line = openPullRequests => texts([repo(FE, { openPullRequests })])[0].split('\n')[3];
+  assert.equal(plain(line([pr(1, 7)])), ':dumaju: 1 PR', 'exactly 7 days is not older');
+  assert.equal(plain(line([{ number: 1, createdAt: NOW - 7 * DAY - 1 }])), ':dumaju: 1 PR · :rage-face: 1 stuck over a week: #1');
+  const many = count => Array.from({ length: count }, (_, i) => pr(i + 1, 10 + i));
+  assert.equal(plain(line(many(5))), ':dumaju: 5 PRs · :rage-face: 5 stuck over a week: #5 #4 #3 #2 #1');
+  const seven = line(many(7));
+  assert.equal(plain(seven), ':dumaju: 7 PRs · :rage-face: 7 stuck over a week: #7 #6 #5 #4 #3 +2');
+  assert.ok(seven.endsWith(` ${pulls(FE, 'is:pr is:open created:<2026-12-18T03:07:00Z', '+2')}`));
 });
 
-test('a long repository continues in the next section: no line lost, moved or cut', () => {
-  const types = Array.from({ length: 12 }, (_, i) => `Type ${String(i).padStart(2, '0')}`);
-  const issues = types.flatMap((type, at) => Array.from({ length: 10 }, (_, i) => issue(1000 + at * 10 + i, { type })));
-  const [, ...sections] = texts([repo(FE, { issues }), repo(KB, { merged: 1 })]);
-  assert.equal(sections.pop(), '*Knowledge base*\n*Merged 24h:* 1', 'the next repository starts its own section');
-  assert.ok(sections.length > 1);
-  for (const section of sections) assert.ok(section.length <= MAX_BLOCK_LENGTH, String(section.length));
-  const [title, ...lines] = sections.join('\n').split('\n');
-  assert.equal(title, '*Frontend*');
-  assert.deepEqual(labels(lines), types.map(type => `P0 ${type} (10)`));
-  assert.deepEqual(lines.flatMap(numbers), issues.map(({ number }) => number));
-  // a section is closed only when the next line does not fit
-  sections.slice(1).forEach((section, at) => assert.ok(sections[at].length + 1 + section.split('\n')[0].length > MAX_BLOCK_LENGTH));
+test('links: queries are encoded, whole seconds, and the Project is the one of the registry', () => {
+  assert.ok(PROJECT.includes(`/ChipIn-one/projects/${registry.project.number}/`));
+  const issues = [issue(1), issue(2, { priority: 'P2' }), ...[3, 4, 5, 6].map(n => issue(n, { priority: 'P1' })), issue(7, { status: 'In Progress' }), issue(8, { status: 'Awaiting release' }), issue(9, { type: 'Bug', severity: 'Minor' })];
+  const text = buildMessage([repo(FE, { issues, merged: 2, openPullRequests: [pr(1, 9)] })], NOW + 1).blocks[0].text.text;
+  const links = [...text.matchAll(/<([^>]*)>/g)].map(([, link]) => link.split('|'));
+  assert.equal(links.length, 14);
+  for (const link of links) {
+    assert.equal(link.length, 2);
+    assert.match(link[0], /^https:\/\/github\.com\/[\w.\-/%?=!*'()]+$/);
+  }
+  const queries = links.map(([url]) => new URL(url).searchParams.get('q')).filter(Boolean);
+  assert.deepEqual(queries, ['is:pr is:open', 'is:pr is:open created:<2026-12-18T03:07:01Z', 'is:pr is:merged merged:>=2026-12-24T03:07:01Z']);
+  // no digit outside a link, but for the names P0 to P2 and the date
+  assert.doesNotMatch(text.replace(/<[^>]*>( Title \d+)?/g, '').replace('25 December', ''), /\d/);
 });
 
-test('a section and a line hold exactly 3,000 characters; a longer line is refused', () => {
+test('a title is one short line without markup, mentions, emoji codes or links', () => {
+  const titleOf = title => linesOf([issue(1, { title })])[0].replace(/^:alert: <[^>]*> /, '');
+  const Z = '\u200B';
+  const cases = {
+    'Plain title: works, 50% & more': 'Plain title: works, 50% &amp; more',
+    '  a\n\nb\t c\u0000d\u2028e  ': 'a b c d e',
+    'a\u202Eb\u2066c\u200Fd\u200Be\uFEFF': 'abcde',
+    'x\uD83D y': 'x y',
+    '*bold* _it_ ~old~ `code` ```x``` __y__': 'bold it old code x y',
+    'keep snake_case_name and `daily_summary_`': 'keep snake_case_name and daily_summary',
+    '> quoted': 'quoted',
+    '>>> - nested': 'nested',
+    '- item': 'item',
+    '* item': 'item',
+    '• item': 'item',
+    '1. item': 'item',
+    '-5 is a number': '-5 is a number',
+    'hi @name and @\u200Bhere': `hi @${Z}name and @${Z}here`,
+    '<!here> <@U123> <!subteam^S1|x> <https://x|y>': `&lt;!here&gt; &lt;@${Z}U123&gt; &lt;!subteam^S1|x&gt; &lt;https:${Z}//x|y&gt;`,
+    '&lt;!channel&gt;': '&amp;lt;!channel&amp;gt;',
+    'a :alert: b ::+1:: #general': `a :${Z}alert: b :${Z}:${Z}+1:${Z}: #${Z}general`,
+    'see https://evil.example/a or www.x.io, chipin.one': `see https:${Z}//evil.${Z}example/a or www.${Z}x.${Z}io, chipin.${Z}one`,
+    ':*alert*:': `:${Z}alert:`,
+    '': '(no title)',
+    ' \u200B\n*_~`` ': '(no title)',
+  };
+  for (const [title, expected] of Object.entries(cases)) assert.equal(titleOf(title), expected, JSON.stringify(title));
+  assert.equal(titleOf('x'.repeat(70)), 'x'.repeat(70));
+  assert.equal(titleOf('x'.repeat(71)), `${'x'.repeat(69)}…`);
+  assert.equal(titleOf(`${'x'.repeat(68)} yy`), `${'x'.repeat(68)}…`, 'no space before the ellipsis');
+  assert.equal(titleOf('😀'.repeat(80)), `${'😀'.repeat(69)}…`);
+  assert.equal(titleOf('&'.repeat(80)), `${'&amp;'.repeat(69)}…`);
+});
+
+/** A repository whose heading and lines have exactly `length` characters. */
+const LINE = ':alert: <https://github.com/ChipIn-one/r00/issues/1000|#1000> '.length + 1; // with its line break
+function sized(name, length) {
+  const rest = length - `*${name}*`.length;
+  const count = Math.ceil(rest / (LINE + 70));
+  const titles = rest - count * LINE;
+  return repo(`ChipIn-one/${name}`, { issues: Array.from({ length: count }, (_, i) => issue(1000 + i, { title: 'x'.repeat(Math.floor((titles + i) / count)) })) });
+}
+const headings = text => [...text.matchAll(/^\*(r\d\d)\*$/gm)].map(([, name]) => name);
+
+test('sections break between repositories and only where the limit needs it', () => {
+  const sections = texts(['r01', 'r02', 'r03', 'r04', 'r05'].map(name => sized(name, 1_400)));
+  assert.deepEqual(sections.map(headings), [['r01', 'r02'], ['r03', 'r04'], ['r05']]);
+  assert.deepEqual(sections.map(text => text.length), [HEADING.length + 2 + 1_400 + 2 + 1_400, 2_802, 1_400]);
+});
+
+test('a section holds exactly 3,000 characters; a longer repository continues in the next one, and no line is lost, moved or cut', () => {
   assert.equal(MAX_BLOCK_LENGTH, 3_000);
-  const typed = length => [repo(FE, { issues: [issue(1, { type: 'x'.repeat(length) })] })];
-  const rest = texts(typed(1))[1].length - 1; // the section without the type name
-  assert.deepEqual(texts(typed(3_000 - rest)).slice(1).map(text => text.length), [3_000]);
-  const title = '*Frontend*'.length;
-  assert.deepEqual(texts(typed(3_000 - rest + 1)).slice(1).map(text => text.length), [title, 3_000 - title], 'one character more moves the line');
-  const longest = 3_000 - (rest - title - 1);
-  assert.deepEqual(texts(typed(longest)).slice(1).map(text => text.length), [title, 3_000]);
-  assert.throws(() => texts(typed(longest + 1)), { name: 'OwnError', message: 'a line of the message is longer than Slack accepts (3001 characters)' });
+  const room = 3_000 - HEADING.length - 2;
+  const lengths = summary => texts(summary).map(text => text.length);
+  assert.deepEqual(lengths([sized('r01', room)]), [3_000]);
+  assert.deepEqual(lengths([sized('r01', room + 1)]), [HEADING.length, room + 1]);
+  assert.deepEqual(lengths([sized('r01', 3_000)]), [HEADING.length, 3_000]);
+  const [title, ...sections] = texts([sized('r01', 3_001)]);
+  assert.equal(title, HEADING);
+  assert.equal(sections.length, 2);
+
+  const big = sized('r01', 8_000);
+  const [, ...parts] = texts([big, sized('r02', 300)]);
+  for (const part of parts) assert.ok(part.length <= MAX_BLOCK_LENGTH, String(part.length));
+  parts.slice(1).forEach((part, at) => assert.ok(parts[at].length + 1 + part.split('\n')[0].length > MAX_BLOCK_LENGTH));
+  assert.deepEqual(parts.join('\n').split('\n\n')[0].split('\n').slice(1).flatMap(numbers), big.issues.map(({ number }) => number));
+  assert.deepEqual(headings(parts.at(-1)), ['r02'], 'the next repository follows after an empty line');
+});
+
+test('a line holds at most 3,000 characters', () => {
+  const named = length => [repo(`ChipIn-one/${'x'.repeat(length)}`, { issues: [issue(1000, { title: 'x' })] })];
+  const longest = 3_000 - LINE + 'r00'.length;
+  assert.deepEqual(texts(named(longest)).map(text => text.length), [HEADING.length, longest + 2, 3_000]);
+  assert.throws(() => texts(named(longest + 1)), { name: 'OwnError', message: 'a line of the message is longer than Slack accepts (3001 characters)' });
 });
 
 test('a message has at most 50 blocks', () => {
   assert.equal(MAX_BLOCKS, 50);
-  const many = count => Array.from({ length: count }, (_, i) => repo(`ChipIn-one/r${i}`, { merged: 1 }));
+  const many = count => Array.from({ length: count }, (_, i) => sized(`r${String(i).padStart(2, '0')}`, 2_990));
   assert.equal(texts(many(49)).length, 50);
   assert.throws(() => texts(many(50)), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
 });
@@ -178,14 +264,14 @@ test('reads every page and only the fields of Project #5', async () => {
       page([node(1, { type: 'Bug', severity: 'Major', subIssues: 2 }), node(2, { type: null, priority: null, status: null })], { totalCount: 4, next: 'a' }),
       page([node(3, { project: 4 }), node(4, { archived: true })], { totalCount: 4 }),
     ],
-    OpenPullRequests: [page([{ number: 5 }], { totalCount: 2, next: 'b' }), page([{ number: 6 }], { totalCount: 2 })],
+    OpenPullRequests: [page([openPr(5)], { totalCount: 2, next: 'b' }), page([openPr(6)], { totalCount: 2 })],
   } });
   assert.deepEqual(first, repo(FE, {
     issues: [
       issue(1, { type: 'Bug', severity: 'Major', epic: true }), issue(2, { type: null, priority: null, status: null }),
       issue(3, { status: null }), issue(4, { status: null }),
     ],
-    openPullRequests: [5, 6],
+    openPullRequests: [pr(5, 1), pr(6, 1)],
   }));
 });
 
@@ -218,6 +304,9 @@ test('anything missing or partial fails the whole read', async () => {
     'a null Project item': { OpenIssues: [page([{ ...good, projectItems: { totalCount: 1, nodes: [null] } }])] },
     'an unreadable Project': { OpenIssues: [page([{ ...good, projectItems: { totalCount: 1, nodes: [{ isArchived: false, project: null, fieldValueByName: null }] } }])] },
     'an unknown Status': { OpenIssues: [page([node(1, { status: 'Renamed' })])] },
+    'no title': { OpenIssues: [page([{ ...good, title: null }])] },
+    'an Issue without a date': { OpenIssues: [page([{ ...good, createdAt: null }])] },
+    'an open pull request without a date': { OpenPullRequests: [page([{ number: 1 }])] },
     'a null pull request': { OpenPullRequests: [page([null])] },
     'a merged pull request without a date': { MergedPullRequests: [page([{ number: 1, mergedAt: null, updatedAt: hoursAgo(1) }])] },
   };
@@ -228,16 +317,16 @@ test('anything missing or partial fails the whole read', async () => {
 });
 
 const PUBLIC = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'ChipIn-one/.github', GITHUB_TOKEN: 'test' };
-async function runMain(data) {
+async function runMain(data, writeFile) {
   const written = [];
   let log = '';
   const stream = { write: text => { log += text; } };
-  const code = await main(['--output', '/tmp/x'], PUBLIC, { client: fakeClient(data), now: NOW, stdout: stream, stderr: stream, writeFile: async (...args) => { written.push(args); } });
+  const code = await main(['--output', '/tmp/x'], PUBLIC, { client: fakeClient(data), now: NOW, stdout: stream, stderr: stream, writeFile: writeFile ?? (async (...args) => { written.push(args); }) });
   return { code, log, written };
 }
 
 test('the log holds totals only, and a failure writes no message and shows no answer', async () => {
-  const data = { [FE]: { OpenIssues: [page([node(4711)])], OpenPullRequests: [page([{ number: 4712 }])] } };
+  const data = { [FE]: { OpenIssues: [page([node(4711)])], OpenPullRequests: [page([openPr(4712)])] } };
   const good = await runMain(data);
   assert.equal(good.code, 0);
   assert.equal(good.log, 'Daily summary built: 6 repositories, 1 open Issues, 1 open pull requests, 0 open P0 to P2 Issues without a Project Status\n');
@@ -247,9 +336,13 @@ test('the log holds totals only, and a failure writes no message and shows no an
   const message = JSON.parse(content);
   assert.deepEqual(Object.keys(message), ['text', 'blocks']);
   assert.equal(message.text, 'Open work, 25 December');
-  assert.match(message.blocks[1].text.text, /\|#4711>/);
+  assert.match(message.blocks[0].text.text, /\|#4711> Title 4711$/m);
 
-  const failures = [new Error('GraphQL -> 502: secret title #4713'), [page([null, node(4713)])], [page([node(4713, { status: 'secret title' })])]];
+  const secret = more => [page([{ ...node(4713, { title: 'secret title' }), ...more }])];
+  const failures = [
+    new Error('GraphQL -> 502: secret title #4713'), [page([null, node(4713)])], [page([node(4713, { status: 'secret title' })])],
+    new SyntaxError('Unexpected token s in JSON: "secret title"'), secret({ createdAt: 'secret title' }), secret({ subIssuesSummary: null }), secret({ title: { text: 'secret title' } }),
+  ];
   for (const answer of failures) {
     const bad = await runMain({ ...data, [BE]: { OpenIssues: answer } });
     assert.equal(bad.code, 1);
@@ -257,6 +350,17 @@ test('the log holds totals only, and a failure writes no message and shows no an
     assert.match(bad.log, /^DAILY SUMMARY BLOCKED: .+\n$/);
     assert.doesNotMatch(bad.log, /47\d\d|secret title|chipin-backend/);
   }
+});
+
+test('a message that cannot be built or written shows no title', async () => {
+  // more than 50 blocks: every P0 has a line
+  const tooLong = [page(Array.from({ length: 1_500 }, (_, i) => node(47_000 + i, { title: `secret title ${'x'.repeat(60)}` })))];
+  const built = await runMain({ [FE]: { OpenIssues: tooLong } });
+  assert.deepEqual([built.code, built.written], [1, []]);
+  assert.match(built.log, /^DAILY SUMMARY BLOCKED: the message has more blocks than Slack accepts \(\d+\)\n$/);
+  const unwritten = await runMain({ [FE]: { OpenIssues: [page([node(4711, { title: 'secret title' })])] } }, async (_, content) => { throw new Error(`disk full: ${content}`); });
+  assert.equal(unwritten.code, 1);
+  assert.equal(unwritten.log, 'DAILY SUMMARY BLOCKED: ERROR: details withheld (public run)\n');
 });
 
 test('the log counts the open P0 to P2 Issues without a Project Status, and the message does not show them', async () => {

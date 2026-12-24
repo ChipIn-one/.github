@@ -1,12 +1,12 @@
-// Daily summary of the open work of every active repository for Slack #day-summary (.github#439).
+// Daily summary of the open work of every active repository for Slack #day-summary (.github#439, look: #445).
 //
 //   GITHUB_TOKEN=... node automation/daily-summary.mjs --output <file>
 //
 // Reads GitHub only and writes the message (JSON with `text` and `blocks`) to a file; .github/workflows/daily-summary.yml
 // posts it. The script keeps no state between runs. It is all or nothing: a failed or incomplete read ends with exit
 // code 1 and no file.
-// The run is public and most repositories are private, so the log holds totals only, never the message, an Issue number
-// or an API answer.
+// The run is public and most repositories are private, so the log holds totals only, never the message, a title,
+// an Issue number or an API answer.
 import { writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
@@ -16,27 +16,30 @@ import { loadRegistry } from './registry.mjs';
 import { escapeMrkdwn } from './slack-notify.mjs';
 
 const SHARED = 'ChipIn-one/.github';
+// the order of the message; any other repository follows by its short name, without an emoji
 const HEADINGS = {
-  'ChipIn-one/chipin-frontend': 'Frontend',
-  'ChipIn-one/chipin-backend': 'Backend',
-  'ChipIn-one/chipin-android': 'Android',
-  'ChipIn-one/chipin-ios': 'iOS',
-  'ChipIn-one/chipin-knowledge-base': 'Knowledge base',
-  'ChipIn-one/.github': '.github',
+  'ChipIn-one/chipin-frontend': ['Frontend', '🎨'],
+  'ChipIn-one/chipin-backend': ['Backend', '⚙️'],
+  'ChipIn-one/chipin-ios': ['iOS', '🍏'],
+  'ChipIn-one/chipin-android': ['Android', '🤖'],
+  'ChipIn-one/chipin-knowledge-base': ['Knowledge base', '📚'],
+  'ChipIn-one/.github': ['.github', '🛠️'],
 };
-const TYPE_ORDER = ['Bug', 'Feature', 'Task']; // then any other type by name
-const NO_TYPE = 'No type';
+const TYPE_ORDER = ['Bug', 'Feature', 'Task']; // then any other type and none
 const SEVERITY_ORDER = ['Critical', 'Major', 'Minor']; // then none
 const WAITING = ['Todo', 'Backlog'];
-const MAX_PER_LINE = 10;
-const MAX_P2 = 5;
+const MAX_P1 = 3;
+const MAX_STUCK = 5;
+const MAX_TITLE = 70;
 const DAY_MS = 86_400_000;
+const STUCK_MS = 7 * DAY_MS;
 const SUMMARY_PRIORITIES = ['P0', 'P1', 'P2'];
 /** Slack refuses a longer section text and a message with more blocks, so the build fails first with a clear reason. */
 export const MAX_BLOCK_LENGTH = 3_000;
 export const MAX_BLOCKS = 50;
 
-const heading = repository => HEADINGS[repository] ?? repository.split('/')[1];
+const shortName = repository => repository.split('/')[1];
+const heading = repository => HEADINGS[repository]?.[0] ?? shortName(repository);
 
 /** Repositories of the summary, in registry order. `admission: off` marks a repository that takes no work. */
 export const summaryRepositories = (registry = loadRegistry()) => registry.repositories
@@ -48,11 +51,11 @@ const QUERIES = {
   // cursor pages in creation order: an Issue opened or closed during the read cannot hide another one
   OpenIssues: `query OpenIssues($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){
     issues(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{
-      number issueType{name} subIssuesSummary{total}
+      number title createdAt issueType{name} subIssuesSummary{total}
       issueFieldValues(first:10){totalCount nodes{... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{name}}}}}
       projectItems(first:10){totalCount nodes{isArchived project{number} fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}}`,
   OpenPullRequests: `query OpenPullRequests($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){
-    pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{number}}}}`,
+    pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{number createdAt}}}}`,
   MergedPullRequests: `query MergedPullRequests($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){
     pullRequests(states:MERGED,first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number mergedAt updatedAt}}}}`,
 };
@@ -87,9 +90,16 @@ function nested(list, incomplete) {
   return list.nodes;
 }
 
+/** A creation date in milliseconds. */
+function created(value, incomplete) {
+  const time = Date.parse(value ?? '');
+  if (!Number.isFinite(time)) throw incomplete();
+  return time;
+}
+
 function issueRow(node, repository, registry) {
   const incomplete = () => new OwnError(`${heading(repository)}: an open Issue is incomplete`);
-  if (!Number.isInteger(node.subIssuesSummary?.total)) throw incomplete();
+  if (typeof node.title !== 'string' || !Number.isInteger(node.subIssuesSummary?.total)) throw incomplete();
   const values = nested(node.issueFieldValues, incomplete);
   const field = name => values.find(value => value.field?.name === name)?.name ?? null;
   const items = nested(node.projectItems, incomplete);
@@ -98,7 +108,7 @@ function issueRow(node, repository, registry) {
   const status = item?.fieldValueByName?.name ?? null;
   // a renamed option would silently empty a line
   if (status !== null && !registry.project.statuses.includes(status)) throw new OwnError(`${heading(repository)}: an open Issue has a Status that workflow-registry.yaml does not name`);
-  return { number: node.number, type: node.issueType?.name ?? null, priority: field('Priority'), severity: field('Severity'), status, epic: node.subIssuesSummary.total > 0 };
+  return { number: node.number, title: node.title, createdAt: created(node.createdAt, incomplete), type: node.issueType?.name ?? null, priority: field('Priority'), severity: field('Severity'), status, epic: node.subIssuesSummary.total > 0 };
 }
 
 /**
@@ -122,7 +132,8 @@ export async function readSummary({ client, registry = loadRegistry(), now = Dat
     summary.push({
       repository,
       issues: (await readList(client, repository, 'OpenIssues')).map(node => issueRow(node, repository, registry)),
-      openPullRequests: (await readList(client, repository, 'OpenPullRequests')).map(({ number }) => number),
+      openPullRequests: (await readList(client, repository, 'OpenPullRequests'))
+        .map(({ number, createdAt }) => ({ number, createdAt: created(createdAt, () => new OwnError(`${heading(repository)}: an open pull request has no date`)) })),
       merged: await countMerged(client, repository, now),
     });
   }
@@ -136,49 +147,93 @@ export async function readSummary({ client, registry = loadRegistry(), now = Dat
 // --- message
 
 const rank = (order, value) => (order.includes(value) ? order.indexOf(value) : order.length);
-// one plain word group: no line break and no mrkdwn marker that would end the bold label
-const typeName = type => String(type ?? '').replace(/[\s*_~`]+/gu, ' ').trim() || NO_TYPE;
-const byType = (a, b) => rank(TYPE_ORDER, a) - rank(TYPE_ORDER, b) || (a < b ? -1 : 1);
-const urgency = issue => (issue.type === 'Bug' ? rank(SEVERITY_ORDER, issue.severity) : SEVERITY_ORDER.length + 1);
-const byUrgency = (a, b) => urgency(a) - urgency(b) || a.number - b.number;
+const byAge = (a, b) => a.createdAt - b.createdAt || a.number - b.number;
+const byUrgency = (a, b) => rank(TYPE_ORDER, a.type) - rank(TYPE_ORDER, b.type)
+  || (a.type === 'Bug' ? rank(SEVERITY_ORDER, a.severity) - rank(SEVERITY_ORDER, b.severity) : 0) || byAge(a, b);
+const P1_EMOJI = { Bug: ':gachi-bass:', Feature: '✨' }; // 🔧 for a Task and any other type
 
-/** `*Label (n):* #1 #2 +N more` with linked numbers, or nothing. */
-function line(label, numbers, repository, { limit = MAX_PER_LINE, path = 'issues' } = {}) {
-  if (!numbers.length) return [];
-  const shown = numbers.slice(0, limit).map(number => `<https://github.com/${escapeMrkdwn(repository)}/${path}/${number}|#${number}>`);
-  if (numbers.length > limit) shown.push(`+${numbers.length - limit} more`);
-  return [`*${escapeMrkdwn(label)} (${numbers.length}):* ${shown.join(' ')}`];
+/** A title is external text: one line without markup, at most 70 code points, where Slack finds no mention, emoji or URL. */
+function titleText(title) {
+  const clean = title.replace(/[\p{Cc}\s]+/gu, ' ').replace(/[\p{Cf}\p{Cs}]/gu, '') // Cf: bidirectional and zero-width, Cs: lone surrogates
+    .replace(/[*~`]/g, '').replace(/(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu, '') // `_` inside a name is not a marker
+    .replace(/ +/g, ' ').trim()
+    .replace(/^(?:>+ ?|[-+•◦–—] |\d+[.)] )+/u, '').trim();
+  const points = [...clean];
+  const short = points.length > MAX_TITLE ? `${points.slice(0, MAX_TITLE - 1).join('').trimEnd()}…` : clean;
+  // a zero-width space ends what Slack would turn into a mention, channel, emoji or link; the text looks the same
+  return escapeMrkdwn(short.replace(/[@#:.](?=\S)/gu, '$&\u200B')) || '(no title)';
 }
+
+// --- links
+
+const PROJECT_URL = 'https://github.com/orgs/ChipIn-one/projects/5/views/1'; // the view "All", which has no filter of its own
+const link = (url, text) => `<${escapeMrkdwn(url)}|${text}>`;
+const searchUrl = (repository, query) => `https://github.com/${repository}/pulls?q=${encodeURIComponent(query)}`;
+// search does not know the Status, a Project filter does
+const projectUrl = (repository, filter) => `${PROJECT_URL}?filterQuery=${encodeURIComponent(`repo:${repository} is:issue is:open ${filter}`)}`;
+const NOT_STARTED = `status:${WAITING.join(',')} no:sub-issues-progress`;
+/** GitHub dates have whole seconds, so `>=` and `<` give the same result for the next whole second. */
+const timestamp = time => new Date(Math.ceil(time / 1_000) * 1_000).toISOString().replace('.000Z', 'Z');
 
 /** The lines of one repository with its heading, or nothing. */
-function repositoryLines({ repository, issues, openPullRequests, merged }) {
-  const issueLine = (label, rows, options) => line(label, [...rows].sort(byUrgency).map(({ number }) => number), repository, options);
-  const waiting = priority => issues.filter(issue => issue.priority === priority && WAITING.includes(issue.status) && !issue.epic);
-  const typeLines = priority => {
-    const groups = Map.groupBy(waiting(priority), ({ type }) => typeName(type));
-    return [...groups.keys()].sort(byType).flatMap(type => issueLine(`${priority} ${type}`, groups.get(type)));
-  };
+function repositoryLines({ repository, issues, openPullRequests, merged }, now) {
+  const reference = (number, path = 'issues') => link(`https://github.com/${repository}/${path}/${number}`, `#${number}`);
+  const count = (emoji, rows, text, url) => (rows > 0 ? [`${emoji} ${link(url, `${rows} ${text}`)}`] : []);
+  const filtered = (emoji, rows, text, filter) => count(emoji, rows.length, text, projectUrl(repository, filter));
+  const titled = (emoji, issue) => `${emoji} ${reference(issue.number)} ${titleText(issue.title)}`;
+
+  const waiting = issues.filter(({ status, epic }) => WAITING.includes(status) && !epic);
+  const priority = name => waiting.filter(issue => issue.priority === name).sort(byUrgency);
   const withStatus = status => issues.filter(issue => issue.status === status);
-  const lines = [
-    ...typeLines('P0'),
-    ...typeLines('P1'),
-    ...issueLine('P2', waiting('P2'), { limit: MAX_P2 }),
-    ...issueLine('In progress', withStatus('In Progress')),
-    ...line('Open PRs', [...openPullRequests].sort((a, b) => a - b), repository, { path: 'pull' }),
-    ...issueLine('Awaiting release', withStatus('Awaiting release')),
-    ...(merged > 0 ? [`*Merged 24h:* ${merged}`] : []),
+  const p1 = priority('P1');
+  const minor = waiting.filter(({ type, severity }) => type === 'Bug' && severity === 'Minor');
+
+  const stuck = openPullRequests.filter(({ createdAt }) => createdAt < now - STUCK_MS).sort(byAge);
+  const stuckUrl = searchUrl(repository, `is:pr is:open created:<${timestamp(now - STUCK_MS)}`);
+  const stuckNumbers = stuck.slice(0, MAX_STUCK).map(({ number }) => reference(number, 'pull'));
+  if (stuck.length > MAX_STUCK) stuckNumbers.push(link(stuckUrl, `+${stuck.length - MAX_STUCK}`));
+
+  const pullRequests = [
+    ...count(':dumaju:', openPullRequests.length, openPullRequests.length === 1 ? 'PR' : 'PRs', searchUrl(repository, 'is:pr is:open')),
+    ...count(':rage-face:', stuck.length, 'stuck over a week', stuckUrl).map(text => `${text}: ${stuckNumbers.join(' ')}`),
   ];
-  return lines.length ? [`*${escapeMrkdwn(heading(repository))}*`, ...lines] : [];
+  const counts = [
+    ...filtered(':idinahuipon:', priority('P2'), 'P2', `priority:P2 ${NOT_STARTED}`),
+    ...filtered('🚧', withStatus('In Progress'), 'in progress', 'status:"In Progress"'),
+    ...filtered(':trol-facel:', withStatus('Awaiting release'), 'awaiting release', 'status:"Awaiting release"'),
+    ...count(':amaze-gachi:', merged, 'merged', searchUrl(repository, `is:pr is:merged merged:>=${timestamp(now - DAY_MS)}`)),
+    ...filtered(':vsem-pohui:', minor, minor.length === 1 ? 'minor bug' : 'minor bugs', `type:Bug severity:Minor ${NOT_STARTED}`),
+  ];
+  const lines = [
+    ...priority('P0').map(issue => titled(':alert:', issue)),
+    ...p1.slice(0, MAX_P1).map(issue => titled(P1_EMOJI[issue.type] ?? '🔧', issue)),
+    ...filtered('➕', p1.slice(MAX_P1), 'more P1', `priority:P1 ${NOT_STARTED}`),
+    ...[pullRequests, counts].filter(parts => parts.length).map(parts => parts.join(' · ')),
+  ];
+  const emoji = HEADINGS[repository]?.[1];
+  return lines.length ? [`${emoji ? `${emoji} ` : ''}*${escapeMrkdwn(heading(repository))}*`, ...lines] : [];
 }
 
-/** Joins lines to section texts within the limit; a line is never split. */
-function sectionTexts(lines) {
+/**
+ * Joins groups of lines to section texts within the limit, with an empty line between groups. A group that does not fit
+ * moves to the next section; only one that is longer than a section continues in another. A line is never split.
+ */
+function sectionTexts(groups) {
   const texts = [];
-  for (const next of lines) {
-    if (next.length > MAX_BLOCK_LENGTH) throw new OwnError(`a line of the message is longer than Slack accepts (${next.length} characters)`);
-    const joined = texts.length ? `${texts.at(-1)}\n${next}` : next;
+  const append = (text, separator) => {
+    const joined = texts.length ? `${texts.at(-1)}${separator}${text}` : text;
     if (texts.length && joined.length <= MAX_BLOCK_LENGTH) texts[texts.length - 1] = joined;
-    else texts.push(next);
+    else texts.push(text);
+  };
+  for (const lines of groups) {
+    const long = lines.find(line => line.length > MAX_BLOCK_LENGTH);
+    if (long) throw new OwnError(`a line of the message is longer than Slack accepts (${long.length} characters)`);
+    const whole = lines.join('\n');
+    if (whole.length <= MAX_BLOCK_LENGTH) append(whole, '\n\n');
+    else {
+      texts.push(lines[0]);
+      for (const next of lines.slice(1)) append(next, '\n');
+    }
   }
   return texts;
 }
@@ -187,8 +242,10 @@ function sectionTexts(lines) {
 export function buildMessage(summary, now = Date.now()) {
   const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', timeZone: 'Asia/Ho_Chi_Minh' }).format(now); // +07
   const title = `Open work, ${date}`;
-  const sections = summary.flatMap(entry => sectionTexts(repositoryLines(entry)));
-  const blocks = [`:spiral_calendar_pad: *${title}*`, ...(sections.length ? sections : ['No open work.'])]
+  const order = Object.keys(HEADINGS);
+  const sorted = summary.toSorted((a, b) => rank(order, a.repository) - rank(order, b.repository) || (shortName(a.repository) < shortName(b.repository) ? -1 : 1));
+  const groups = sorted.map(entry => repositoryLines(entry, now)).filter(lines => lines.length);
+  const blocks = sectionTexts([[`🗓️ *${title}*`], ...(groups.length ? groups : [['No open work.']])])
     // expand: Slack shows the whole section and does not fold it behind "see more"
     .map(text => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text } }));
   if (blocks.length > MAX_BLOCKS) throw new OwnError(`the message has more blocks than Slack accepts (${blocks.length})`);
