@@ -9,7 +9,7 @@ name: Daily summary
 # is why the post step runs the notifier of this checkout and not slack-notify-action.
 #
 # A repository that cannot be read fails the build, so nothing is posted; a failed post fails the run as well. Both reach
-# #ci through master-failures.yml once SLACK_WEBHOOK_CI is set in this repository (#397). A missing webhook is only a warning.
+# #ci through master-failures.yml. A missing webhook is only a warning.
 on:
   schedule:
     - cron: '7 3 * * *'   # 10:07 in +07; GitHub delays runs at the full hour the most

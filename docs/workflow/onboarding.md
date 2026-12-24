@@ -17,7 +17,7 @@ existing caller workflows of `chipin-frontend` (on its canonical `master` since 
    unless its record says `completionRunner: org-sweep` (an org sweep in `ChipIn-one/.github` runs the engine, e.g. `chipin-frontend` since
    [#217](https://github.com/ChipIn-one/.github/issues/217)); with `manual` none is required.
 3. **Dependabot.** Add `.github/dependabot.yml` with ecosystem `github-actions` (weekly, target = integration branch) plus the repository's package ecosystem.
-4. **Secret.** Add the read-only org token as `CHIPIN_DEV_READ_TOKEN` in the repository.
+4. **Secret.** Add the repository to the selected repositories of the organization secret `CHIPIN_DEV_READ_TOKEN` ([tokens.md](tokens.md)); do not add a repository secret of that name.
 5. **Agent context.** Copy the managed `ai-workflow:agents-routing` block byte-for-byte from [`AGENTS.md`](../../AGENTS.md); it sends agents to [FLOW.md](https://github.com/ChipIn-one/.github/blob/master/docs/workflow/FLOW.md), which holds the reading order. Add a record to [`workspace.yaml`](workspace.yaml) (with `ChipIn-one/.github` as a read-only context dependency). `contextPath` is optional: without it `AGENTS.md` is the only context file. When the record declares `contextPath: .ai/context.md`, add that file on the integration branch: a short bullet list of repository facts, as in this repository's [`.ai/context.md`](../../.ai/context.md) — repository, purpose, integration branch, what it owns and does not own, where product/engineering rules live, and the merge policy. Keep shared workflow rules out of it; link the canon instead.
 6. **Verify.** Dispatch `conformance-audit` for the repository and expect `CONFORMANT`.
 
