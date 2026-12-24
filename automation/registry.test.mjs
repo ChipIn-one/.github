@@ -113,13 +113,13 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
       relationships: 'required', completion: 'automatic', milestones: 'enabled',
       dependabot: 'required', agentRouting: 'required' },
   });
-  // .github#428: registered before its first code, so no enforced check, no deployment and no release yet
+  // .github#428: registered before its first code, so no deployment and no release yet; the ruleset came first
   assert.deepEqual(getRepositoryProfile(ANDROID), {
     repository: ANDROID, kind: 'code', visibility: 'private', owner: 'olegbal',
     branches: { default: 'master', integration: 'master', promotion: null },
-    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [], requireUpToDateBranch: false,
+    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['admission', 'secret-scan'], requireUpToDateBranch: true,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
-    capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'required',
+    capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'off',
       dependabot: 'required', agentRouting: 'required' },
   });
@@ -385,7 +385,7 @@ test('listRepositories filters by kind and capability', () => {
   assert.deepEqual(listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' }), [FE, BE, ANDROID, IOS, KB, META]);
   assert.deepEqual(listRepositories({ capability: 'milestones', values: ['enabled'] }), [FE, BE]);
   assert.deepEqual(listRepositories({ capability: 'prMetadata' }), [FE, BE, ANDROID, IOS]);
-  assert.deepEqual(listRepositories({ capability: 'admission', values: ['advisory'] }), [BE, ANDROID, IOS, KB, META]);
+  assert.deepEqual(listRepositories({ capability: 'admission', values: ['advisory'] }), [BE, IOS, KB, META]);
   assert.deepEqual(listRepositories({ kinds: ['meta'] }), [META]);
   rejects(() => listRepositories({ capability: 'nope' }), 'REGISTRY_VALUE');
 });

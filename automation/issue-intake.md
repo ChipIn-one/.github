@@ -58,7 +58,7 @@ Body:
 
 Rules:
 
-- `target` is the exact existing issue identity in a registry repository with admission on (FE/BE/KB/`.github`), canonical spelling;
+- `target` is the exact existing issue identity in a registry repository with admission on (FE/BE/Android/iOS/KB/`.github`), canonical spelling;
 - `issueType`, `priority`, and applicable `severity` are explicit;
 - `"severity":"none"` is used when not applicable;
 - retired `releaseScope` is rejected as an unsupported request key;
@@ -243,7 +243,7 @@ On positive read-back the JSON has `contractVersion: chipin-issue-admission/v1`,
 
 The connector uses the existing `[issue-intake]` control issue; the request accepts optional `owner` (mandatory for KB), e.g. `{"target":"ChipIn-one/chipin-knowledge-base#32","issueType":"Task","priority":"P2","severity":"none","owner":"approved-login"}`. FE/BE owner is repository policy. `QUEUED` is **not** a completed receipt: only a subsequent canonical result comment with an `INTAKE_COMPLETE` admission payload can unblock work. The GitHub connector can still create an ordinary raw Issue directly; its tool cannot be intercepted by an org repository workflow. Agents must enforce the stop before continuing and must not report successful canonical creation until read-back. Permissions are required for organization Issue Fields and Project #5; missing credential/visibility blocks, without fallback. Manual Issue Forms require finalizer and the same read-back before execution.
 
-Admission and intake scope is the registry (`workflow-registry.yaml`, #183): every repository whose `admission` capability is not `off`, with the required owner from its record (`owner: null` = explicit `--owner`). `ChipIn-one/.github` tasks are therefore admitted like FE/BE/KB (owner `syllik`); `chipin-notifications` (admission off) and unregistered repositories are rejected with `Unsupported admission repository`. The former `#53`-only governance bootstrap is retired. Milestone control issue commands in `create-milestone.mjs` remain narrow to FE/BE releases; they cannot authorize any LLM execution.
+Admission and intake scope is the registry (`workflow-registry.yaml`, #183): every repository whose `admission` capability is not `off`, with the required owner from its record (`owner: null` = explicit `--owner`). `ChipIn-one/.github` tasks are therefore admitted like the product repositories (owner `syllik`); `chipin-notifications` (admission off) and unregistered repositories are rejected with `Unsupported admission repository`. The former `#53`-only governance bootstrap is retired. Milestone control issue commands in `create-milestone.mjs` remain narrow to FE/BE releases; they cannot authorize any LLM execution.
 
 ## Admission routing repair (#119) — execution, not metadata intake
 

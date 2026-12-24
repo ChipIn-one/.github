@@ -1317,8 +1317,9 @@ test('audit: a repository without commits is DRIFT, not a crash, and the next re
   const report = await audit({ source, repositories: [ANDROID, KB] });
   assert.deepEqual(report.repositories.map(r => [r.repository, r.status]), [[ANDROID, 'DRIFT'], [KB, 'DRIFT']]);
   assert.deepEqual(checks(report.repositories[0].findings), ['CALLER_MISSING', 'CALLER_MISSING', 'CALLER_MISSING', 'CALLER_MISSING',
-    'DEPENDABOT_MISSING', 'ROUTING_BLOCK_MISSING', 'PROTECTION_REGISTRY_STALE']);
-  assert.deepEqual(checks(report.repositories[0].notes), ['RELEASE_UNVERSIONED']);
+    'DEPENDABOT_MISSING', 'ROUTING_BLOCK_MISSING']);
+  // no branch: the classic protection cannot be read, so the registered ruleset is "unverifiable", not missing
+  assert.deepEqual(checks(report.repositories[0].notes), ['RELEASE_UNVERSIONED', 'PROTECTION_UNVERIFIABLE']);
 });
 
 test('the real registry yields a profile for each audited repository', () => {
