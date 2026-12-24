@@ -1364,3 +1364,60 @@ test("#248 the CLI refuses a repository other than the calling one before any re
     assert.match(own.stderr,/^REQUEST https:\/\/api\.github\.com\/repos\/ChipIn-one\/chipin-frontend\/pulls\/30\n/u);
   }
 });
+
+// .github#416: an implementation PR whose version impact the release engine would refuse does not pass.
+import {implementationBodyGaps} from "./pr-metadata.mjs";
+const TEMPLATE_COMMENT="<!-- Add verified evidence or explicitly say none -->";
+const ACCEPTED="start the first line under the heading with one of: none, patch, minor, major";
+const withImpact=text=>implBody.replace("## Version impact\nnone\n","## Version impact\n"+text+"\n");
+// The shape of chipin-frontend#1622 and #1626 before their correction: the answers stand as plain text and
+// the missing headings were appended below them with the template comment.
+const appendedBody=(issue,summary)=>["Task identity: "+repo+"#"+issue,"Knowledge base: not needed — CI only","","## Summary",summary,"",
+  "- `npm run test:repo` for the gate policy tests.","","Not applicable: no change in the app.","","None.","","None","",
+  "## Tests",TEMPLATE_COMMENT,"","## Version impact",TEMPLATE_COMMENT,"","## Dependencies",TEMPLATE_COMMENT,"",
+  "## QA","<!-- UI change: checklist steps a tester can follow. No UI change: write None. -->"].join("\n");
+const INVALID_IMPACTS=[
+  ["empty section",withImpact(""),"empty `## Version impact` section"],
+  ["template comment",withImpact(TEMPLATE_COMMENT),"first line is not none/patch/minor/major"],
+  ["text without a keyword",withImpact("Not applicable: \"CI\" only\\"),"first line is not none/patch/minor/major"],
+  ["two keywords",withImpact("minor or patch"),"first line names more than one impact keyword"],
+  ["body of chipin-frontend#1622",appendedBody(5,"CI: Issue admission in its own job, away from npm ci (#1546)"),"first line is not none/patch/minor/major"],
+  ["body of chipin-frontend#1626",appendedBody(5,"CI: a release needs its production variables (#1536)"),"first line is not none/patch/minor/major"],
+];
+test("#416 an unusable version impact is one blocker with the reason and the accepted values, without PR text",()=>{
+  for (const [name,body,reason] of INVALID_IMPACTS)
+    assert.deepEqual(implementationBodyGaps({body,user:{login:"syllik"},head:{ref:"feat/x"}}),
+      ["BODY: invalid ## Version impact: "+reason+"; "+ACCEPTED],name);
+});
+test("#416 a missing heading is one blocker, and the other headings are still checked",()=>{
+  const missing="BODY: invalid ## Version impact: missing `## Version impact` section; "+ACCEPTED;
+  assert.deepEqual(implementationBodyGaps({body:implBody.replace("## Version impact\nnone\n","")}),[missing]);
+  for (const body of ["",null]) {
+    const gaps=implementationBodyGaps({body});
+    assert.equal(gaps.length,4);assert.equal(gaps.filter(x=>x.includes("Version impact")).length,1);
+  }
+});
+test("#416 every value the release engine reads passes, and a Dependabot PR needs no section",()=>{
+  for (const value of ["none","patch","Minor","major: new contract","\n- `patch`: a fix","none (docs only)"])
+    assert.deepEqual(implementationBodyGaps({body:withImpact(value)}),[],value);
+  const bump=(ref,login="dependabot[bot]")=>implementationBodyGaps({body:implBody.replace("## Version impact\nnone\n",""),user:{login},head:{ref}});
+  assert.deepEqual(bump("dependabot/npm_and_yarn/x-1"),[]);
+  assert.deepEqual(bump("dependabot/github_actions/x-1"),[]);
+  assert.equal(bump("dependabot/npm_and_yarn/x-1","human").length,1);
+});
+test("#416 reconcilePR blocks an implementation PR only; a release PR is checked for the heading alone",async()=>{
+  const run=body=>{const client=implementationRun({body});return runReconcile(client,feOnlyPolicy,30,RUN_SHA,limitOpts(client).opts);};
+  for (const [name,body,reason] of INVALID_IMPACTS) {
+    const result=await run(body);
+    assert.equal(result.outcome,"blocked",name);assert.equal(result.attempts,1);
+    assert.deepEqual(result.receipt.blockers,["BODY: invalid ## Version impact: "+reason+"; "+ACCEPTED],name);
+    assertRed(result,/^PR METADATA BLOCKED: receipt blockers .*none, patch, minor, major$/u);
+  }
+  // The engine never counts the promotion PR itself, only the PRs it carries.
+  const releaseOf=body=>{const client=releaseRun({body});return runReconcile(client,relPolicy,20,RUN_SHA,runOpts(client,admitOk).opts);};
+  assert.equal((await releaseOf(goodBody.replace("## Version impact\nnone","## Version impact\nsee the included PRs"))).outcome,"ok");
+  assert.deepEqual((await releaseOf(goodBody.replace("## Version impact\nnone\n",""))).receipt.blockers,
+    ["BODY: missing ## Version impact (preserve human edits; add manually)"]);
+  const dependabot=recordingClient({...dependencyPR(),body:"Bumps x from 1 to 2."});
+  assert.equal((await runReconcile(dependabot,feOnlyPolicy,463,RUN_SHA,runOpts(dependabot,admitOk,{branches:undefined}).opts)).receipt.status,"SKIPPED");
+});

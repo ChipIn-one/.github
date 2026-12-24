@@ -63,7 +63,7 @@ const ADMISSION_CORE = [/^automation\/issue-admission[a-z-]*\.mjs$/, /^automatio
 const TOUCHES = {
   'issue-admission-action': [/^automation\/issue-admission-action\//, ...ADMISSION_CORE],
   'development-link-action': [/^automation\/development-link(-action\/|\.mjs$)/, ...ADMISSION_CORE],
-  'pr-metadata-action': [/^automation\/pr-metadata(-action\/|[a-z.-]*\.(mjs|json)$)/, /^automation\/development-link\.mjs$/, ...ADMISSION_CORE],
+  'pr-metadata-action': [/^automation\/pr-metadata(-action\/|[a-z.-]*\.(mjs|json)$)/, /^automation\/development-link\.mjs$/, /^automation\/release\.mjs$/, ...ADMISSION_CORE],
   'create-milestone-action': [/^automation\/create-milestone(-action\/|\.mjs$)/, /^automation\/registry\.mjs$/, /^workflow-registry\.yaml$/],
   // the scope policy imports the relationship parser (#223) and the Issue section headings of issue-admission.mjs (#350)
   'frontend-production-completion-action': [/^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/, ...ADMISSION_CORE],
