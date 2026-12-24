@@ -78,7 +78,7 @@ repositories:
     deploymentProfile: none
     completion: integration-merge       # the Issue closes after its linked PR merged into master (#179)
     protection: ruleset
-    requiredChecks: []                  # its ruleset requires a pull request, no status checks
+    requiredChecks: [docs-check]        # chipin-knowledge-base .github/workflows/docs-check.yml
     release: { strategy: none }                                                        # documents: no versions, no releases
     capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/.github
