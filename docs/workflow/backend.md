@@ -44,7 +44,7 @@ Users with write access to chipin-backend are trusted. The verifier stops forged
 - a writer deletes the newer Deploy Production runs (with their receipt Deployments): the previous deploy looks current again, and Issues contained only in it could close although a rollback removed them (the audit log shows the deletion; the verifier cannot);
 - a writer re-runs an older Deploy Production run that is no longer among the newest 100 runs of the workflow: a re-run keeps its `run_number`, and only the newest 100 runs are read, so the `rerun-after-receipt` check does not see it (GitHub allows re-runs for 30 days);
 - a deploy outside Deploy Production, for example another workflow on the self-hosted production runner, writes no receipt and is invisible to the verifier;
-- `develop` has no ruleset: not set up yet ([#161](https://github.com/ChipIn-one/.github/issues/161)). The verifier proves that a receipt came from the newest Deploy Production run on a `develop` commit, not that the commit was reviewed.
+- `develop` has classic branch protection (changes go through a pull request) but no required review or checks; a ruleset is not set up yet ([#161](https://github.com/ChipIn-one/.github/issues/161)). The verifier proves that a receipt came from the newest Deploy Production run on a `develop` commit, not that the commit was reviewed.
 
 ### Preconditions before the registry switch (step A3)
 
@@ -64,7 +64,7 @@ The same PR removes `release.productionSource` from the record: the registry all
 
 Accepted limits ([#161](https://github.com/ChipIn-one/.github/issues/161)); the engine stays on with them:
 
-- `develop` has no ruleset yet, so the [trust boundary](#trust-boundary) is "users with write access", not "reviewed code".
+- `develop` has classic branch protection without required review or checks, and no ruleset yet, so the [trust boundary](#trust-boundary) is "users with write access", not "reviewed code".
 - The self-hosted production runner cannot be restricted to `deploy-production.yml` (limiting a runner group to selected workflows is [a GitHub Enterprise Cloud feature](https://docs.github.com/en/enterprise-cloud@latest/actions/how-tos/manage-runners/self-hosted-runners/manage-access#changing-which-workflows-can-access-a-runner-group), not part of Team): another workflow on that runner can deploy without a receipt.
 - Fail closed, not self-healing: after "Re-run all jobs" of a Deploy Production run, a re-run of an older run that ended after the cited run was created (`rerun-after-receipt`), or a second receipt for one run (`run-id-cited-twice`), the newest receipt can no longer be trusted, so backend Issues stay open (`production-evidence-untrusted`) until the next successful Deploy Production.
 - The receipt written by "Re-run failed jobs" of `record-receipt` is valid only if the first attempt failed before it created its receipt Deployment; otherwise the run is cited twice (see above).

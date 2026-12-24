@@ -223,6 +223,6 @@ An external service or GitHub App for cross-repository events; shadow relationsh
 
 ## 10. Open owner decisions
 
-- [#161](https://github.com/ChipIn-one/.github/issues/161): the organization is on GitHub Team since 2026-12-22 and the knowledge base has its ruleset; the backend `develop` ruleset is not set up yet, and the registry update is open.
+- [#161](https://github.com/ChipIn-one/.github/issues/161): the organization is on GitHub Team since 2026-12-22 and the knowledge base has its ruleset; the backend `develop` ruleset is not set up yet, and the backend registry record is still `protection: unavailable`.
 - ~~[#156](https://github.com/ChipIn-one/.github/issues/156): backend completion contract~~ decided 2026-10-30: `deployment-receipt`, no promotion branch ([backend.md](backend.md)).
 - Pin policy for `actions/*` in backend (SHA, as in frontend) — part of [#155](https://github.com/ChipIn-one/.github/issues/155), confirmed by olegbal.

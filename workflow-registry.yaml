@@ -44,7 +44,7 @@ repositories:
     # give a verdict on PR heads only (no result or skipped on master), so nothing may wait for them on a master commit
     # (.github#390, .github#248)
     requiredChecks: [frontend-ci, design-approval, semgrep, zizmor-gitleaks, admission]
-    # tag + GitHub Release after every successful production deploy; the tags arrive with #171/#172
+    # tag + GitHub Release by the frontend release.yml, before the production build
     release: { strategy: deploy-tag, trigger: production-deploy, tagPrefix: v, tagProtection: ruleset }   # v* tags cannot be moved or deleted
     capabilities:
       admission: required       # required | advisory | off
@@ -63,7 +63,7 @@ repositories:
     deploymentProfile: production
     completion: deployment-receipt      # #156; engine on since chipin-backend#184: receipt of record-receipt, verified against its Deploy Production run (docs/workflow/backend.md)
     productionEvidence: { environment: production-receipt, creator: "github-actions[bot]", task: "deploy:image-receipt", verifier: workflow-run, workflow: .github/workflows/deploy-production.yml, branch: develop, job: record-receipt }
-    protection: unavailable             # until the Team upgrade (#161)
+    protection: unavailable             # ruleset not set up yet (#161)
     requiredChecks: [Unit and integration tests]
     release:                            # tag + GitHub Release after every successful Deploy Production
       strategy: deploy-tag

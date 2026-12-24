@@ -488,7 +488,7 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
   const rollback = reverted
     .replace(/branches: \{ default: master, integration: master \}[^\n]*\n/, 'branches: { default: main, integration: dev, promotion: main }\n')
     .replace(/completion: deployment-receipt[^\n]*\n(?:    #[^\n]*\n)*    productionEvidence:\n(?:      - [^\n]*\n)+/, 'completion: production-merge\n')
-    .replace(/    # tag \+ GitHub Release after every successful production deploy[^\n]*\n    release: \{[^\n]*\n/,
+    .replace(/    # tag \+ GitHub Release by the frontend release.yml[^\n]*\n    release: \{[^\n]*\n/,
       '    release: { strategy: semver-by-impact, trigger: promotion-merge, tagPrefix: v }\n')
     .replace(/^      completion: manual$/m, '      completion: automatic');
   const legacy = getRepositoryProfile(FE, loadRegistry({ text: rollback }));
