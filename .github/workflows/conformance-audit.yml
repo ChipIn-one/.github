@@ -4,7 +4,8 @@ name: Conformance audit
 # The audit step uses only the read token. Drift Issues in this repository are written by the
 # separate upsert step, and only when apply is on: dispatch apply=true, or the repository variable
 # CONFORMANCE_AUDIT_APPLY is "true" for scheduled runs. An unreadable repository fails the job and
-# never opens, edits or closes an Issue.
+# never opens, edits or closes an Issue. The summary and the artifacts hold counts for private repositories; the full
+# report stays in the runner's temporary directory for the upsert step.
 on:
   schedule:
     - cron: '17 5 * * 1'
@@ -58,7 +59,8 @@ jobs:
           repo_args=()
           if [[ -n "$TARGET_REPOSITORY" ]]; then repo_args+=(--repository "$TARGET_REPOSITORY"); fi
           node automation/conformance.mjs audit "${repo_args[@]}" --dir conformance \
-            --output conformance-report.json --summary conformance-summary.md
+            --output conformance-report.json --summary conformance-summary.md \
+            --full-report "$RUNNER_TEMP/conformance-full-report.json"
       - name: Publish summary
         if: always()
         run: |
@@ -74,10 +76,10 @@ jobs:
             test -n "${WRITE_TOKEN:-}"
             GITHUB_TOKEN="$WRITE_TOKEN" CHIPIN_CONFORMANCE_WRITE=1 \
               node automation/conformance.mjs upsert --apply --activate conformance-v1 \
-              --report conformance-report.json --output conformance-upsert.json
+              --report "$RUNNER_TEMP/conformance-full-report.json" --output conformance-upsert.json
           else
             GITHUB_TOKEN="$READ_TOKEN" \
-              node automation/conformance.mjs upsert --report conformance-report.json --output conformance-upsert.json
+              node automation/conformance.mjs upsert --report "$RUNNER_TEMP/conformance-full-report.json" --output conformance-upsert.json
           fi
           cat conformance-upsert.json
       - name: Upload conformance artifacts

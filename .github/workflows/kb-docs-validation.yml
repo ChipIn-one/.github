@@ -50,14 +50,18 @@ jobs:
         id: checkout
         if: steps.target.outcome == 'success'
         continue-on-error: true
-        uses: actions/checkout@v7
-        with:
-          repository: ChipIn-one/chipin-knowledge-base
-          ref: ${{ steps.target.outputs.sha }}
-          path: kb
-          fetch-depth: 0
-          token: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
-          persist-credentials: false
+        # Plain git, quiet; the token is not persisted.
+        env:
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! { git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+                   clone --quiet --no-checkout "https://github.com/${KB_REPOSITORY}.git" "$KB_PATH" &&
+                 git -C "$KB_PATH" checkout --quiet --detach "$TARGET_SHA"; } > /dev/null 2>&1; then
+            echo "Unable to check out the resolved KB revision." >&2
+            exit 1
+          fi
 
       - name: Verify checkout provenance
         id: provenance
@@ -94,7 +98,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --disable-pip-version-check -r "$KB_PATH/infra/requirements-docs.txt"
+          if ! python -m pip install --disable-pip-version-check -r "$KB_PATH/infra/requirements-docs.txt" > /dev/null 2>&1; then
+            echo "Unable to install the pinned docs dependencies." >&2
+            exit 1
+          fi
           echo "python_version=$(python --version 2>&1 | awk '{ print $2 }')" >> "$GITHUB_OUTPUT"
           echo "markdown_it_version=$(python -c 'import markdown_it; print(markdown_it.__version__)')" >> "$GITHUB_OUTPUT"
 
@@ -103,14 +110,15 @@ jobs:
         if: steps.dependencies.outcome == 'success'
         continue-on-error: true
         working-directory: kb
-        run: python infra/check-docs.py --self-test
+        run: python infra/check-docs.py --self-test > /dev/null 2>&1
 
       - name: Run full KB validation
         id: full_check
         if: steps.dependencies.outcome == 'success'
         continue-on-error: true
         working-directory: kb
-        run: python infra/check-docs.py --base master
+        # the outcome only; for the details run the validator locally in the KB repository
+        run: python infra/check-docs.py --base master > /dev/null 2>&1
 
       - name: Write exact-revision receipt
         if: always()

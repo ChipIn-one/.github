@@ -6,6 +6,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { GitHubClient } from './github-metadata.mjs';
 import { admissionProfile, readAdmission, assertFreshReceipt, requiresExplicitOwner } from './issue-admission.mjs';
+import { OwnError, visibleErrorText } from './public-output.mjs';
 import { readTaskIdentityMarker, readKBTaskOwnerMarker } from './development-link.mjs';
 
 // Routing comes from the registry record of `repository` (`registry` defaults to workflow-registry.yaml):
@@ -13,27 +14,27 @@ import { readTaskIdentityMarker, readKBTaskOwnerMarker } from './development-lin
 // promotion, only when the record has a promotion branch (chipin-frontend on master has none, #216).
 export function taskIdentitiesForPr(repository, pr, registry = undefined) {
   const profile = admissionProfile(repository, registry);
-  if (!profile) throw new Error('Unsupported PR admission repository ' + repository);
+  if (!profile) throw new OwnError('Unsupported PR admission repository ' + repository);
   const integration = profile.branches.integration;
   const promotion = profile.branches.promotion;
-  if (pr?.head?.repo?.full_name !== repository || pr?.base?.repo?.full_name !== repository) throw new Error('Untrusted fork/cross-repository PR.');
+  if (pr?.head?.repo?.full_name !== repository || pr?.base?.repo?.full_name !== repository) throw new OwnError('Untrusted fork/cross-repository PR.');
   const head = pr.head.ref, base = pr.base.ref;
   if (base === integration && head !== integration) {
     const marker = readTaskIdentityMarker(pr.body);
-    if (!marker || marker.repository !== repository) throw new Error('Missing or mismatched single Task identity in implementation PR.');
+    if (!marker || marker.repository !== repository) throw new OwnError('Missing or mismatched single Task identity in implementation PR.');
     return [marker];
   }
   if (promotion && base === promotion && head === integration) {
     const matches = String(pr.body ?? '').match(/^Included Issues:\s*(.*)$/gm);
-    if (matches?.length !== 1) throw new Error('Release PR must have one exact Included Issues line.');
+    if (matches?.length !== 1) throw new OwnError('Release PR must have one exact Included Issues line.');
     const ids = matches[0].slice('Included Issues:'.length).split(',').map(s => s.trim());
     const own = new RegExp('^' + repository.replace(/[.]/g, '\\.') + '#[1-9]\\d*$');
     if (!ids.length || ids.length > 30 || ids.some(x => !own.test(x)) || new Set(ids).size !== ids.length) {
-      throw new Error('Invalid or duplicate release Included Issues identity.');
+      throw new OwnError('Invalid or duplicate release Included Issues identity.');
     }
     return ids.map(id => ({ canonical: id, repository, issueNumber: Number(id.split('#')[1]) }));
   }
-  throw new Error('Unsupported PR branch transition ' + head + ' -> ' + base + '; no admission bypass (registry: implementation -> '
+  throw new OwnError('Unsupported PR branch transition ' + head + ' -> ' + base + '; no admission bypass (registry: implementation -> '
     + integration + (promotion ? ', release ' + integration + ' -> ' + promotion : '') + ').');
 }
 
@@ -43,16 +44,16 @@ export function selectedOwnerForPr(repository, body) {
 }
 
 export async function preflightPr({ client, config, repository, number, expectedHeadSha, read = readAdmission, registry = undefined }) {
-  if (!/^[a-f0-9]{40}$/.test(expectedHeadSha ?? '')) throw new Error('Exact expected current PR head SHA required.');
+  if (!/^[a-f0-9]{40}$/.test(expectedHeadSha ?? '')) throw new OwnError('Exact expected current PR head SHA required.');
   const pr = await client.request('/repos/' + repository + '/pulls/' + number);
-  if (pr?.number !== number || pr?.state !== 'open') throw new Error('PR identity/state mismatch or unreadable.');
-  if (pr.head?.sha !== expectedHeadSha) throw new Error('STALE: PR head SHA changed since the invoking workflow event.');
+  if (pr?.number !== number || pr?.state !== 'open') throw new OwnError('PR identity/state mismatch or unreadable.');
+  if (pr.head?.sha !== expectedHeadSha) throw new OwnError('STALE: PR head SHA changed since the invoking workflow event.');
   const ids = taskIdentitiesForPr(repository, pr, registry);
   const owner = selectedOwnerForPr(repository, pr.body);
   const receipts = [];
   for (const id of ids) {
     const result = await read({ client, config, repository: id.repository, number: id.issueNumber, selectedOwner: owner });
-    if (result.blockers.length) throw new Error(id.canonical + ' BLOCKED: ' + result.blockers.join('; '));
+    if (result.blockers.length) throw new OwnError(id.canonical + ' BLOCKED: ' + result.blockers.join('; '));
     assertFreshReceipt(result.receipt, { issue: id.canonical });
     receipts.push(result.receipt);
   }
@@ -64,7 +65,7 @@ export async function preflightPr({ client, config, repository, number, expected
     head: { sha: value?.head?.sha, ref: value?.head?.ref, repo: value?.head?.repo?.full_name },
     base: { ref: value?.base?.ref, repo: value?.base?.repo?.full_name },
   });
-  if (identity(latest) !== identity(pr)) throw new Error('STALE: PR identity/body/owner or branch changed during admission.');
+  if (identity(latest) !== identity(pr)) throw new OwnError('STALE: PR identity/body/owner or branch changed during admission.');
   // A slow FE release can read up to 30 Issues: early receipts may have
   // expired while later Issues were being checked even if each passed alone.
   for (const receipt of receipts) assertFreshReceipt(receipt, { issue: receipt.issue });
@@ -75,7 +76,7 @@ export async function preflightPr({ client, config, repository, number, expected
 function args(argv) {
   const options = {};
   for (let i = 0; i < argv.length; i += 2) {
-    if (!argv[i]?.startsWith('--') || !argv[i + 1]) throw new Error('Expected --repository --pr --expected-head-sha --output (optional).');
+    if (!argv[i]?.startsWith('--') || !argv[i + 1]) throw new OwnError('Expected --repository --pr --expected-head-sha --output (optional).');
     options[argv[i].slice(2)] = argv[i + 1];
   }
   return options;
@@ -83,7 +84,7 @@ function args(argv) {
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const opts = args(argv);
   const number = Number(opts.pr);
-  if (!Number.isInteger(number) || number < 1) throw new Error('Positive --pr required.');
+  if (!Number.isInteger(number) || number < 1) throw new OwnError('Positive --pr required.');
   const config = JSON.parse(await readFile(resolve(opts.config ?? 'automation/metadata-migration.config.json'), 'utf8'));
   const result = await preflightPr({
     client: new GitHubClient(env.GITHUB_TOKEN), config, repository: opts.repository,
@@ -96,5 +97,5 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   return result;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(error => { console.error('PUBLICATION/PR ADMISSION BLOCKED: ' + error.message); process.exitCode = 2; });
+  main().catch(error => { console.error('PUBLICATION/PR ADMISSION BLOCKED: ' + visibleErrorText(error, process.env.GITHUB_REPOSITORY)); process.exitCode = 2; });
 }

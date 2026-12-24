@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   TRUSTED_ACTORS,
   buildIntakeArgs,
   drainQueue,
   intakeStatus,
+  main,
   parseQueueComment,
   parseRequestBody,
   parseResultComment,
   pendingQueueItems,
+  publicDrainSummary,
   renderQueueComment,
   renderReceiptComment,
   validateQueuedRequest,
@@ -547,4 +551,34 @@ test('queue and result markers carry any value and parse back unchanged', () => 
     intake: { applied: [text], receipt: { milestone: text, assignees: [text] } } }, 10);
   assert.deepEqual(parseResultComment(comment).intake, { milestone: text, assignees: [text] });
   assert.equal(parseQueueComment(comment), null);
+});
+
+test('the uploaded drain summary counts the blockers of private repositories in a public run', () => {
+  const entry = (target, blocker) => ({ requestIssue: 1, target, status: 'blocked', blockers: [blocker] });
+  const summary = { outcome: 'attention-required', entries: [entry('ChipIn-one/chipin-frontend#1', 'quoted'), entry('ChipIn-one/unknown#1', 'quoted'),
+    entry(undefined, 'quoted'), entry('ChipIn-one/.github#1', 'quoted by ChipIn-one/chipin-backend#2'), entry('ChipIn-one/.github#1', 'own words')] };
+  const shown = publicDrainSummary(summary, { env: { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'ChipIn-one/.github' } });
+  assert.deepEqual(shown.entries.map(e => e.blockers ?? e.blockerCount), [1, 1, 1, 1, ['own words']]);
+  assert.equal(shown.outcome, 'attention-required');
+  assert.deepEqual(publicDrainSummary(summary, { env: {} }), summary);
+});
+
+test('CLI drain: the summary file of a public run is filtered', async () => {
+  const target = 'ChipIn-one/chipin-frontend#466';
+  const queued = { schemaVersion: 1, requestIssue: 140, target, issueType: 'Task', priority: 'P2', severity: 'none' };
+  const queueClient = {
+    listAll: async path => (path.endsWith('/comments') ? [{ id: 10, user: { login: 'github-actions[bot]' }, body: renderQueueComment(queued) }]
+      : [{ number: 140, title: '[issue-intake] ' + target, html_url: 'u', user: OWNER_USER }]),
+    request: async () => ({}),
+  };
+  const directory = await mkdtemp(join(tmpdir(), 'drain-'));
+  const output = join(directory, 'summary.json');
+  const saved = process.exitCode;
+  try {
+    await main(['drain', '--summary-output', output], { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'ChipIn-one/.github', CHIPIN_CANONICAL_WRITE_TOKEN: 'w' },
+      { queueClient, intakeRunner: async () => { throw new Error('quoted answer'); } });
+    const text = await readFile(output, 'utf8');
+    assert.doesNotMatch(text, /quoted answer/);
+    assert.deepEqual(JSON.parse(text).entries.map(e => [e.target, e.status, e.blockerCount]), [[target, 'blocked', 1]]);
+  } finally { process.exitCode = saved; await rm(directory, { recursive: true, force: true }); }
 });

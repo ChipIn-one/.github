@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   GitHubConformanceSource, GitHubConformanceStore, RELEASE_TAGS_CHECKED, audit, checkCallers, checkRelease, checkCompletionCaller, checkCompletionSweep, checkDependabot, checkIntake, checkMergedPastRed,
   checkPins, checkProjectPullRequests, checkClosedBeforeProduction, closedBeforeProductionCandidates, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, checkProtection, checkReleaseTagProtection, checkRouting, extractPins, extractRoutingBlock, loadContextPaths, main, parseMarker, renderIssue,
-  checkProductionRelease, completionSweepCovers, readProductionReleaseFacts, readReleaseFacts, releaseBranchOf, renderSummary, sortTags, touchesCapability, upsertIssues, workflowTriggers,
+  checkProductionRelease, completionSweepCovers, publicReport, readProductionReleaseFacts, readReleaseFacts, releaseBranchOf, renderSummary, sortTags, touchesCapability, upsertIssues, workflowTriggers,
 } from './conformance.mjs';
 import { getRepositoryProfile, loadRegistry, validateRegistry } from './registry.mjs';
 import { ReleaseBlocked } from './release.mjs';
@@ -248,6 +248,7 @@ test('capability-aware change filter ignores tests and docs', () => {
   assert.equal(touchesCapability('create-milestone-action', ['automation/create-milestone.mjs']), true);
   assert.equal(touchesCapability('issue-admission-action', ['automation/issue-admission.test.mjs', 'docs/x.md']), false);
   assert.equal(touchesCapability('development-link-action', ['automation/relationships.mjs']), true);
+  for (const name of ['development-link-action', 'pr-metadata-action', 'completion-action']) assert.equal(touchesCapability(name, ['automation/public-output.mjs']), true, name);
   assert.equal(touchesCapability('frontend-production-completion-action', ['automation/pr-metadata.mjs']), false);
   assert.equal(touchesCapability('completion-action', ['automation/completion.mjs']), true);
   assert.equal(touchesCapability('completion-action', ['automation/frontend-production-completion-policy.mjs']), true);
@@ -1541,4 +1542,38 @@ test('#337/#348 GitHubConformanceSource: the live frontend record reads only the
     [`/repos/${FE}/deployments?environment=Workers%20Production%20%E2%80%93%20chipin-app&per_page=50&page=1`]);
   const ok = await new GitHubConformanceSource(productionClient({ deployments, statuses, onBranch: () => true })).productionContainment(profile(FE));
   assert.equal(ok.label, `the latest valid receipt of ${WORKERS} by github-actions[bot]`);
+});
+
+test('CLI: a public run writes counts for private repositories; --full-report keeps everything for upsert', async () => {
+  const written = new Map();
+  const modes = new Map();
+  const saved = process.exitCode;
+  await main(['audit', '--dir', 'out', '--output', 'report.json', '--summary', 's.md', '--full-report', 'full.json'],
+    { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: META }, { source: fakeSource(), writeFile: async (p, text, options) => { written.set(p, text); modes.set(p, options?.mode); } });
+  process.exitCode = saved;
+  assert.equal(modes.get('full.json'), 0o600);
+  const row = (file, repository) => JSON.parse(written.get(file)).repositories.find(r => r.repository === repository);
+  const full = row('full.json', BE);
+  assert.ok(full.findings.length > 0);
+  const { checkedAt, ...shown } = row('report.json', BE);
+  assert.deepEqual(shown, { repository: BE, kind: 'code', status: 'DRIFT', counts: { drift: full.findings.length, notes: full.notes.length } });
+  assert.equal(JSON.parse(written.get('out/conformance-chipin-backend.json')).findings, undefined);
+  assert.match(written.get('s.md'), new RegExp(`\\| ${BE} \\| DRIFT \\| ${full.findings.length} \\| ${full.notes.length} \\|`));
+  assert.doesNotMatch(written.get('s.md'), new RegExp(`### ${BE}`));
+  assert.deepEqual(row('report.json', META), row('full.json', META), 'a public repository stays whole');
+});
+
+test('public report: errors of private repositories and mixed findings of a public one are withheld', () => {
+  const f = message => ({ check: 'X', severity: 'drift', message, remediation: 'fix' });
+  const row = (repository, over) => ({ repository, kind: 'code', status: 'UNREADABLE', findings: [], notes: [], ...over });
+  const shown = publicReport({ standardVersion: 'v1', unregistered: [], repositories: [row(FE, { error: 'quoted answer' }), row('ChipIn-one/unknown', { error: 'quoted answer' }),
+    row(META, { status: 'DRIFT', findings: [f('public words'), f(`waits for ${FE}#7`)], notes: [f(`${BE}#8`)] })] });
+  const text = JSON.stringify(shown) + renderSummary(shown);
+  assert.doesNotMatch(text, /quoted answer|#7|#8/);
+  assert.match(text, /public words/);
+  const failed = publicReport({ unregistered: [], unregisteredError: 'a title', repositories: [row(META, { error: 'shared read failed: #123 is open' }), row(META, { error: 'GraphQL -> 502: a title' }),
+    row(META, { findings: [f('x: cannot compare a with b (a title).')] })] });
+  assert.doesNotMatch(JSON.stringify(failed), /#123|a title/);
+  assert.match(failed.repositories[1].error, /HTTP 502/);
+  assert.match(renderSummary(shown), /chipin-frontend UNREADABLE\n- details withheld/);
 });

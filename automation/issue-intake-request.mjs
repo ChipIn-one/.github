@@ -12,6 +12,7 @@ import { assertFreshReceipt, requiredOwner } from './issue-admission.mjs';
 import { GitHubClient } from './github-metadata.mjs';
 import { inertJson, inertText } from './inert-text.mjs';
 import { ACTIONS_BOT, accountLogin } from './known-accounts.mjs';
+import { OwnError, WITHHELD, mayPublish, visibleErrorText } from './public-output.mjs';
 
 const REQUEST_SCHEMA_VERSION = 1;
 const BRIDGE_SCHEMA_VERSION = 1;
@@ -466,7 +467,7 @@ export async function drainQueue({
   outputPrefix = 'issue-intake-drain',
   state = 'all',
 }) {
-  if (!writeToken) throw new Error('CHIPIN_CANONICAL_WRITE_TOKEN is required for canonical queue drain.');
+  if (!writeToken) throw new OwnError('CHIPIN_CANONICAL_WRITE_TOKEN is required for canonical queue drain.');
   if (state !== 'all' && state !== 'open') throw new Error('Drain state must be all or open.');
   const issues = await queueClient.listAll('/repos/ChipIn-one/.github/issues?state=' + state + '&sort=created&direction=asc');
   const summary = {
@@ -554,6 +555,14 @@ export async function drainQueue({
   return summary;
 }
 
+// The uploaded summary: in a public run an entry for a private repository keeps its status and the number of blockers.
+export function publicDrainSummary(summary, options) {
+  return { ...summary, entries: summary.entries.map(({ blockers, ...entry }) => (
+    mayPublish(String(entry.target ?? '').split('#')[0], blockers, options)
+      ? { ...entry, blockers }
+      : { ...entry, blockerCount: blockers.length, note: WITHHELD })) };
+}
+
 function parseCli(argv) {
   const args = { command: argv[0] ?? null };
   for (let i = 1; i < argv.length; i += 1) {
@@ -565,7 +574,7 @@ function parseCli(argv) {
   return args;
 }
 
-async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), env = process.env, overrides = {}) {
   const args = parseCli(argv);
   if (args.command === 'validate') {
     const receipt = await validateCommand({
@@ -584,15 +593,16 @@ async function main(argv = process.argv.slice(2)) {
   }
   if (args.command === 'drain') {
     const config = await readJson(args.config ?? 'automation/metadata-migration.config.json');
-    const queueClient = new GitHubClient(process.env.GITHUB_TOKEN);
+    const queueClient = overrides.queueClient ?? new GitHubClient(env.GITHUB_TOKEN);
     const summary = await drainQueue({
       config,
       queueClient,
-      writeToken: process.env.CHIPIN_CANONICAL_WRITE_TOKEN,
+      writeToken: env.CHIPIN_CANONICAL_WRITE_TOKEN,
+      intakeRunner: overrides.intakeRunner,
       outputPrefix: args['output-prefix'] ?? 'issue-intake-drain',
       state: args.state ?? 'all',
     });
-    if (args['summary-output']) await writeJson(args['summary-output'], summary);
+    if (args['summary-output']) await writeJson(args['summary-output'], publicDrainSummary(summary, { env }));
     // attention-required (a blocked request) exits 2; pending (read-back lag, retried by the next
     // drain) and complete exit 0 so a transient lag does not turn the run red.
     if (summary.outcome === 'attention-required') process.exitCode = 2;
@@ -640,7 +650,7 @@ async function main(argv = process.argv.slice(2)) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
-    console.error(error.message);
+    console.error(visibleErrorText(error, 'ChipIn-one/.github'));
     process.exitCode = 1;
   });
 }

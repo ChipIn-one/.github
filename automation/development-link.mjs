@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 
 import { GitHubClient, partitionIssueProjectItems, readIssueProjectItems, readProjectSchema } from "./github-metadata.mjs";
 import { readAdmission, assertFreshReceipt } from "./issue-admission.mjs";
+import { OwnError, visibleErrorText } from "./public-output.mjs";
 import { getRepositoryProfile, integrationBranch, listRepositories } from "./registry.mjs";
 
 // Development-link repositories come from workflow-registry.yaml: every kind whose record keeps
@@ -103,7 +104,7 @@ export function parseTaskIdentity(value) {
   const normalized = String(value ?? "").trim();
   const match = TASK_IDENTITY_PATTERN.exec(normalized);
   if (!match) {
-    throw new Error(
+    throw new OwnError(
       "Task identity must be exactly ChipIn-one/<supported-repository>#<issue-number>.",
     );
   }
@@ -123,14 +124,14 @@ export function readTaskIdentityMarker(body) {
 
   if (markerLines.length === 0) return null;
   if (markerLines.length !== 1) {
-    throw new Error(
+    throw new OwnError(
       `Task identity is ambiguous: expected exactly one \`${TASK_IDENTITY_MARKER} ...\` PR body line, found ${markerLines.length}.`,
     );
   }
 
   const line = markerLines[0];
   if (!line.startsWith(`${TASK_IDENTITY_MARKER} `)) {
-    throw new Error(
+    throw new OwnError(
       `Task identity marker must be exactly \`${TASK_IDENTITY_MARKER} ChipIn-one/<supported-repository>#<issue-number>\`.`,
     );
   }
@@ -141,7 +142,7 @@ export function readTaskIdentityMarker(body) {
 // immediate native Development mutation boundary; never infer a KB default.
 export function readKBTaskOwnerMarker(body) {
   const matches = String(body ?? '').match(/^Task owner:\s*@?([a-z\d-]+)\s*$/gim) ?? [];
-  if (matches.length !== 1) throw new Error('KB PR requires one explicit Task owner: @login line.');
+  if (matches.length !== 1) throw new OwnError('KB PR requires one explicit Task owner: @login line.');
   return matches[0].split(':')[1].trim().replace(/^@/, '');
 }
 
@@ -149,7 +150,7 @@ function resolveTaskIdentity({ explicitTaskIdentity, pullRequestBody }) {
   const bodyIdentity = readTaskIdentityMarker(pullRequestBody);
   if (!explicitTaskIdentity) {
     if (!bodyIdentity) {
-      throw new Error(
+      throw new OwnError(
         `Task identity is missing. Add exactly one \`${TASK_IDENTITY_MARKER} ChipIn-one/<supported-repository>#<issue-number>\` line to the PR body or supply the explicit workflow input.`,
       );
     }
@@ -158,7 +159,7 @@ function resolveTaskIdentity({ explicitTaskIdentity, pullRequestBody }) {
 
   const explicit = parseTaskIdentity(explicitTaskIdentity);
   if (bodyIdentity && bodyIdentity.canonical !== explicit.canonical) {
-    throw new Error(
+    throw new OwnError(
       `Task identity is ambiguous: explicit input ${explicit.canonical} conflicts with PR body ${bodyIdentity.canonical}.`,
     );
   }
@@ -167,14 +168,14 @@ function resolveTaskIdentity({ explicitTaskIdentity, pullRequestBody }) {
 
 function assertSupportedRepository(repository) {
   if (!SUPPORTED_REPOSITORIES.has(repository)) {
-    throw new Error(`Unsupported repository ${repository}.`);
+    throw new OwnError(`Unsupported repository ${repository}.`);
   }
 }
 
 function splitRepository(repository) {
   const parts = repository.split("/");
   if (parts.length !== 2 || parts.some((part) => !part)) {
-    throw new Error(`Invalid repository identity ${repository}.`);
+    throw new OwnError(`Invalid repository identity ${repository}.`);
   }
   return parts;
 }
@@ -182,11 +183,11 @@ function splitRepository(repository) {
 function parsePositiveInteger(value, label) {
   const normalized = String(value ?? "").trim();
   if (!/^[1-9]\d*$/u.test(normalized)) {
-    throw new Error(`${label} must be a positive integer.`);
+    throw new OwnError(`${label} must be a positive integer.`);
   }
   const number = Number(normalized);
   if (!Number.isSafeInteger(number)) {
-    throw new Error(`${label} must be a safe positive integer.`);
+    throw new OwnError(`${label} must be a safe positive integer.`);
   }
   return number;
 }
@@ -212,30 +213,30 @@ async function readNativeState(client, { repository, issueNumber, pullRequestNum
         after,
       });
     } catch (error) {
-      throw new Error(`Native Development relationship state is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+      throw new OwnError(`Native Development relationship state is unreadable: ${error instanceof Error ? error.message : String(error)}`);
     }
 
     const root = data?.repository;
     if (!root || root.nameWithOwner !== repository) {
-      throw new Error(`Repository ${repository} is unreadable.`);
+      throw new OwnError(`Repository ${repository} is unreadable.`);
     }
     const issue = root.taskIssue;
     const pullRequest = root.implementationPr;
     if (!issue || !issue.id || issue.repository?.nameWithOwner !== repository || issue.number !== issueNumber) {
-      throw new Error(`Issue ${repository}#${issueNumber} is unreadable or is not an Issue.`);
+      throw new OwnError(`Issue ${repository}#${issueNumber} is unreadable or is not an Issue.`);
     }
     if (!pullRequest || !pullRequest.id || pullRequest.repository?.nameWithOwner !== repository || pullRequest.number !== pullRequestNumber) {
-      throw new Error(`Pull request ${repository}#${pullRequestNumber} is unreadable.`);
+      throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable.`);
     }
     if (!issue.closedByPullRequestsReferences?.pageInfo || !Array.isArray(issue.closedByPullRequestsReferences.nodes)) {
-      throw new Error(`Native Development relationship state for ${repository}#${issueNumber} is unreadable.`);
+      throw new OwnError(`Native Development relationship state for ${repository}#${issueNumber} is unreadable.`);
     }
 
     if (expectedIssueId !== null && expectedIssueId !== issue.id) {
-      throw new Error(`Issue identity changed while reading ${repository}#${issueNumber}.`);
+      throw new OwnError(`Issue identity changed while reading ${repository}#${issueNumber}.`);
     }
     if (expectedPullRequestId !== null && expectedPullRequestId !== pullRequest.id) {
-      throw new Error(`Pull request identity changed while reading ${repository}#${pullRequestNumber}.`);
+      throw new OwnError(`Pull request identity changed while reading ${repository}#${pullRequestNumber}.`);
     }
     expectedIssueId ??= issue.id;
     expectedPullRequestId ??= pullRequest.id;
@@ -243,29 +244,29 @@ async function readNativeState(client, { repository, issueNumber, pullRequestNum
     pullRequestSnapshot ??= pullRequest;
     const pageTotalCount = issue.closedByPullRequestsReferences.totalCount;
     if (!Number.isInteger(pageTotalCount) || pageTotalCount < 0) {
-      throw new Error(`Native Development relationship count for ${repository}#${issueNumber} is unreadable.`);
+      throw new OwnError(`Native Development relationship count for ${repository}#${issueNumber} is unreadable.`);
     }
     if (totalCount !== null && totalCount !== pageTotalCount) {
-      throw new Error(`Native Development relationship count changed while reading ${repository}#${issueNumber}.`);
+      throw new OwnError(`Native Development relationship count changed while reading ${repository}#${issueNumber}.`);
     }
     totalCount ??= pageTotalCount;
 
     for (const reference of issue.closedByPullRequestsReferences.nodes) {
       if (!reference?.id || !reference.repository?.nameWithOwner || !Number.isInteger(reference.number)) {
-        throw new Error(`Native Development relationship state for ${repository}#${issueNumber} contains an unreadable PR reference.`);
+        throw new OwnError(`Native Development relationship state for ${repository}#${issueNumber} contains an unreadable PR reference.`);
       }
       references.push(reference);
     }
 
     const pageInfo = issue.closedByPullRequestsReferences.pageInfo;
     if (pageInfo.hasNextPage && !pageInfo.endCursor) {
-      throw new Error(`Native Development relationship pagination for ${repository}#${issueNumber} is missing a cursor.`);
+      throw new OwnError(`Native Development relationship pagination for ${repository}#${issueNumber} is missing a cursor.`);
     }
     after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   } while (after !== null);
 
   if (references.length !== totalCount) {
-    throw new Error(
+    throw new OwnError(
       `Native Development relationship pagination for ${repository}#${issueNumber} is incomplete: read ${references.length} of ${totalCount}.`,
     );
   }
@@ -338,7 +339,7 @@ query DevelopmentLinkPullRequest($owner: String!, $repo: String!, $pullRequestNu
   }
 }`, { owner, repo, pullRequestNumber });
   } catch (error) {
-    throw new Error(`Pull request ${repository}#${pullRequestNumber} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+    throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
   }
   const pullRequest = data?.repository?.pullRequest;
   if (
@@ -348,7 +349,7 @@ query DevelopmentLinkPullRequest($owner: String!, $repo: String!, $pullRequestNu
     || pullRequest.repository?.nameWithOwner !== repository
     || pullRequest.number !== pullRequestNumber
   ) {
-    throw new Error(`Pull request ${repository}#${pullRequestNumber} is unreadable.`);
+    throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable.`);
   }
   return pullRequest;
 }
@@ -694,7 +695,7 @@ export async function reconcileDevelopmentLink(client, {
 
   assertSupportedRepository(task.repository);
   if (task.repository !== repository) {
-    throw new Error(
+    throw new OwnError(
       `Task identity ${task.canonical} does not belong to pull request repository ${repository}; cross-repository guessing is not allowed.`,
     );
   }
@@ -706,48 +707,48 @@ export async function reconcileDevelopmentLink(client, {
   });
 
   if (before.pullRequest.id !== pullRequest.id) {
-    throw new Error(`Pull request identity changed while reconciling ${repository}#${prNumber}.`);
+    throw new OwnError(`Pull request identity changed while reconciling ${repository}#${prNumber}.`);
   }
 
   const finalPullRequest = await readPullRequest(client, repository, prNumber);
   if (finalPullRequest.id !== pullRequest.id || finalPullRequest.id !== before.pullRequest.id) {
-    throw new Error(`Pull request identity changed while reconciling ${repository}#${prNumber}.`);
+    throw new OwnError(`Pull request identity changed while reconciling ${repository}#${prNumber}.`);
   }
   const revalidatedTask = resolveTaskIdentity({
     explicitTaskIdentity,
     pullRequestBody: finalPullRequest.body,
   });
   if (revalidatedTask.canonical !== task.canonical) {
-    throw new Error(
+    throw new OwnError(
       `Task identity changed while reconciling ${repository}#${prNumber}: ${task.canonical} -> ${revalidatedTask.canonical}.`,
     );
   }
 
   let admittedPRBody = null;
   if (expectedHeadSha !== null) {
-    if (!/^[a-f0-9]{40}$/.test(expectedHeadSha)) throw new Error('Trusted PR head SHA must be exactly 40 lowercase hex characters.');
+    if (!/^[a-f0-9]{40}$/.test(expectedHeadSha)) throw new OwnError('Trusted PR head SHA must be exactly 40 lowercase hex characters.');
     // Before any Development mutation, re-read the trusted head/branches/body;
     // the PR node ID alone survives pushes and cannot prove current admission.
     let current;
     try { current = await client.request('/repos/' + repository + '/pulls/' + prNumber); }
-    catch (error) { throw new Error('Current PR head before Development mutation is unreadable: ' + error.message); }
+    catch (error) { throw new OwnError('Current PR head before Development mutation is unreadable: ' + error.message); }
     if (current?.number !== prNumber || current?.state !== 'open' ||
         current?.head?.sha !== expectedHeadSha || current?.head?.repo?.full_name !== repository ||
         current?.base?.repo?.full_name !== repository ||
         current?.base?.ref !== integrationBranch(repository)) {
-      throw new Error('STALE: PR head SHA/state/branch changed after canonical admission.');
+      throw new OwnError('STALE: PR head SHA/state/branch changed after canonical admission.');
     }
     const admittedMarker = readTaskIdentityMarker(current.body);
     if (!admittedMarker || admittedMarker.canonical !== task.canonical) {
-      throw new Error('STALE: PR Task identity changed or disappeared after canonical admission.');
+      throw new OwnError('STALE: PR Task identity changed or disappeared after canonical admission.');
     }
     // Registry owner null = the task owner is chosen at intake (KB), so the PR must declare it.
     if (getRepositoryProfile(repository)?.owner === null) {
       let currentOwner;
       try { currentOwner = readKBTaskOwnerMarker(current.body); }
-      catch (error) { throw new Error('STALE: ' + error.message); }
+      catch (error) { throw new OwnError('STALE: ' + error.message); }
       if (currentOwner !== admission?.selectedOwner) {
-        throw new Error('STALE: KB PR Task owner differs from the admitted native assignee.');
+        throw new OwnError('STALE: KB PR Task owner differs from the admitted native assignee.');
       }
     }
     admittedPRBody = current.body;
@@ -760,7 +761,7 @@ export async function reconcileDevelopmentLink(client, {
     if (!admission?.client || !admission?.config ||
         !/^[a-f0-9]{64}$/.test(admission.expectedRevision ?? '') ||
         !admission.selectedOwner) {
-      throw new Error('Live exact-Issue admission revision and org read credential are required before Development mutation.');
+      throw new OwnError('Live exact-Issue admission revision and org read credential are required before Development mutation.');
     }
     const latest = await (admission.read ?? readAdmission)({
       client: admission.client, config: admission.config,
@@ -769,7 +770,7 @@ export async function reconcileDevelopmentLink(client, {
       expectedRevision: admission.expectedRevision,
     });
     if (latest?.blockers?.length) {
-      throw new Error('STALE: Issue admission changed before Development mutation: ' + latest.blockers.join('; '));
+      throw new OwnError('STALE: Issue admission changed before Development mutation: ' + latest.blockers.join('; '));
     }
     assertFreshReceipt(latest?.receipt, {
       issue: task.canonical, revision: admission.expectedRevision,
@@ -778,14 +779,14 @@ export async function reconcileDevelopmentLink(client, {
     // must not authorize a different PR revision to receive a native link.
     let afterAdmission;
     try { afterAdmission = await client.request('/repos/' + repository + '/pulls/' + prNumber); }
-    catch (error) { throw new Error('Current PR head after Issue admission is unreadable: ' + error.message); }
+    catch (error) { throw new OwnError('Current PR head after Issue admission is unreadable: ' + error.message); }
     if (afterAdmission?.number !== prNumber || afterAdmission?.state !== 'open' ||
         afterAdmission?.head?.sha !== expectedHeadSha ||
         afterAdmission?.head?.repo?.full_name !== repository ||
         afterAdmission?.base?.repo?.full_name !== repository ||
         afterAdmission?.base?.ref !== integrationBranch(repository) ||
         afterAdmission?.body !== admittedPRBody) {
-      throw new Error('STALE: PR head, state, branch or body changed during live Issue admission.');
+      throw new OwnError('STALE: PR head, state, branch or body changed during live Issue admission.');
     }
     // The awaited PR read may exceed the receipt's 120-second lifetime.
     // Recheck freshness at the final authorized boundary, for both the
@@ -844,7 +845,7 @@ export async function reconcileDevelopmentLink(client, {
         detail: `GitHub manual Development reference limit reached on ${task.canonical}: the native Development link to ${repository}#${prNumber} was skipped; the PR's Task identity line remains the PR -> Issue mapping (${errorText(error)}). ${referenceLimitWarning(task.canonical, `${repository}#${prNumber}`)}`,
       };
     }
-    throw new Error(
+    throw new OwnError(
       `Native Development link mutation failed for ${task.canonical} -> ${repository}#${prNumber}: ${error instanceof Error ? error.message : String(error)}. Check Issues write permission and GraphQL addCloseIssueReferences capability.`,
     );
   }
@@ -856,7 +857,7 @@ export async function reconcileDevelopmentLink(client, {
     || mutatedIssue.number !== task.issueNumber
     || mutatedIssue.repository?.nameWithOwner !== repository
   ) {
-    throw new Error(`Native Development link mutation returned an unexpected Issue for ${task.canonical}.`);
+    throw new OwnError(`Native Development link mutation returned an unexpected Issue for ${task.canonical}.`);
   }
 
   const after = await readNativeState(client, {
@@ -871,7 +872,7 @@ export async function reconcileDevelopmentLink(client, {
     const cause = automatic === true
       ? ` AUTOMATIC_CLOSING_REFERENCE: GitHub holds ${repository}#${prNumber} as an automatic closing reference of ${task.canonical} (a closing keyword such as "Closes #${task.issueNumber}" in the PR body), and no user-linked reference was created. Remove only the closing-keyword line from the PR body (keep the Task identity line and the other sections) and re-run this check; the next run should then create the user-linked reference.`
       : automatic === null ? ' Automatic closing references are unreadable, so the cause is unknown.' : '';
-    throw new Error(
+    throw new OwnError(
       `Native Development link read-back failed: ${task.canonical} is not linked to ${repository}#${prNumber} through user-linked Development references.${cause}`,
     );
   }
@@ -890,9 +891,9 @@ function parseArgs(argv) {
   const values = new Map();
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
-    if (!key.startsWith("--")) throw new Error(`Unexpected argument ${key}.`);
+    if (!key.startsWith("--")) throw new OwnError(`Unexpected argument ${key}.`);
     const value = argv[index + 1];
-    if (value == null || value.startsWith("--")) throw new Error(`Missing value for ${key}.`);
+    if (value == null || value.startsWith("--")) throw new OwnError(`Missing value for ${key}.`);
     values.set(key, value);
     index += 1;
   }
@@ -905,12 +906,12 @@ async function main() {
   const pullRequestNumber = args.get("--pull-request") || process.env.CHIPIN_PR_NUMBER;
   const explicitTaskIdentity = args.get("--task") || process.env.CHIPIN_TASK_IDENTITY || null;
   const expectedHeadSha = args.get("--expected-head-sha") || process.env.CHIPIN_EXPECTED_HEAD_SHA || null;
-  if (!repository) throw new Error("PR repository is required.");
-  if (!pullRequestNumber) throw new Error("Pull request number is required.");
+  if (!repository) throw new OwnError("PR repository is required.");
+  if (!pullRequestNumber) throw new OwnError("Pull request number is required.");
   if (!expectedHeadSha || !process.env.CHIPIN_ADMISSION_TOKEN ||
       !/^[a-f0-9]{64}$/.test(process.env.CHIPIN_EXPECTED_ADMISSION_REVISION ?? '') ||
       !process.env.CHIPIN_SELECTED_OWNER) {
-    throw new Error('Trusted PR SHA, live admission token, exact revision and native required owner are mandatory.');
+    throw new OwnError('Trusted PR SHA, live admission token, exact revision and native required owner are mandatory.');
   }
   const configPath = process.env.GITHUB_ACTION_PATH
     ? resolve(process.env.GITHUB_ACTION_PATH, '../metadata-migration.config.json')
@@ -955,7 +956,7 @@ export function readInProgressOptIn(env, config, makeClient = (token) => new Git
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   main().catch((error) => {
-    console.error(`DEVELOPMENT LINK BLOCKED: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`DEVELOPMENT LINK BLOCKED: ${visibleErrorText(error, process.env.GITHUB_REPOSITORY)}`);
     process.exitCode = 1;
   });
 }
