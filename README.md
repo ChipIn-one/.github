@@ -24,6 +24,8 @@ Audited 2026-09-27:
 - `chipin-backend` `develop`: no local Issue Forms; shared forms apply.
 - `chipin-knowledge-base` `master`: no local Issue Forms; shared forms apply.
 
+Added 2026-12-24: `chipin-android` `master` (an empty repository on that day): shared forms apply.
+
 CODEOWNERS and GitHub Actions workflows are repository-local. They are not inherited as organization defaults and must be created/maintained in the repository whose ownership or execution policy they control.
 
 Product/domain documentation lives in [chipin-knowledge-base](https://github.com/ChipIn-one/chipin-knowledge-base). Frontend/backend implementation and review policy stays in those repositories.

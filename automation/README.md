@@ -88,8 +88,8 @@ See [issue-intake.md](./issue-intake.md) for CLI examples, connector request for
 ## Native Development linking
 
 `development-link.mjs` is the shared fail-closed reconciler for implementation PRs in
-`ChipIn-one/chipin-frontend`, `ChipIn-one/chipin-backend`, and
-`ChipIn-one/chipin-knowledge-base`.
+`ChipIn-one/chipin-frontend`, `ChipIn-one/chipin-backend`,
+`ChipIn-one/chipin-android`, and `ChipIn-one/chipin-knowledge-base`.
 
 - The task identity is the existing canonical `ChipIn-one/<repository>#<issue-number>` value.
   Automatic PR-event reconciliation reads it only from one exact PR-body line,

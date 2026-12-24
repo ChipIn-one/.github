@@ -1,6 +1,6 @@
 # PR metadata reconciliation — FE #381
 
-One shared check for every repository whose [`workflow-registry.yaml`](../workflow-registry.yaml) record has `prMetadata: required`: today `chipin-frontend` and `chipin-backend` (.github#248). A repository runs it through its own caller workflow. Reuses shared GitHubClient from github-metadata.mjs and the existing native Development linker, which verifies userLinkedOnly relationship read-back.
+One shared check for every repository whose [`workflow-registry.yaml`](../workflow-registry.yaml) record has `prMetadata: required`: today `chipin-frontend`, `chipin-backend` and `chipin-android` (.github#248). A repository runs it through its own caller workflow. Reuses shared GitHubClient from github-metadata.mjs and the existing native Development linker, which verifies userLinkedOnly relationship read-back.
 
 ## Repositories and policy — #248
 
@@ -10,7 +10,7 @@ Every repository except the frontend must pin the release that contains this cha
 
 From the registry record: the PR routes (`branches`), the owner (`owner`, used as implementation and release owner) and the Project number. From `pr-metadata.config.json`: the policy below. The frontend's policy is the top level of the file, because the frontend CI reads the top-level `qaPolicy`; every other repository has an entry under `repositories`.
 
-| Field | Meaning | Backend |
+| Field | Meaning | Backend and Android |
 | --- | --- | --- |
 | `project` | the registry Project number | `5` |
 | `ownerPolicy` | `allowIssueOwner` (must be `true`), `allowAuthorFallback` | author fallback off; owner `olegbal` from the registry |
@@ -22,7 +22,7 @@ These end the run with a `CONFIG:` error before any GitHub request: a missing or
 
 ## Contract
 
-Routes come from the registry record of the repository. The frontend (canonical `master`, .github#216) takes implementation PRs only, base `master`; any other base, including `dev` and `main`, fails with `ROUTE: only implementation→master`. The backend takes implementation PRs into `develop`. The release route below exists only for the dev/main rollback record (`branches.promotion: main`).
+Routes come from the registry record of the repository. The frontend (canonical `master`, .github#216) takes implementation PRs only, base `master`; any other base, including `dev` and `main`, fails with `ROUTE: only implementation→master`. The backend takes implementation PRs into `develop`, `chipin-android` into `master`. The release route below exists only for the dev/main rollback record (`branches.promotion: main`).
 
 Implementation PR: same-repo source → integration branch (`master`; `dev` on the rollback record; `develop` in the backend), **one** exact "Task identity: ChipIn-one/chipin-frontend#381" body line with the repository of the PR. Native link is required and read back; free-text mentions, matching numbers, branch names and closing keywords are never substitutes. Single-Issue implementation identity only; multi-Issue implementation PRs are intentionally unsupported and fail closed.
 
@@ -34,7 +34,7 @@ The referenced implementation PRs must be merged into dev; their Task identities
 
 ## Ownership and review
 
-Existing PR assignees and requested human/team reviewers are retained. For an otherwise unassigned implementation PR, precisely one Issue assignee is an acceptable owner; otherwise use the implementationOwner, the registry `owner` (`syllik` for the frontend, as required by #53, `olegbal` for the backend), when present in multiple native Issue assignees. Additional human Issue owners are preserved; ambiguous owners lacking approved selection block. The approved releaseOwner is the registry `owner` too; do not infer PR authors or replace human-selected assignees. Author fallback is opt-in and disabled. GitHub assignability is checked before adding an assignee.
+Existing PR assignees and requested human/team reviewers are retained. For an otherwise unassigned implementation PR, precisely one Issue assignee is an acceptable owner; otherwise use the implementationOwner, the registry `owner` (`syllik` for the frontend, as required by #53, `olegbal` for the backend and `chipin-android`), when present in multiple native Issue assignees. Additional human Issue owners are preserved; ambiguous owners lacking approved selection block. The approved releaseOwner is the registry `owner` too; do not infer PR authors or replace human-selected assignees. Author fallback is opt-in and disabled. GitHub assignability is checked before adding an assignee.
 
 Requested reviewers use a **separate approved list**, currently empty by design because there is only one maintainer. Never self-request or fabricate a reviewer. If a distinct reviewer is later explicitly approved, validate collaborator write-or-higher permission. A review request is permitted only after **all** required checks of the target branch are successful on the exact PR head SHA and current base revision.
 
