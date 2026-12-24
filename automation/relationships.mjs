@@ -4,12 +4,15 @@
 //
 // Invariants: edges are only ever ADDED (never removed, inverted or re-parented); an Issue whose
 // plan has any blocker gets no writes at all; every write is read back; Issues are never closed
-// and Project Status is never touched.
+// and Project Status is never touched. An Issue whose author is not a known account (known-accounts.mjs)
+// is skipped, and no new edge is written to it.
 import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { GitHubClient } from './github-metadata.mjs';
+import { inertText } from './inert-text.mjs';
+import { isKnownAccount } from './known-accounts.mjs';
 import { getRepositoryProfile, listRepositories, loadRegistry } from './registry.mjs';
 
 export const RELATIONSHIPS_CONTRACT = 'chipin-relationships/v1';
@@ -218,7 +221,7 @@ export function dependencyBlockers(snapshot, repository, registry = loadRegistry
 // ---------------------------------------------------------------------------
 
 const ISSUE_FIELDS = `
-  id number state body updatedAt repository { nameWithOwner }
+  id number state body updatedAt author { __typename login } repository { nameWithOwner }
   blockedBy(first: ${MAX_CONNECTION}) { totalCount nodes { id number state repository { nameWithOwner } } }
   blocking(first: ${MAX_CONNECTION}) { totalCount nodes { id number state repository { nameWithOwner } } }
   relatesTo(first: ${MAX_CONNECTION}) { totalCount nodes { id number state repository { nameWithOwner } } }
@@ -247,6 +250,7 @@ export function normalizeIssue(node) {
     number: node.number,
     state: String(node.state).toLowerCase(),
     body: node.body ?? '',
+    author: node.author ?? null,
     updatedAt: node.updatedAt ?? null,
     blockedBy: (node.blockedBy?.nodes ?? []).filter(Boolean).map(toRef),
     blocking: (node.blocking?.nodes ?? []).filter(Boolean).map(toRef),
@@ -266,6 +270,9 @@ async function retrying(task, { attempts = 3, pause = ms => new Promise(r => set
     }
   }
 }
+
+// The marker counts only in a comment of a known account.
+const isOwnComment = comment => String(comment?.body ?? '').startsWith(COMMENT_MARKER) && isKnownAccount(comment.user);
 
 export class GitHubNativeStore {
   constructor(client, { pause } = {}) { this.client = client; this.pause = pause; }
@@ -306,7 +313,7 @@ export class GitHubNativeStore {
   async upsertComment(ref, text) {
     const { repository, number } = parseIssueRef(ref);
     const comments = await this.client.listAll(`/repos/${repository}/issues/${number}/comments`);
-    const own = comments.find(c => String(c?.body ?? '').startsWith(COMMENT_MARKER));
+    const own = comments.find(isOwnComment);
     if (own) {
       if (own.body !== text) await this.client.request(`/repos/${repository}/issues/comments/${own.id}`, { method: 'PATCH', body: { body: text } });
       return 'updated';
@@ -317,7 +324,7 @@ export class GitHubNativeStore {
   async hasComment(ref) {
     const { repository, number } = parseIssueRef(ref);
     const comments = await this.client.listAll(`/repos/${repository}/issues/${number}/comments`);
-    return comments.some(c => String(c?.body ?? '').startsWith(COMMENT_MARKER));
+    return comments.some(isOwnComment);
   }
 }
 
@@ -361,6 +368,10 @@ async function reaches(reader, from, to, follow, overlay = new Map()) {
 
 export async function planIssue(node, reader, registry = loadRegistry()) {
   const plan = { issue: node.ref, blockers: [], add: [], textLines: [], declared: [], bodyBase: node.body };
+  if (!isKnownAccount(node.author, registry)) {
+    plan.blockers.push(`The author of ${node.ref} is not a known account; no relationship is written.`);
+    return plan;
+  }
   const parsed = parseDeclarations(node.body);
   plan.blockers.push(...parsed.errors);
   plan.declared = parsed.declarations.map(d => renderDeclaration(d.kind, d.target));
@@ -377,6 +388,12 @@ export async function planIssue(node, reader, registry = loadRegistry()) {
     try { found = await reader.get(target); }
     catch (error) { plan.blockers.push(`Target ${target} is unreadable: ${error.message}`); unusable.add(target); continue; }
     if (!found) { plan.blockers.push(`Target ${target} does not exist or is not visible.`); unusable.add(target); continue; }
+    // a native edge that already exists stays valid; only a new one needs a known author on the other end
+    if (!isKnownAccount(found.author, registry) && !native.has(declaredEdges(node.ref, [{ kind, target }])[0].key)) {
+      plan.blockers.push(`The author of target ${target} is not a known account; no new relationship is written to it.`);
+      unusable.add(target);
+      continue;
+    }
     targets.set(target, found);
   }
 
@@ -475,7 +492,7 @@ export async function applyPlan(plan, node, { store, reader, writeText = true })
 
 export function renderComment(ref, blockers) {
   if (!blockers.length) return `${COMMENT_MARKER}\n### Relationships\n\nResolved: the declared relationships of this Issue are consistent with native GitHub state.\n`;
-  return `${COMMENT_MARKER}\n### Relationships — BLOCKED\n\nNo relationship was written for ${ref}. Fix the declaration in \`## Dependencies\` (or the conflicting native edge) and the next reconcile run will retry:\n\n${blockers.map(b => `- ${b}`).join('\n')}\n\nThe reconciler only adds edges; it never removes, inverts or re-parents them, never closes Issues and never changes Project Status.\n`;
+  return `${COMMENT_MARKER}\n### Relationships — BLOCKED\n\nNo relationship was written for ${ref}. Fix the declaration in \`## Dependencies\` (or the conflicting native edge) and the next reconcile run will retry:\n\n${blockers.map(b => `- ${inertText(b)}`).join('\n')}\n\nThe reconciler only adds edges; it never removes, inverts or re-parents them, never closes Issues and never changes Project Status.\n`;
 }
 
 export async function reconcile({ store, registry = loadRegistry(), mode = 'plan', repositories = null, writeText = true, notify = true, textOnly = false }) {
@@ -483,7 +500,7 @@ export async function reconcile({ store, registry = loadRegistry(), mode = 'plan
   const receipt = {
     schemaVersion: 1, contract: RELATIONSHIPS_CONTRACT, mode, generatedAt: new Date().toISOString(),
     standardVersion: registry.standardVersion, repositories: scope, issues: [],
-    summary: { examined: 0, clean: 0, planned: 0, applied: 0, blocked: 0, failures: 0 },
+    summary: { examined: 0, skipped: 0, clean: 0, planned: 0, applied: 0, blocked: 0, failures: 0 },
   };
   for (const repository of scope) {
     const reader = new Reader(store);
@@ -496,6 +513,7 @@ export async function reconcile({ store, registry = loadRegistry(), mode = 'plan
     }
     for (const node of open) reader.prime(node);
     for (const node of open) {
+      if (!isKnownAccount(node.author, registry)) { receipt.summary.skipped += 1; continue; }
       receipt.summary.examined += 1;
       const entry = { issue: node.ref, status: 'CLEAN', declared: [], add: [], textLines: [], blockers: [] };
       receipt.issues.push(entry);

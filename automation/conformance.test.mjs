@@ -1191,6 +1191,15 @@ test('GitHubConformanceStore: creates Task/P2 with Project Backlog; closes compl
   assert.ok(calls.filter(c => c[0] === 'GQL' && c[1].includes('updateProjectV2ItemFieldValue')).length >= 2);
 });
 
+test('GitHubConformanceStore: a drift Issue counts only when a known account opened it', async () => {
+  const row = (number, user) => ({ number, state: 'open', node_id: `N${number}`, body: `Conformance: ${FE}\n`, user });
+  const client = { listAll: async () => [
+    row(1, { login: 'external-user', type: 'User' }), row(2, null), row(3, { login: 'github-actions', type: 'User' }),
+    row(4, { login: 'syllik', type: 'User' }), row(5, { login: 'github-actions[bot]', type: 'Bot' }),
+  ] };
+  assert.deepEqual((await new GitHubConformanceStore(client, {}).listDriftIssues()).map(i => i.number), [4, 5]);
+});
+
 test('CLI: audit writes per-repository artifacts; upsert apply needs activation', async () => {
   const written = new Map();
   const writeFile = async (p, text) => written.set(p, text);

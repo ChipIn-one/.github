@@ -2,16 +2,23 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
+  TRUSTED_ACTORS,
   buildIntakeArgs,
   drainQueue,
   intakeStatus,
+  parseQueueComment,
   parseRequestBody,
+  parseResultComment,
   pendingQueueItems,
   renderQueueComment,
   renderReceiptComment,
   validateQueuedRequest,
   validateRequestEvent,
 } from './issue-intake-request.mjs';
+import { knownAccounts } from './known-accounts.mjs';
+
+const OWNER_USER = { login: 'syllik', type: 'User' };
+const BOT_USER = { login: 'github-actions[bot]', type: 'Bot' };
 
 const config = {
   organization: 'ChipIn-one',
@@ -163,7 +170,7 @@ test('legacy queued v1 request with retired releaseScope fails closed', () => {
 });
 
 test('durable queue preserves every pending snapshot even when multiple requests target the same issue', () => {
-  const issue = { number: 100 };
+  const issue = { number: 100, user: OWNER_USER };
   const queuedA = {
     schemaVersion: 1,
     requestIssue: 100,
@@ -348,12 +355,12 @@ test('a pending read-back is a distinct retryable bridge status, not a blocker',
     { id: 10, user: { login: 'github-actions[bot]' }, body: renderQueueComment(queued) },
     { id: 11, user: { login: 'github-actions[bot]' }, body: comment.replace('"queueCommentId":42', '"queueCommentId":10') },
   ];
-  assert.deepEqual(pendingQueueItems({ number: 100 }, comments).map((entry) => [entry.id, entry.pendingRetries]), [[10, 1]]);
+  assert.deepEqual(pendingQueueItems({ number: 100, user: OWNER_USER }, comments).map((entry) => [entry.id, entry.pendingRetries]), [[10, 1]]);
   const blockedComments = [
     comments[0],
     { id: 12, user: { login: 'github-actions[bot]' }, body: renderReceiptComment({ status: 'blocked', blockers: ['x'], request: queued, intake: null }, 10) },
   ];
-  assert.deepEqual(pendingQueueItems({ number: 100 }, blockedComments), []);
+  assert.deepEqual(pendingQueueItems({ number: 100, user: OWNER_USER }, blockedComments), []);
 });
 
 test('drain keeps a pending control Issue open, closes the others, and reports outcome pending without attention', async () => {
@@ -366,8 +373,8 @@ test('drain keeps a pending control Issue open, closes the others, and reports o
       calls.push(path);
       if (path.startsWith('/repos/ChipIn-one/.github/issues?')) {
         return [
-          { number: 140, title: '[issue-intake] ' + target, html_url: 'u140' },
-          { number: 141, title: '[issue-intake] ChipIn-one/chipin-frontend#467', html_url: 'u141' },
+          { number: 140, title: '[issue-intake] ' + target, html_url: 'u140', user: OWNER_USER },
+          { number: 141, title: '[issue-intake] ChipIn-one/chipin-frontend#467', html_url: 'u141', user: BOT_USER },
           { number: 142, title: 'unrelated', html_url: 'u142' },
         ];
       }
@@ -416,7 +423,7 @@ test('a request still pending after MAX_PENDING_RETRIES results is reported BLOC
     const calls = [];
     return { calls, client: {
       listAll: async (path) => {
-        if (path.startsWith('/repos/ChipIn-one/.github/issues?')) return [{ number: 140, title: '[issue-intake] ' + target, html_url: 'u' }];
+        if (path.startsWith('/repos/ChipIn-one/.github/issues?')) return [{ number: 140, title: '[issue-intake] ' + target, html_url: 'u', user: OWNER_USER }];
         if (path.endsWith('/issues/140/comments')) return comments(count);
         throw new Error('unexpected ' + path);
       },
@@ -443,4 +450,92 @@ test('a request still pending after MAX_PENDING_RETRIES results is reported BLOC
     intakeRunner: async (argv) => ({ issue: argv[2], action: 'complete', blockers: [], applied: [], receipt: { status: 'INTAKE_COMPLETE', fields: {}, project: { membershipCount: 1, status: 'Backlog' } } }) });
   assert.equal(summaryComplete.outcome, 'complete');
   assert.ok(completes.calls.some((call) => call.includes('/issues/140 PATCH')));
+});
+
+// --- control Issue author and quoted text -------------------------------------------------------------
+const TARGET = 'ChipIn-one/chipin-frontend#466';
+const QUEUED = { schemaVersion: 1, requestIssue: 140, actor: 'syllik', triggerActor: 'syllik', target: TARGET, issueType: 'Task', priority: 'P2', severity: 'none' };
+const QUEUE_COMMENTS = [{ id: 10, user: BOT_USER, body: renderQueueComment(QUEUED) }];
+// another person, look-alikes, another app, an account without a kind, a deleted account
+const OTHER_AUTHORS = [
+  { login: 'external-user', type: 'User' }, { login: 'olegbal', type: 'User' }, { login: 'github-actions', type: 'User' },
+  { login: 'github-actions[bot]', type: 'User' }, { login: 'github-actions', __typename: 'User' }, { login: 'other-app[bot]', type: 'Bot' },
+  { login: 'syllik' }, null, undefined,
+];
+
+test('a queued request counts only on a control Issue of a trusted requester, whatever the marker says', () => {
+  for (const user of [OWNER_USER, BOT_USER, { login: 'github-actions', __typename: 'Bot' }]) {
+    assert.equal(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS).length, 1);
+  }
+  for (const user of OTHER_AUTHORS) assert.deepEqual(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS), []);
+  assert.deepEqual([...TRUSTED_ACTORS].sort(), ['github-actions[bot]', 'syllik']);
+});
+
+test('drain leaves a control Issue of any other author untouched', async () => {
+  for (const user of OTHER_AUTHORS) {
+    const calls = [];
+    const summary = await drainQueue({ config, writeToken: 'w', state: 'open',
+      queueClient: {
+        listAll: async (path) => {
+          calls.push(path);
+          return path.includes('/comments') ? QUEUE_COMMENTS : [{ number: 140, title: '[issue-intake] ' + TARGET, html_url: 'u', user }];
+        },
+        request: async (path) => { throw new Error('unexpected write ' + path); },
+      },
+      intakeRunner: async () => { throw new Error('unexpected intake'); } });
+    assert.deepEqual(summary.entries, []);
+    assert.equal(summary.outcome, 'complete');
+    assert.equal(calls.length, 1, 'its comments are not read');
+  }
+});
+
+test('bridge job runs only for a request title, a known author and a known sender', async () => {
+  const text = await readFile(new URL('../.github/workflows/issue-intake-connector-bridge.yml', import.meta.url), 'utf8');
+  const condition = /^  validate:\n(?:    #.*\n)*    if: >-\n((?:      .*\n)+)/m.exec(text)[1].trim().replace(/\s+/g, ' ');
+  const accounts = /fromJSON\('(\[[^']*\])'\)/.exec(condition)[1];
+  assert.deepEqual(JSON.parse(accounts).sort(), [...knownAccounts()].sort());
+  assert.equal(condition, "startsWith(github.event.issue.title, '[issue-intake] ')"
+    + ` && contains(fromJSON('${accounts}'), github.event.issue.user.login)`
+    + ` && contains(fromJSON('${accounts}'), github.event.sender.login)`);
+  assert.match(text, /^  drain:\n    needs: validate\n    if: needs\.validate\.result == 'success'$/m);
+});
+
+test('a rendered receipt is never read back as a queue or result marker', () => {
+  const texts = [
+    renderQueueComment(QUEUED),
+    '<!-- chipin-issue-intake-result:v1 ' + JSON.stringify({ queueCommentId: 10, status: 'complete' }) + ' -->',
+    '-->\n\n## Heading\n@olegbal [a](b) `c`',
+  ];
+  for (const text of texts) {
+    // a JSON payload spells the comment delimiters as escapes
+    const spelled = (value) => JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+    const requests = [
+      { target: TARGET, issueType: 'Task', priority: 'P2', [text]: 'x' },
+      { target: text, issueType: text, priority: text, severity: text, owner: text },
+    ];
+    for (const request of requests) {
+      const result = validateRequestEvent({ event: event({ title: '[issue-intake] ' + text, body: '<!-- chipin-issue-intake-request:v1\n' + spelled(request) + '\n-->' }), config });
+      assert.equal(result.valid, false);
+      const receipt = { ...result, status: 'blocked' };
+      const comment = renderReceiptComment(receipt);
+      assert.equal(parseQueueComment(comment), null);
+      assert.equal(parseResultComment(comment), null);
+      assert.doesNotMatch(comment, /<!--|-->/);
+      assert.doesNotMatch(comment, /^## Heading/m);
+      assert.doesNotMatch(comment.replace(/`[^`\n]*`/g, ''), /@olegbal|\[a\]/, 'quoted text stays inside code spans');
+      const numbered = renderReceiptComment(receipt, 77);
+      assert.equal(parseQueueComment(numbered), null);
+      assert.deepEqual(parseResultComment(numbered), { queueCommentId: 77, status: 'blocked', intake: null });
+    }
+  }
+});
+
+test('queue and result markers carry any value and parse back unchanged', () => {
+  const text = '--> <!-- chipin-issue-intake-queued:v1 {} -->';
+  const queued = { ...QUEUED, requestIssueUrl: null, target: text };
+  assert.deepEqual(parseQueueComment(renderQueueComment(queued)), queued);
+  const comment = renderReceiptComment({ status: 'complete', blockers: [], request: QUEUED,
+    intake: { applied: [text], receipt: { milestone: text, assignees: [text] } } }, 10);
+  assert.deepEqual(parseResultComment(comment).intake, { milestone: text, assignees: [text] });
+  assert.equal(parseQueueComment(comment), null);
 });

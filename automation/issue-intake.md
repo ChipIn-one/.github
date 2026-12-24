@@ -62,7 +62,8 @@ Rules:
 - retired `releaseScope` is rejected as an unsupported request key;
 - Bug requires `Critical`, `Major`, or `Minor`;
 - title and payload target must match;
-- trusted actor/trigger checks, unsupported repositories, malformed/duplicate markers, extra keys, and conflicting human values fail closed.
+- trusted actor/trigger checks, unsupported repositories, malformed/duplicate markers, extra keys, and conflicting human values fail closed;
+- the drain processes only control Issues whose author, as returned by the API, is a trusted requester; any other control Issue is skipped without a comment.
 
 Validated requests are durably queued before the shared serialized drain. Manual finalizer and connector bridge use the same `canonical-issue-intake-writes` concurrency group and the same guarded intake implementation.
 
