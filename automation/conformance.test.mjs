@@ -249,6 +249,8 @@ test('capability-aware change filter ignores tests and docs', () => {
   assert.equal(touchesCapability('issue-admission-action', ['automation/issue-admission.test.mjs', 'docs/x.md']), false);
   assert.equal(touchesCapability('development-link-action', ['automation/relationships.mjs']), true);
   for (const name of ['development-link-action', 'pr-metadata-action', 'completion-action']) assert.equal(touchesCapability(name, ['automation/public-output.mjs']), true, name);
+  // the version impact is read by the release engine (#416)
+  assert.equal(touchesCapability('pr-metadata-action', ['automation/release.mjs']), true);
   assert.equal(touchesCapability('frontend-production-completion-action', ['automation/pr-metadata.mjs']), false);
   assert.equal(touchesCapability('completion-action', ['automation/completion.mjs']), true);
   assert.equal(touchesCapability('completion-action', ['automation/frontend-production-completion-policy.mjs']), true);
