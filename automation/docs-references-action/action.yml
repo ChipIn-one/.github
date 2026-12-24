@@ -1,0 +1,15 @@
+name: Document references
+description: Fail when a document names a file, workflow or npm script that the repository does not have; no token, no network
+inputs:
+  path:
+    description: Folder of the checkout, which has .github/docs-references.json
+    required: false
+    default: ${{ github.workspace }}
+runs:
+  using: composite
+  steps:
+    - name: Check names in documents
+      shell: bash
+      env:
+        CHECKOUT_PATH: ${{ inputs.path }}
+      run: node "$GITHUB_ACTION_PATH/../docs-references.mjs" check --root "$CHECKOUT_PATH"
