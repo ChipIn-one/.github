@@ -66,8 +66,8 @@ Principles (fixed inside v1):
 ### Project #5 built-in workflows
 
 Project #5 holds **Issues only** (.github#157, owner decision 2026-10-29). Pull requests are not Project items: a PR is visible in
-its Issue's Development section. No automation adds a PR to the Project (the former org writer `pr-project-writer.mjs` and its
-scheduled `pr-metadata-project-reconcile.yml` are removed), and the conformance audit reports any PR card as
+its Issue's Development section. No automation adds a PR to the Project (the former org writer and its
+scheduled workflow are removed), and the conformance audit reports any PR card as
 `PROJECT_HAS_PULL_REQUESTS` drift ([conformance.md](conformance.md)).
 
 The built-in workflows (Project #5 → Workflows) are owner configuration, not code. GraphQL `organization.projectV2.workflows { name enabled }` returns only 7 of them; `Auto-add to project`, `Code changes requested`, `Code review approved` and `Auto-archive items` are not exposed, and the Status a workflow sets is not exposed for any of them, so those are checked by hand. The conformance check `PROJECT_HAS_PULL_REQUESTS` is the backstop for PR cards whatever the workflow settings. Required state:
@@ -135,15 +135,15 @@ The admission/intake modules (`issue-admission.mjs`, `issue-admission-pr.mjs`, `
 
 ## 3. Reusable workflows and callers
 
-Planned in [#153](https://github.com/ChipIn-one/.github/issues/153). `ChipIn-one/.github/.github/workflows/` gets two `workflow_call` workflows that wrap the existing composite actions:
+Planned in [#153](https://github.com/ChipIn-one/.github/issues/153). `ChipIn-one/.github/.github/workflows/` gets two `workflow_call` workflows that wrap the existing composite actions; neither exists yet:
 
-- `pr-gate.yml` — inputs `pull-request-number`, `head-sha`; secret `admission-token`. Steps by registry capability: admission (`issue-admission-action`) →
+- `pr-gate` — inputs `pull-request-number`, `head-sha`; secret `admission-token`. Steps by registry capability: admission (`issue-admission-action`) →
   relationships gate (read-only: a `blockedBy` on the Task identity that is neither closed nor open in Project #5 `Awaiting release`/`Done` → `BLOCKED_BY_DEPENDENCY`, exit 1) → development link (`development-link-action`) →
   PR metadata (`pr-metadata-action`, when `prMetadata: required`). It never checks out PR code. Output: one job `pr-gate` with a summary receipt artifact.
-- `issue-gate.yml` — input `issue-number`; read-only check of declared relationships (format, direction, target existence, cycles) and intake completeness;
+- `issue-gate` — input `issue-number`; read-only check of declared relationships (format, direction, target existence, cycles) and intake completeness;
   used by the conformance audit and manual dispatch.
 
-A caller in a repository is a template (`templates/caller-pr-gate.yml`, about 12 lines):
+A caller in a repository will be a copy of a template of about 12 lines, planned in the same Issue:
 
 ```yaml
 name: PR gate
@@ -160,7 +160,7 @@ jobs:
 ```
 
 Existing frontend callers (`frontend-ci` admission step, `pr-metadata.yml`) are replaced gradually: `pr-gate` is added first,
-and after two green weeks the old callers are removed. The frontend `native-development-link.yml` is retired early ([chipin-frontend#760](https://github.com/ChipIn-one/chipin-frontend/issues/760)): `pr-metadata-action` already reconciles the Development link, and two parallel writers raced on the same Issue revision. The required check name `frontend-ci` is kept (admission stays inside it until protection is switched).
+and after two green weeks the old callers are removed. The Development link caller of the frontend was removed early ([chipin-frontend#760](https://github.com/ChipIn-one/chipin-frontend/issues/760)): `pr-metadata-action` already reconciles the Development link, and two parallel writers raced on the same Issue revision. The required check name `frontend-ci` is kept (admission stays inside it until protection is switched).
 Composite actions remain the units of logic and tests; direct action calls from repositories stay allowed only for milestones and completion.
 
 ## 4. Versioning and pins
@@ -207,8 +207,8 @@ A weekly org workflow reports one `conformance-<repo>.json` artifact per registr
 
 ## 7. Documentation and routing
 
-`ChipIn-one/.github/docs/workflow/` holds this standard, `onboarding.md`, `relationships.md`, `conformance.md`; profile pages `backend.md`, `frontend.md`,
-`knowledge-base.md` describe repository-specific differences and link to local rules (added by [#160](https://github.com/ChipIn-one/.github/issues/160)).
+`ChipIn-one/.github/docs/workflow/` holds this standard, `onboarding.md`, `relationships.md`, `conformance.md`; the profile page `backend.md`
+describes the differences of the backend and links to its local rules. The other repositories have no profile page.
 `github-issue-schema.md` and `automation/*.md` stay and link here.
 
 Routing: the managed `ai-workflow:agents-routing` block in each registry repository's `AGENTS.md` is copied byte-for-byte from this repository's [`AGENTS.md`](../../AGENTS.md) and points agents at [FLOW.md](FLOW.md).

@@ -1,0 +1,51 @@
+{
+  "repository": "ChipIn-one/.github",
+  "archives": [],
+  "otherRepositories": [
+    {
+      "repository": "ChipIn-one/chipin-frontend",
+      "names": [
+        ".github/workflows/frontend-ci.yml",
+        ".github/workflows/master-failures.yml",
+        ".github/workflows/release-after-promote.yml",
+        ".github/workflows/release.yml",
+        "docs/architecture/workers-release-flow.md",
+        "docs/qa",
+        "package.json",
+        "pr-metadata.yml",
+        "prepare-release-qa.yml",
+        "release-after-promote.yml",
+        "release-followup.yml",
+        "release-qa-result.yml",
+        "scripts/check-qa-policy.mjs",
+        "scripts/release-qa/ui-paths.mjs"
+      ]
+    },
+    {
+      "repository": "ChipIn-one/chipin-backend",
+      "names": [
+        ".github/workflows/completion.yml",
+        ".github/workflows/deploy-production.yml",
+        "deploy-production.yml",
+        "deploy/README.md",
+        "notify-deploy-failure.yml",
+        "release-after-deploy.yml"
+      ]
+    },
+    {
+      "repository": "ChipIn-one/chipin-knowledge-base",
+      "names": [
+        "common/conventions/docs.md",
+        "infra/check-docs.py",
+        "infra/requirements-docs.txt"
+      ]
+    }
+  ],
+  "exceptions": [
+    {
+      "document": "automation/pr-metadata.md",
+      "name": ".github/workflows/main-ci.yml",
+      "reason": "The trusted map in automation/pr-metadata.mjs still holds this removed workflow for target main; the entry goes with the map entry after the rollback window of chipin-frontend#497."
+    }
+  ]
+}

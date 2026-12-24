@@ -214,6 +214,50 @@ This is an external current-master validation host, not a cross-repository PR st
 GitHub Actions events cannot attach this repository's job as a required check to a private KB pull
 request without separate cross-repository check-run/dispatch infrastructure.
 
+## Names in documents (#401)
+
+`docs-references.mjs` compares the names in backquotes in the tracked `*.md` files with the tracked files. A name that does
+not exist makes the check red; the output holds the document, line and name. Links are not its job.
+
+- **Checked:** repository paths (from the root or from the document, also without their first folders), workflow files by
+  name, and `npm run <name>` (scripts of the root package and of its workspaces). A glob needs one match.
+- **Not checked:** fenced blocks, the label of a link that leads to the same file or to a web address, archives
+  (`docs/superpowers/**` and those of the config), placeholders such as `<name>`, `$VAR` and `YYYY`, files that `.gitignore`
+  names, routes such as `/activity`. Without a file ending, a path counts only when its first folder exists in the
+  repository. A name without a folder is checked for scripts, documents, YAML and `package.json` only; a workflow name
+  without `.yml` is not checked.
+
+The config is `.github/docs-references.json`; an unknown key or an invalid value fails the check:
+
+```json
+{
+  "repository": "ChipIn-one/<this repository>",
+  "archives": ["docs/old/**"],
+  "otherRepositories": [{ "repository": "ChipIn-one/<other>", "names": ["deploy.yml", "npm run dev"] }],
+  "exceptions": [{ "document": "docs/a.md", "name": "docs/b.md", "reason": "why the text is right although the file is missing" }]
+}
+```
+
+`otherRepositories` holds names that live elsewhere, as paths in that repository; a document may put the repository before
+them. A name that also exists in this repository must carry its repository (`chipin-frontend/.github/workflows/release.yml`),
+or the file here answers for it. An entry that no document needs is an error, so both lists only shrink. Correct a wrong document instead of adding an exception.
+
+`.github/workflows/docs-references.yml` runs `check` on pull requests and `master` without a secret. Once a day it runs
+`daily`, which reads the file tree of each other repository with `CHIPIN_DEV_READ_TOKEN` and fails when a listed name is
+gone, a tree is truncated or unreadable, the token is missing, or the config lists no name.
+
+Locally, with Node 24 (a new document or config counts after `git add`): `node automation/docs-references.mjs check`; for
+another checkout add `--root <path>`.
+
+**Another repository** adds its config, corrects the names the check finds, and calls the action after a checkout and
+`actions/setup-node` with Node 24, with `contents: read` and no token:
+
+```yaml
+- uses: ChipIn-one/.github/automation/docs-references-action@<sha> # v1.x.y
+```
+
+The daily comparison of its `otherRepositories` is not part of the action, because it needs the read token.
+
 ## GitHub client (#396)
 
 All scripts that create a `GitHubClient` (`github-metadata.mjs`) share its handling of failures:
