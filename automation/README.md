@@ -198,6 +198,31 @@ This is an external current-master validation host, not a cross-repository PR st
 GitHub Actions events cannot attach this repository's job as a required check to a private KB pull
 request without separate cross-repository check-run/dispatch infrastructure.
 
+## GitHub client (#396)
+
+All scripts that create a `GitHubClient` (`github-metadata.mjs`) share its handling of failures:
+
+- **Timeout:** 30 s for one attempt, connection, headers and body together (`REQUEST_TIMEOUT_MS`).
+- **Reads** (GET, GraphQL queries) get three attempts, 1 s and 3 s apart. Repeated: a failed connection, a timeout, a body
+  that breaks off, 502/503/504, 429, a 403 that is a rate limit, and the GraphQL errors `RATE_LIMITED` and `Something went
+  wrong while executing your query`. Any other answer fails at once.
+- **Rate limits:** the client waits as long as `Retry-After` says, else until `x-ratelimit-reset` when the limit is used up,
+  else 60 s.
+- **Budget:** failed attempts and waits of one client may take 90 s together (`READ_RETRY_BUDGET_MS`). A wait that does not
+  fit is not started: the read fails at once and the error names the wait.
+- **Writes** (every other method, mutations, any GraphQL document that is not clearly a query) are sent once. A lost answer
+  does not mean a lost write. After a rate limit the write did not run, but the checks the caller made before it are stale
+  after the wait. Only a caller that reads the state again repeats a write: `relationships.mjs` (once, for an edge that the
+  read-back does not show) and `pr-metadata.mjs` (the whole reconciliation).
+- **Errors:** a network error reads `GET /path: fetch failed (ECONNRESET)`, has that constant as `code` and the original as
+  `cause`; a public log shows the constant only. `read failed after N attempts` marks a read the client gave up on.
+- **Exceptions:** `issue-admission-preflight.mjs` creates its client with one attempt, because its own bounded retry (30 s,
+  code `RETRY_EXHAUSTED`) covers the token and the `gh` transport. `create-milestone.mjs` and
+  `issue-admission-human-orchestrator.mjs` have their own `fetch` without a retry.
+
+A paginated GraphQL list that grew while it was read (more entries than the first `totalCount`) is read again up to two
+times: Project #5 items and the open Issues of the completion sweep. A short list still fails.
+
 ## Project #5 items reads (#221)
 
 Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion

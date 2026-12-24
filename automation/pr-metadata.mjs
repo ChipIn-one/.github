@@ -1,7 +1,7 @@
 import process from "node:process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { GitHubClient } from "./github-metadata.mjs";
+import { GitHubClient, READ_GAVE_UP } from "./github-metadata.mjs";
 import { preflightPr } from "./issue-admission-pr.mjs";
 import { readAdmission, assertFreshReceipt } from "./issue-admission.mjs";
 import { reconcileDevelopmentLink, readTaskIdentityMarker, REFERENCE_LIMIT_SKIPPED } from "./development-link.mjs";
@@ -571,12 +571,12 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
 // .github#278: bounded retry of the whole reconcilePR call, and runs overtaken by a newer head or a closed PR.
 // reconcilePR re-reads everything on each call and its writes are idempotent (link guarded by
 // read-back, labels/assignees/reviewers are additive and skipped once present), so a retry
-// is a fresh run. Only races and transient transport failures are retried; real blockers,
-// policy, identity and permission errors fail on the first attempt.
+// is a fresh run. Only races and transient failures of a write are retried; real blockers, policy, identity
+// and permission errors fail on the first attempt. GitHubClient already repeats a read by itself, so a read it
+// gave up on (READ_GAVE_UP) ends the run too.
 export const RETRY_DELAYS_MS=Object.freeze([2000,5000]);
 export const MAX_ATTEMPTS=RETRY_DELAYS_MS.length+1;
 export const RETRY_AFTER_CAP_MS=30_000;
-export const REQUEST_TIMEOUT_MS=30_000;
 // No new attempt starts when elapsed time plus its wait would pass this budget (job timeout: 10 min).
 export const RETRY_BUDGET_MS=6*60_000;
 const HEX_SHA=/^[0-9a-f]{40}$/u;
@@ -585,14 +585,14 @@ const HARD_PREFIX=/^(?:CONFIG|IDENTITY|NATIVE_LINK|NATIVE_IDENTITY|ISSUE_STATE|S
 // GitHubClient errors: REST "METHOD path -> STATUS: body", GraphQL HTTP "GraphQL -> STATUS: body",
 // GraphQL payload errors as their joined messages only (no type field survives).
 const TRANSIENT_TEXT=/\bfetch failed\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|UND_ERR_[A-Z_]+)\b|\b(?:AbortError|TimeoutError)\b|\bsocket hang up\b|operation was aborted due to timeout|-> (?:500|502|503|504|429)(?::|$|\s)|-> 403: [^\n]*secondary rate limit|Something went wrong while executing your query|\bRATE_LIMITED\b/iu;
-const RATE_LIMIT_TEXT=/-> 429(?::|$|\s)|-> 403: [^\n]*secondary rate limit|\bRATE_LIMITED\b|secondary rate limit/iu;
 // A GraphQL payload rate-limit error carries no HTTP status; a REST 403 primary limit does and stays non-retryable.
 const graphqlRateLimited=text=>/API rate limit (?:already )?exceeded/iu.test(text) && !/-> \d{3}\b/u.test(text);
-const transientText=text=>TRANSIENT_TEXT.test(text) || graphqlRateLimited(text);
+const transientText=text=>!READ_GAVE_UP.test(text) && (TRANSIENT_TEXT.test(text) || graphqlRateLimited(text));
 const TRANSIENT_CODES=new Set(["ECONNRESET","ETIMEDOUT","EAI_AGAIN","ECONNREFUSED","TRANSPORT_ERROR"]);
 // Admission blockers surface as "<owner/repo#n> BLOCKED: a; b; c" (issue-admission-pr.mjs preflightPr).
 const ADMISSION_BLOCKED=/^[\w.-]+\/[\w.-]+#\d+ BLOCKED: (.*)$/su;
 function transientError(error) {
+  if (READ_GAVE_UP.test(String(error?.message??""))) return false;
   const code=error?.code??error?.cause?.code;
   if (typeof code==="string" && (TRANSIENT_CODES.has(code) || code.startsWith("UND_ERR_"))) return true;
   if (error?.name==="AbortError" || error?.name==="TimeoutError") return true;
@@ -613,10 +613,8 @@ export function isRetryableError(error) {
   }
   return transientError(error);
 }
-const isRateLimited=error=>{
-  const message=String(error?.message??"");
-  return RATE_LIMIT_TEXT.test(message) || graphqlRateLimited(message);
-};
+// The wait GitHub asked for (GitHubClient), also through one wrapping error.
+const retryAfterOf=error=>error?.retryAfterMs??error?.cause?.retryAfterMs??0;
 // One fresh read of the PR tells whether this event run still matters. Closed or merged: nothing is
 // left to reconcile, whatever the event SHA or the current head. Superseded: the PR is open and
 // provably has a newer valid head. Anything else, a failed read included, is null: the result stands.
@@ -631,24 +629,11 @@ export async function overtakenRun(client,number,expectedSha,ctx=frontendContext
   if (pr.state!=="open" || !HEX_SHA.test(expectedSha??"") || !HEX_SHA.test(current??"") || current===expectedSha) return null;
   return {outcome:"superseded",eventSha:expectedSha,currentSha:current};
 }
-// fetch for GitHubClient in this CLI only: a per-request timeout (TimeoutError is transient) and the
-// Retry-After hint of a 429/403 response, handed to onRetryAfter in milliseconds.
-export function githubFetch({fetchImpl=fetch,timeoutMs=REQUEST_TIMEOUT_MS,onRetryAfter=null,timeoutSignal=ms=>AbortSignal.timeout(ms)}={}) {
-  return async (url,init={})=>{
-    const response=await fetchImpl(url,init.signal?init:{...init,signal:timeoutSignal(timeoutMs)});
-    if (onRetryAfter && (response?.status===429 || response?.status===403)) {
-      const raw=response.headers?.get?.("retry-after");
-      const seconds=raw==null||String(raw).trim()==="" ? NaN : Number(raw);
-      if (Number.isFinite(seconds) && seconds>=0) onRetryAfter(seconds*1000);
-    }
-    return response;
-  };
-}
 const sleepMs=ms=>new Promise(done=>setTimeout(done,ms));
 // Workflow commands are line-based: escape so no interpolated text can start its own `::command::` line.
 export const escapeCommand=value=>String(value).replace(/%/gu,"%25").replace(/\r/gu,"%0D").replace(/\n/gu,"%0A");
 export async function runReconcile(client,policy,number,expectedSha,{sleep=sleepMs,random=Math.random,
-    log=console.log,delays=RETRY_DELAYS_MS,reconcile=reconcilePR,retryAfter=()=>null,eventName=null,now=Date.now,budgetMs=RETRY_BUDGET_MS,...options}={}) {
+    log=console.log,delays=RETRY_DELAYS_MS,reconcile=reconcilePR,eventName=null,now=Date.now,budgetMs=RETRY_BUDGET_MS,...options}={}) {
   const ctx=repositoryContext(policy?.repository);
   const maxAttempts=delays.length+1;
   const started=now();
@@ -658,18 +643,15 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
   const eventRun=eventName!=="workflow_dispatch";
   for (let attempt=1;;attempt++) {
     let receipt;
-    retryAfter(); // drop a hint left from an earlier attempt
     try {
       receipt=await reconcile(client,policy,number,expectedSha,{...options,developmentLinkNotices});
     } catch (error) {
-      const hint=retryAfter();
       const overtaken=eventRun ? await overtakenRun(client,number,expectedSha,ctx) : null;
       if (overtaken) return {number:Number(number),attempts:attempt,...overtaken,developmentLinkNotices,error};
       const retryable=isRetryableError(error);
       if (!retryable || attempt>=maxAttempts)
         return {outcome:"blocked",number:Number(number),attempts:attempt,retryable,error};
-      let wait=delays[attempt-1]+Math.floor(random()*500);
-      if (hint!=null && isRateLimited(error)) wait=Math.max(wait,Math.min(hint,RETRY_AFTER_CAP_MS));
+      const wait=Math.max(delays[attempt-1]+Math.floor(random()*500),Math.min(retryAfterOf(error),RETRY_AFTER_CAP_MS));
       if (now()-started+wait>budgetMs)
         return {outcome:"blocked",number:Number(number),attempts:attempt,retryable,budgetExhausted:true,error};
       log("::warning title=PR metadata retry::"+escapeCommand("attempt "+attempt+" of "+maxAttempts+
@@ -734,13 +716,10 @@ async function main(){
   if (repository!==caller)
     throw new Error("CONFIG: repository "+repository+" is not the calling repository "+(caller||"(GITHUB_REPOSITORY is missing)"));
   const admissionConfig=JSON.parse(await readFile(new URL("./metadata-migration.config.json",import.meta.url),"utf8"));
-  let hint=null;
-  const fetchImpl=githubFetch({onRetryAfter:ms=>{hint=ms;}});
-  const client=new GitHubClient(process.env.CHIPIN_PR_METADATA_TOKEN,fetchImpl);
-  const admissionClient=new GitHubClient(process.env.CHIPIN_ADMISSION_READ_TOKEN,fetchImpl);
+  const client=new GitHubClient(process.env.CHIPIN_PR_METADATA_TOKEN);
+  const admissionClient=new GitHubClient(process.env.CHIPIN_ADMISSION_READ_TOKEN);
   const result=await runReconcile(client,policy,process.env.CHIPIN_PR_NUMBER,process.env.CHIPIN_PR_SHA,{
-    admissionClient,admissionConfig,eventName:process.env.GITHUB_EVENT_NAME??null,
-    retryAfter:()=>{const value=hint;hint=null;return value;}});
+    admissionClient,admissionConfig,eventName:process.env.GITHUB_EVENT_NAME??null});
   process.exitCode=reportOutcome(result);
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url)

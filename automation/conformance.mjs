@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { GitHubClient, projectReadBudget, readProjectItemsPage } from './github-metadata.mjs';
+import { GitHubClient, projectReadBudget, readProjectItemsPage, rereadGrownList } from './github-metadata.mjs';
 import { isKnownAccount } from './known-accounts.mjs';
 import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
@@ -994,11 +994,14 @@ export class GitHubConformanceSource {
     } catch (error) { return { state: notAvailable(error) ? 'unavailable' : 'unreadable' }; }
   }
   async projectPullRequests() {
+    const budget = projectReadBudget(this.pageRetry);
+    return rereadGrownList(() => this.#projectPullRequestsOnce(budget));
+  }
+  async #projectPullRequestsOnce(budget) {
     const rows = [];
     let after = null;
     let totalCount = null;
     let read = 0;
-    const budget = projectReadBudget(this.pageRetry);
     for (;;) {
       const select = d => d?.organization?.projectV2?.items;
       const data = await readProjectItemsPage(this.client, 'query($n:Int!,$a:String){organization(login:"ChipIn-one"){projectV2(number:$n){items(first:100,after:$a){totalCount pageInfo{hasNextPage endCursor} nodes{content{__typename ... on PullRequest{number repository{nameWithOwner}}}}}}}}', { n: this.project, a: after }, { ...this.pageRetry, budget, after, select });
@@ -1008,7 +1011,9 @@ export class GitHubConformanceSource {
       read += items.nodes.length;
       for (const node of items.nodes) if (node?.content?.__typename === 'PullRequest') rows.push({ repository: node.content.repository.nameWithOwner, number: node.content.number });
       if (!items.pageInfo.hasNextPage) {
-        if (read !== totalCount) throw new Error(`Project #5 items pagination is incomplete: read ${read} of ${totalCount}`);
+        if (read !== totalCount) {
+          throw Object.assign(new Error(`Project #5 items pagination is incomplete: read ${read} of ${totalCount}`), read > totalCount ? { code: 'PROJECT_ITEMS_GREW' } : {});
+        }
         return rows;
       }
       if (!items.pageInfo.endCursor) throw new Error('Project #5 items pagination cursor is missing');

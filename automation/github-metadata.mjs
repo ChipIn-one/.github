@@ -101,18 +101,155 @@ export class ConditionalReads {
   }
 }
 
+/** One attempt: connection, headers and body together. Ordinary answers take seconds; GitHub itself ends a request after about 10 s. */
+export const REQUEST_TIMEOUT_MS = 30_000;
+/** Attempts of one read. A write is always sent once. */
+export const READ_ATTEMPTS = 3;
+const READ_RETRY_DELAYS_MS = Object.freeze([1000, 3000]);
+/** GitHub's documented wait for a rate limit answer that names no time. */
+const RATE_LIMIT_WAIT_MS = 60_000;
+/**
+ * What one client may lose to failed reads and the waits after them, over its whole life; parallel requests share the
+ * time. Room for one read with three timeouts or one 60 s rate limit, and well inside the shortest job (5 minutes for
+ * the jobs that repeat reads). Past it a read fails at once instead of sleeping.
+ */
+export const READ_RETRY_BUDGET_MS = 90_000;
+/** Marks the error of a read that this client gave up on: a caller with its own retry must not start over for it. */
+export const READ_GAVE_UP = /\(read failed after \d+ attempts?\b/;
+
+const CONSTANT = /^[A-Z][A-Z0-9_]*$/;
+const NETWORK_CODE = /^(?:ECONN[A-Z]+|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_[A-Z_]+)$/;
+const RATE_LIMIT_TEXT = /secondary rate limit|API rate limit (?:already )?exceeded|abuse detection/i;
+
+/** First constant code (`ECONNRESET`) of an error or its causes; fetch puts it one or two levels down. */
+function constantOf(error) {
+  for (let at = error, depth = 0; at && depth < 5; at = at.cause, depth += 1) {
+    if (typeof at.code === "string" && CONSTANT.test(at.code)) return at.code;
+  }
+  return null;
+}
+
+/** A failed attempt. `message(note)` gives the text; `note` says how often a read was tried. */
+class Failure {
+  constructor(message, { transient = false, retryAfterMs = null, code, cause } = {}) {
+    Object.assign(this, { message, transient, retryAfterMs, code, cause });
+  }
+  /**
+   * `transient`: the same request may succeed later. `retryAfterMs`: the wait GitHub asked for. `code`: the constant of
+   * a network error; its original is `cause`.
+   */
+  toError(note = "") {
+    const error = new Error(this.message(note), this.cause === undefined ? undefined : { cause: this.cause });
+    if (this.cause !== undefined) error.name = this.cause.name;
+    if (this.code) error.code = this.code;
+    if (this.transient) error.transient = true;
+    if (this.retryAfterMs !== null) error.retryAfterMs = this.retryAfterMs;
+    return error;
+  }
+}
+
+/** The request got no complete answer (no connection, reset while the body was read, timeout); null for any other error. */
+function networkFailure(label, cause) {
+  const aborted = cause?.name === "TimeoutError" || cause?.name === "AbortError";
+  const constant = constantOf(cause);
+  const fetchError = cause instanceof TypeError && /^(?:fetch failed|terminated)$/.test(cause.message);
+  if (!aborted && !fetchError && !NETWORK_CODE.test(constant ?? "")) return null;
+  const code = constant ?? (aborted ? "REQUEST_TIMEOUT" : "FETCH_FAILED");
+  return new Failure((note) => `${label}: fetch failed (${code})${note && ` ${note}`}`, { transient: true, code, cause });
+}
+
+function retryAfterOf(headers, now) {
+  const raw = headers?.get?.("retry-after")?.trim();
+  if (!raw) return null;
+  const ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now;
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
+}
+
+/** The wait a rate limit answer asks for: Retry-After, else the reset time of a used-up limit, else a minute. */
+function rateLimitWait(headers, now) {
+  const reset = Number(headers?.get?.("x-ratelimit-reset") ?? 0);
+  return retryAfterOf(headers, now)
+    ?? (headers?.get?.("x-ratelimit-remaining") === "0" && reset > 0 ? Math.max(0, reset * 1000 - now) + 1000 : RATE_LIMIT_WAIT_MS);
+}
+
+function statusFailure(label, { status, headers }, body, now) {
+  // a 403 is a rate limit only when GitHub says so; any other 403 is a permission answer
+  const rateLimited = status === 429 || (status === 403 && (retryAfterOf(headers, now) !== null
+    || headers?.get?.("x-ratelimit-remaining") === "0" || RATE_LIMIT_TEXT.test(body)));
+  const unavailable = status === 502 || status === 503 || status === 504;
+  return new Failure((note) => `${label} -> ${status}: ${note && `${note} `}${body}`, {
+    transient: rateLimited || unavailable,
+    retryAfterMs: rateLimited ? rateLimitWait(headers, now) : unavailable ? retryAfterOf(headers, now) : null,
+  });
+}
+
+/** GraphQL reports its rate limit and its own timeouts as HTTP 200 with `errors`. */
+function payloadFailure(errors, headers, now) {
+  const text = errors.map((error) => error.message).join("; ");
+  const rateLimited = errors.some((error) => error.type === "RATE_LIMITED" || RATE_LIMIT_TEXT.test(error.message));
+  const timedOut = errors.every((error) => /^Something went wrong while executing your query/.test(error.message));
+  return new Failure((note) => `${note && `${note} `}${text}`, {
+    transient: rateLimited || timedOut, retryAfterMs: rateLimited ? rateLimitWait(headers, now) : null,
+  });
+}
+
+/** Only a document that is clearly one or more queries is a read; anything else counts as a write. */
+export const isGraphqlRead = (document) => /^\s*(?:query\b|\{)/.test(document) && !/\b(?:mutation|subscription)\b/i.test(document);
+
+/**
+ * The GitHub client of all scripts (.github#396). Every attempt has a timeout. A read (GET, GraphQL query) is tried up to
+ * three times after a network error, 502/503/504 or a rate limit, within READ_RETRY_BUDGET_MS. A write is sent once: a
+ * lost answer is not a lost write, and after a wait the caller's checks before the write are stale, so only a caller
+ * that reads the state again may repeat it. That holds for a rate limit too, although GitHub did not run that write.
+ */
 export class GitHubClient {
   #reads = new ConditionalReads();
-  constructor(token, fetchImpl = fetch) {
+  #options;
+  #lostMs = 0;
+  #lostUntil = -Infinity;
+  constructor(token, fetchImpl = fetch, { attempts = READ_ATTEMPTS, timeoutMs = REQUEST_TIMEOUT_MS, budgetMs = READ_RETRY_BUDGET_MS,
+    wait = delay, now = Date.now, timeoutSignal = (ms) => AbortSignal.timeout(ms) } = {}) {
     if (!token) throw new Error("GITHUB_TOKEN is required");
     this.token = token;
     this.fetchImpl = fetchImpl;
+    this.#options = { attempts, timeoutMs, budgetMs, wait, now, timeoutSignal };
+  }
+  // Time from..to that no other failed request of this client already counted.
+  #uncounted(from, to) { return Math.max(0, to - Math.max(from, this.#lostUntil)); }
+  #lose(from, to) {
+    this.#lostMs += this.#uncounted(from, to);
+    this.#lostUntil = Math.max(this.#lostUntil, to);
+  }
+  // `answer` reads the response completely, so a body that breaks off is a failed attempt as well.
+  async #send(label, url, init, read, answer) {
+    const { attempts, timeoutMs, budgetMs, wait, now, timeoutSignal } = this.#options;
+    for (let attempt = 1; ; attempt += 1) {
+      const started = now();
+      try {
+        return await answer(await this.fetchImpl(url, { ...init, signal: timeoutSignal(timeoutMs) }));
+      } catch (error) {
+        const failure = error instanceof Failure ? error : networkFailure(label, error);
+        if (!failure) throw error;
+        if (!read || !failure.transient || attempts === 1) throw failure.toError();
+        const failed = now();
+        this.#lose(started, failed);
+        const gaveUp = (why = "") => failure.toError(`(read failed after ${attempt} attempt${attempt === 1 ? "" : "s"}${why})`);
+        if (attempt >= attempts) throw gaveUp();
+        const pause = Math.max(READ_RETRY_DELAYS_MS[attempt - 1] ?? READ_RETRY_DELAYS_MS.at(-1), failure.retryAfterMs ?? 0);
+        if (this.#lostMs + this.#uncounted(failed, failed + pause) > budgetMs) {
+          throw gaveUp(`: the next needs a wait of ${Math.ceil(pause / 1000)} s, past the retry budget of ${budgetMs / 1000} s`);
+        }
+        this.#lose(failed, failed + pause);
+        await wait(pause);
+      }
+    }
   }
   // A GET is always sent; a repeated one is conditional, and 304 returns a fresh copy of the stored answer.
   async request(path, { method = "GET", body, allow404 = false } = {}) {
     const conditional = method === "GET" && !body;
     const known = conditional ? this.#reads.get(path) : undefined;
-    const response = await this.fetchImpl(`${API}${path}`, {
+    const label = `${method} ${path}`;
+    const init = {
       method,
       headers: {
         Accept: "application/vnd.github+json",
@@ -122,45 +259,57 @@ export class GitHubClient {
         ...(known ? { "If-None-Match": known.etag } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
-    });
-    if (known && response.status === 304) return JSON.parse(known.text);
-    if (conditional && response.status !== 200) this.#reads.drop(path);
-    if (allow404 && response.status === 404) return null;
-    if (!response.ok) throw new Error(`${method} ${path} -> ${response.status}: ${await response.text()}`);
-    if (response.status === 204) return null;
-    const etag = conditional ? response.headers?.get?.("etag") : null;
-    if (!etag) {
+    };
+    try {
+      return await this.#send(label, `${API}${path}`, init, method === "GET", async (response) => {
+        if (known && response.status === 304) return JSON.parse(known.text);
+        if (allow404 && response.status === 404) {
+          if (conditional) this.#reads.drop(path);
+          return null;
+        }
+        if (!response.ok) throw statusFailure(label, response, await response.text(), this.#options.now());
+        if (response.status === 204) return null;
+        const etag = conditional ? response.headers?.get?.("etag") : null;
+        if (!etag) {
+          if (conditional) this.#reads.drop(path);
+          return response.json();
+        }
+        const text = await response.text();
+        const value = JSON.parse(text);
+        this.#reads.store(path, etag, text);
+        return value;
+      });
+    } catch (error) {
       if (conditional) this.#reads.drop(path);
-      return response.json();
+      throw error;
     }
-    const text = await response.text();
-    const value = JSON.parse(text);
-    this.#reads.store(path, etag, text);
-    return value;
   }
   // GET a plain-text answer (e.g. a job log: 302 to a signed URL, which fetch follows); errors as in request.
   // `maxChars` caps the answer in characters (String length): a Content-Length (bytes, >= characters for UTF-8)
   // above it is refused before the body is read, and the decoded text is checked again. Either way the error has
   // code RESPONSE_TOO_LARGE.
   async requestText(path, { maxChars } = {}) {
-    const response = await this.fetchImpl(`${API}${path}`, {
+    const label = `GET ${path}`;
+    const init = {
       method: "GET",
       headers: {
         Accept: "application/vnd.github+json",
         Authorization: `Bearer ${this.token}`,
         "X-GitHub-Api-Version": API_VERSION,
       },
+    };
+    return this.#send(label, `${API}${path}`, init, true, async (response) => {
+      if (!response.ok) throw statusFailure(label, response, await response.text(), this.#options.now());
+      const tooLarge = () => Object.assign(new Error(`${label}: answer exceeds ${maxChars} characters`), { code: "RESPONSE_TOO_LARGE" });
+      const length = Number(response.headers?.get?.("content-length") ?? NaN);
+      if (Number.isFinite(maxChars) && Number.isFinite(length) && length > maxChars) {
+        await response.body?.cancel?.();
+        throw tooLarge();
+      }
+      const text = await response.text();
+      if (Number.isFinite(maxChars) && text.length > maxChars) throw tooLarge();
+      return text;
     });
-    if (!response.ok) throw new Error(`GET ${path} -> ${response.status}: ${await response.text()}`);
-    const tooLarge = () => Object.assign(new Error(`GET ${path}: answer exceeds ${maxChars} characters`), { code: "RESPONSE_TOO_LARGE" });
-    const length = Number(response.headers?.get?.("content-length") ?? NaN);
-    if (Number.isFinite(maxChars) && Number.isFinite(length) && length > maxChars) {
-      await response.body?.cancel?.();
-      throw tooLarge();
-    }
-    const text = await response.text();
-    if (Number.isFinite(maxChars) && text.length > maxChars) throw tooLarge();
-    return text;
   }
   async listAll(path) {
     const separator = path.includes("?") ? "&" : "?";
@@ -178,7 +327,7 @@ export class GitHubClient {
     }
   }
   async graphql(query, variables) {
-    const response = await this.fetchImpl(GRAPHQL, {
+    const init = {
       method: "POST",
       headers: {
         Accept: "application/vnd.github+json",
@@ -187,14 +336,31 @@ export class GitHubClient {
         "X-GitHub-Api-Version": API_VERSION,
       },
       body: JSON.stringify({ query, variables }),
+    };
+    return this.#send("GraphQL", GRAPHQL, init, isGraphqlRead(query), async (response) => {
+      if (!response.ok) throw statusFailure("GraphQL", response, await response.text(), this.#options.now());
+      const payload = await response.json();
+      if (payload.errors?.length) throw payloadFailure(payload.errors, response.headers, this.#options.now());
+      return payload.data;
     });
-    if (!response.ok) throw new Error(`GraphQL -> ${response.status}: ${await response.text()}`);
-    const payload = await response.json();
-    if (payload.errors?.length) throw new Error(payload.errors.map((error) => error.message).join("; "));
-    return payload.data;
   }
 }
 
+const LIST_GROWTH_REREADS = 2;
+
+/**
+ * Runs `read`, a whole paginated read, again when the list grew under it: the error code ends in `_GREW` (more entries
+ * than the totalCount of the first page). Every other incomplete read still fails.
+ */
+export async function rereadGrownList(read) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await read();
+    } catch (error) {
+      if (!/_GREW$/.test(error?.code ?? "") || attempt >= LIST_GROWTH_REREADS) throw error;
+    }
+  }
+}
 
 const PROJECT_FIELDS_SELECTION = `fields(first: 100, after: $fieldsAfter) {
         totalCount
@@ -315,8 +481,6 @@ export function partitionIssueProjectItems(rows) {
   return { live: rows.filter((row) => row.archived === false), archived: rows.filter((row) => row.archived === true) };
 }
 
-const PROJECT_GROWTH_REREADS = 2;
-
 /**
  * Delays before re-reading a phantom Project items page (see isPhantomProjectItemsPage).
  * The phantom answer is per request, not time-correlated: a back-to-back re-read of the same
@@ -394,15 +558,7 @@ export async function readProjectItemsPage(client, query, variables, {
 
 export async function readProjectSnapshot(client, config, options = {}) {
   const budget = projectReadBudget(options);
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await readProjectSnapshotOnce(client, config, { ...options, budget });
-    } catch (error) {
-      // Items added while the pages were read make items.length exceed the totalCount of the
-      // first page. Growth is re-read from the first page; a short read still fails closed.
-      if (error?.code !== "PROJECT_ITEMS_GREW" || attempt >= PROJECT_GROWTH_REREADS) throw error;
-    }
-  }
+  return rereadGrownList(() => readProjectSnapshotOnce(client, config, { ...options, budget }));
 }
 
 async function readProjectSnapshotOnce(client, config, options) {
@@ -580,13 +736,13 @@ export function blockerProjectStatus(node, projectNumber, organization) {
 }
 
 // Transient failures (5xx, 408/429, rate limits, network) are rethrown so admission reports
-// "Native Issue unreadable" and the existing bounded retries apply; they never become a
+// "Native Issue unreadable" and the bounded retry of the preflight applies; they never become a
 // dependency blocker. Returns a short stable reason for every other failure.
 function blockerReadFailure(error) {
   const message = String(error?.message ?? "");
   const code = error?.code ?? error?.cause?.code;
   const status = Number(/-> (\d{3})(?::|$|\s)/.exec(message)?.[1] ?? NaN);
-  const transient = code === "TRANSPORT_ERROR" || status === 408 || status === 429 || (status >= 500 && status <= 599) ||
+  const transient = error?.transient === true || code === "TRANSPORT_ERROR" || status === 408 || status === 429 || (status >= 500 && status <= 599) ||
     error?.name === "AbortError" || error?.name === "TimeoutError" || message === "fetch failed" ||
     ["ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"].includes(code) || String(code ?? "").startsWith("UND_ERR_") ||
     /secondary rate limit|\bRATE_LIMITED\b|Something went wrong while executing your query/i.test(message);
@@ -645,7 +801,7 @@ export async function readIssueSnapshot(client, repository, number, { projectNum
     issueFieldValues,
     // Each open blocker carries its Project Status (.github#307) so the dependency gate can pass
     // it in Awaiting release/Done; a failed read marks open blockers unreadable, and only a
-    // transient failure throws (retried as "Native Issue unreadable").
+    // transient failure throws ("Native Issue unreadable").
     blockedBy: blockedBy.length
       ? await readBlockerProjectStatuses(client, repository, number, blockedBy.map(compactIssue), projectNumber, organization)
       : [],

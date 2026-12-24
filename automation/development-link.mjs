@@ -213,7 +213,7 @@ async function readNativeState(client, { repository, issueNumber, pullRequestNum
         after,
       });
     } catch (error) {
-      throw new OwnError(`Native Development relationship state is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+      throw new OwnError(`Native Development relationship state is unreadable: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
 
     const root = data?.repository;
@@ -339,7 +339,7 @@ query DevelopmentLinkPullRequest($owner: String!, $repo: String!, $pullRequestNu
   }
 }`, { owner, repo, pullRequestNumber });
   } catch (error) {
-    throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+    throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
   const pullRequest = data?.repository?.pullRequest;
   if (
@@ -731,7 +731,7 @@ export async function reconcileDevelopmentLink(client, {
     // the PR node ID alone survives pushes and cannot prove current admission.
     let current;
     try { current = await client.request('/repos/' + repository + '/pulls/' + prNumber); }
-    catch (error) { throw new OwnError('Current PR head before Development mutation is unreadable: ' + error.message); }
+    catch (error) { throw new OwnError('Current PR head before Development mutation is unreadable: ' + error.message, { cause: error }); }
     if (current?.number !== prNumber || current?.state !== 'open' ||
         current?.head?.sha !== expectedHeadSha || current?.head?.repo?.full_name !== repository ||
         current?.base?.repo?.full_name !== repository ||
@@ -779,7 +779,7 @@ export async function reconcileDevelopmentLink(client, {
     // must not authorize a different PR revision to receive a native link.
     let afterAdmission;
     try { afterAdmission = await client.request('/repos/' + repository + '/pulls/' + prNumber); }
-    catch (error) { throw new OwnError('Current PR head after Issue admission is unreadable: ' + error.message); }
+    catch (error) { throw new OwnError('Current PR head after Issue admission is unreadable: ' + error.message, { cause: error }); }
     if (afterAdmission?.number !== prNumber || afterAdmission?.state !== 'open' ||
         afterAdmission?.head?.sha !== expectedHeadSha ||
         afterAdmission?.head?.repo?.full_name !== repository ||
@@ -847,6 +847,7 @@ export async function reconcileDevelopmentLink(client, {
     }
     throw new OwnError(
       `Native Development link mutation failed for ${task.canonical} -> ${repository}#${prNumber}: ${error instanceof Error ? error.message : String(error)}. Check Issues write permission and GraphQL addCloseIssueReferences capability.`,
+      { cause: error },
     );
   }
 

@@ -1221,6 +1221,15 @@ test('the real registry yields a profile for each audited repository', () => {
   assert.equal(loadRegistry().repositories.length, 5);
 });
 
+test('source: a Project that grew while it was read is read again; a short read still fails', async () => {
+  const page = (numbers, totalCount) => ({ organization: { projectV2: { items: { totalCount, pageInfo: { hasNextPage: false, endCursor: null },
+    nodes: numbers.map(number => ({ content: { __typename: 'PullRequest', number, repository: { nameWithOwner: FE } } })) } } } });
+  const source = pages => new GitHubConformanceSource({ graphql: async () => (pages.length > 1 ? pages.shift() : pages[0]) });
+  assert.deepEqual((await source([page([1, 2], 1), page([1, 2], 2)]).projectPullRequests()).map(r => r.number), [1, 2]);
+  await assert.rejects(source([page([1, 2], 1)]).projectPullRequests(), /read 2 of 1/);
+  await assert.rejects(source([page([1], 2), page([1, 2], 2)]).projectPullRequests(), /read 1 of 2/);
+});
+
 test('Project #5 PR scan re-reads phantom empty pages and fails closed when one persists (#221)', async () => {
   const node = (n, type = 'PullRequest') => ({ content: { __typename: type, number: n, repository: { nameWithOwner: 'ChipIn-one/chipin-frontend' } } });
   const pages = {

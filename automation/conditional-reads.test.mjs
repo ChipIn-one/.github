@@ -189,7 +189,7 @@ test('GitHubClient: an error, or an answer without a headers object, leaves noth
   const ok = () => response({ status: 200, etag: '"a"', text: '{"v":1}' });
   const answers = [ok(), response({ status: 502, etag: '"e"', text: 'bad' }), ok(),
     { ok: true, status: 200, json: async () => ({ v: 2 }) }, { ok: false, status: 304, text: async () => '' }];
-  const client = new GitHubClient('t', async (url, { headers }) => { conditional.push('If-None-Match' in headers); return answers.shift(); });
+  const client = new GitHubClient('t', async (url, { headers }) => { conditional.push('If-None-Match' in headers); return answers.shift(); }, { attempts: 1 });
   await client.request('/x');
   await assert.rejects(client.request('/x'), /^Error: GET \/x -> 502: bad$/);
   await client.request('/x');
