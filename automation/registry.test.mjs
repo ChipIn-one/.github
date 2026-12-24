@@ -88,8 +88,8 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
         verifier: 'workflow-run', workflow: '.github/workflows/release-after-promote.yml', branch: 'master', job: 'receipt', payload: 'workers-app' },
     ],
     protection: 'ruleset',
-    // the four checks of the live master ruleset (.github#390)
-    requiredChecks: ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks'],
+    // the five checks of the live master ruleset (.github#390, .github#248)
+    requiredChecks: ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks', 'admission'],
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v', tagProtection: 'ruleset' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'enabled',

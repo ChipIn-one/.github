@@ -22,7 +22,7 @@ const uses = (name, sha, comment = '') => `        uses: ChipIn-one/.github/auto
 const releaseUses = (sha, comment = '') => `    uses: ChipIn-one/.github/.github/workflows/release.yml@${sha}${comment ? ` # ${comment}` : ''}`;
 const workflow = (...lines) => ({ path: '.github/workflows/x.yml', text: lines.join('\n') });
 const checks = findings => findings.map(f => f.check);
-const FE_CHECKS = ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks'];
+const FE_CHECKS = ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks', 'admission'];
 // the live tag ruleset of chipin-frontend (chipin-frontend#1552)
 const TAG_RULESET = { include: ['refs/tags/v*'], exclude: [], rules: ['update', 'deletion'] };
 const ROUTING_START = '<!-- ai-workflow:agents-routing:start -->';
@@ -84,11 +84,14 @@ test('caller presence follows the registry capabilities', () => {
   const noLink = checkCallers(notRequired, extractPins([workflow(...feNoLink)]));
   assert.deepEqual(checks(noLink), ['CALLER_MISSING'], 'pr-metadata-action covers developmentLink only when prMetadata is required');
   assert.match(noLink[0].message, /Capability developmentLink is required but no workflow uses development-link-action or pr-gate from/);
-  // the action is FE-only (pr-metadata.config.json repository; SCOPE: elsewhere): it never covers another repository's link
+  // the action serves every repository with prMetadata: required (.github#248), so it covers the backend's link too
   assert.equal(profile(BE).capabilities.prMetadata, 'required');
   const beNoLink = checkCallers(profile(BE), extractPins([workflow(uses('issue-admission-action', V1), uses('pr-metadata-action', V1), uses('create-milestone-action', V1), uses('completion-action', V1))]));
-  assert.deepEqual(checks(beNoLink), ['CALLER_MISSING'], 'BE pr-metadata-action does not cover developmentLink');
-  assert.match(beNoLink[0].message, /Capability developmentLink is required/);
+  assert.deepEqual(beNoLink, [], 'BE without development-link-action but with pr-metadata-action conforms');
+  const beOff = { ...profile(BE), capabilities: Object.freeze({ ...profile(BE).capabilities, prMetadata: 'off' }) };
+  const beOffLink = checkCallers(beOff, extractPins([workflow(uses('issue-admission-action', V1), uses('pr-metadata-action', V1), uses('create-milestone-action', V1), uses('completion-action', V1))]));
+  assert.deepEqual(checks(beOffLink), ['CALLER_MISSING'], 'with prMetadata off the action does not cover developmentLink');
+  assert.match(beOffLink[0].message, /Capability developmentLink is required/);
   const gate = extractPins([{ path: 'p', text: `    uses: ChipIn-one/.github/.github/workflows/pr-gate.yml@${V1} # v1.0.0` }]);
   assert.deepEqual(checks(checkCallers(beManual, gate)), ['CALLER_MISSING'], 'pr-gate covers admission, link and metadata; BE milestones still needed');
   const gateLive = checkCallers(profile(BE), gate);
@@ -463,7 +466,7 @@ test('protection: every required check of the frontend ruleset must be enforced;
   assert.deepEqual(checkProtection(profile(FE), live, { state: 'unreadable' }), []);
   const fewer = checkProtection(profile(FE), { ...live, requiredChecks: ['frontend-ci', 'semgrep'] }, { state: 'unprotected' });
   assert.deepEqual(checks(fewer), ['REQUIRED_CHECKS_MISSING']);
-  assert.match(fewer[0].message, /design-approval, zizmor-gitleaks/);
+  assert.match(fewer[0].message, /design-approval, zizmor-gitleaks, admission/);
   const kb = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request'], requiredChecks: [] };
   assert.deepEqual(checkProtection(profile(KB), kb, { state: 'unprotected' }), []);
 });

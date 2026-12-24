@@ -5,18 +5,79 @@ import { GitHubClient } from "./github-metadata.mjs";
 import { preflightPr } from "./issue-admission-pr.mjs";
 import { readAdmission, assertFreshReceipt } from "./issue-admission.mjs";
 import { reconcileDevelopmentLink, readTaskIdentityMarker, REFERENCE_LIMIT_SKIPPED } from "./development-link.mjs";
-import { loadRegistry, requireRepositoryProfile } from "./registry.mjs";
+import { getRepositoryProfile, loadRegistry } from "./registry.mjs";
 
-const REPO = "ChipIn-one/chipin-frontend";
-const ROOT = "/repos/" + REPO;
-// Project number and the PR routes come from workflow-registry.yaml: implementation -> branches.integration,
-// release integration -> promotion only while the record has a promotion branch (none on master, .github#216).
-// `branches` options below exist for tests of another registry layout (the dev/main rollback profile).
-const PROJECT = loadRegistry().project.number;
-const FE_BRANCHES = Object.freeze({ ...requireRepositoryProfile(REPO).branches });
 const CATEGORIES = { implementation: "pr:implementation", release: "pr:release" };
-const FULL_REF = /^ChipIn-one\/chipin-frontend#([1-9]\d*)$/u;
-const PR_NATIVE_QUERY = 'query PRNativeIdentity($number:Int!,$after:String){repository(owner:"ChipIn-one",name:"chipin-frontend"){nameWithOwner pullRequest(number:$number){number closingIssuesReferences(first:100,after:$after,userLinkedOnly:true){totalCount pageInfo{hasNextPage endCursor} nodes{id number repository{nameWithOwner}}}}}}';
+const PR_NATIVE_QUERY = 'query PRNativeIdentity($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number closingIssuesReferences(first:100,after:$after,userLinkedOnly:true){totalCount pageInfo{hasNextPage endCursor} nodes{id number repository{nameWithOwner}}}}}}';
+// .github#248: one run serves one repository. Everything that depends on it (names, routes, patterns, owner) comes from
+// this context, built from the repository name and its workflow-registry.yaml record; there is no module-level current
+// repository. PR routes: implementation -> branches.integration, integration -> promotion only while the record has a
+// promotion branch (none today). `branches` arguments below exist for tests of another layout (the dev/main rollback).
+const REPOSITORY = /^ChipIn-one\/[A-Za-z0-9._-]+$/u;
+const literal = value => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+export function repositoryContext(repository, registry = loadRegistry()) {
+  if (typeof repository !== "string" || !REPOSITORY.test(repository))
+    throw new Error("CONFIG: repository is missing or malformed, expected ChipIn-one/<name>");
+  const profile = getRepositoryProfile(repository, registry);
+  // The registry lookup ignores case; the names compared with GitHub's answers below do not.
+  if (profile?.repository !== repository) throw new Error("CONFIG: " + repository + " is not in workflow-registry.yaml");
+  if (profile.capabilities.prMetadata !== "required")
+    throw new Error("CONFIG: prMetadata is " + profile.capabilities.prMetadata + " for " + repository + " in workflow-registry.yaml");
+  if (!profile.owner) throw new Error("CONFIG: " + repository + " has no owner in workflow-registry.yaml");
+  const [owner, name] = repository.split("/");
+  return Object.freeze({
+    repository, owner, name, root: "/repos/" + repository,
+    label: name.replace(/^chipin-/u, ""), // error texts: frontend, backend
+    project: registry.project.number,
+    branches: profile.branches,
+    repositoryOwner: profile.owner,
+    taskRef: new RegExp("^" + literal(repository) + "#([1-9]\\d*)$", "u"),
+    jobUrl: new RegExp("^https://github\\.com/" + literal(repository) + "/actions/runs/([1-9]\\d*)/job/([1-9]\\d*)$", "u"),
+  });
+}
+// The exported helpers served only the frontend before #248 and keep that default; reconcilePR always passes its context.
+const frontendContext = () => repositoryContext("ChipIn-one/chipin-frontend");
+
+// The policy of one repository from pr-metadata.config.json: the top level is the frontend's (its CI reads the top-level
+// `qaPolicy` of the pinned commit), the others are under `repositories`. Owners come from the registry, not from here.
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const isStrings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item);
+function onlyFields(where, value, fields) {
+  if (!isObject(value)) throw new Error("CONFIG: " + where + " must be an object");
+  const unknown = Object.keys(value).find(key => !fields.includes(key));
+  if (unknown !== undefined) throw new Error("CONFIG: " + where + " has an unknown field " + unknown);
+}
+export function repositoryPolicy(config, repository, registry = loadRegistry()) {
+  const ctx = repositoryContext(repository, registry);
+  if (!isObject(config) || !isObject(config.repositories)) throw new Error("CONFIG: pr-metadata.config.json needs repositories");
+  const { repository: topRepository, repositories, ...top } = config;
+  if (Object.hasOwn(repositories, topRepository)) throw new Error("CONFIG: two PR metadata policies for " + topRepository);
+  if (repository !== topRepository && !Object.hasOwn(repositories, repository))
+    throw new Error("CONFIG: no PR metadata policy for " + repository + " in pr-metadata.config.json");
+  const policy = repository === topRepository ? top : repositories[repository];
+  const where = "policy of " + repository;
+  onlyFields(where, policy, ["project", "ownerPolicy", "reviewerPolicy", "qaPolicy", "knowledgeBaseLine"]);
+  onlyFields(where + " ownerPolicy", policy.ownerPolicy, ["allowIssueOwner", "allowAuthorFallback"]);
+  if (typeof policy.ownerPolicy.allowAuthorFallback !== "boolean")
+    throw new Error("CONFIG: " + where + " ownerPolicy.allowAuthorFallback must be true or false");
+  onlyFields(where + " reviewerPolicy", policy.reviewerPolicy, ["implementation", "release"]);
+  if (!isStrings(policy.reviewerPolicy.implementation) || !isStrings(policy.reviewerPolicy.release))
+    throw new Error("CONFIG: " + where + " reviewerPolicy needs implementation and release lists of logins");
+  if (policy.qaPolicy !== undefined) onlyFields(where + " qaPolicy", policy.qaPolicy, ["prefixes", "files", "excludePrefixes", "testFilePrefixes"]);
+  const result = { repository, ...policy,
+    ownerPolicy: { ...policy.ownerPolicy, implementationOwner: ctx.repositoryOwner, releaseOwner: ctx.repositoryOwner } };
+  assertPolicy(result, ctx);
+  return result;
+}
+function assertPolicy(policy, ctx) {
+  if (policy.project !== ctx.project || policy.ownerPolicy?.allowIssueOwner !== true
+      || !Array.isArray(policy.reviewerPolicy?.implementation) || !Array.isArray(policy.reviewerPolicy?.release))
+    throw new Error("CONFIG: explicit " + (ctx.label === "frontend" ? "FE" : ctx.label) + " Project #" + ctx.project + ", owner and reviewer policy required");
+  if (policy.qaPolicy !== undefined) assertQaPolicy(policy.qaPolicy);
+  // Absent means required: only an explicit false turns the Knowledge base line off.
+  if (policy.knowledgeBaseLine !== undefined && typeof policy.knowledgeBaseLine !== "boolean")
+    throw new Error("CONFIG: knowledgeBaseLine must be true or false");
+}
 // Issue #138: automated dependency PRs carry no Task identity by design. They are
 // an explicit SKIP (successful run, nothing reconciled), never a BLOCK. The skip
 // grants nothing: no pr:* label is written, and human-only merge policy is unchanged.
@@ -26,27 +87,28 @@ export function isDependabotPR(pr) {
   return pr?.user?.login === DEPENDABOT_LOGIN || DEPENDABOT_BRANCH.test(pr?.head?.ref ?? "");
 }
 
-export function classifyPR(pr, {integration, promotion}=FE_BRANCHES) {
-  if (pr.base?.repo?.full_name !== REPO || pr.head?.repo?.full_name !== REPO) throw new Error("SCOPE: same-repo frontend PR only");
+export function classifyPR(pr, branches, ctx=frontendContext()) {
+  const {integration, promotion}=branches??ctx.branches;
+  if (pr.base?.repo?.full_name !== ctx.repository || pr.head?.repo?.full_name !== ctx.repository) throw new Error("SCOPE: same-repo "+ctx.label+" PR only");
   if (pr.base.ref === integration && ![promotion, integration].includes(pr.head.ref)) return "implementation";
   if (promotion && pr.base.ref === promotion && pr.head.ref === integration) return "release";
   throw new Error("ROUTE: only implementation→"+integration+(promotion ? " and "+integration+"→"+promotion : ""));
 }
-export function implementationIdentity(body) {
+export function implementationIdentity(body, ctx=frontendContext()) {
   const identity = readTaskIdentityMarker(body);
-  if (!identity || identity.repository !== REPO) throw new Error("IDENTITY: exactly one canonical frontend Task identity line required");
+  if (!identity || identity.repository !== ctx.repository) throw new Error("IDENTITY: exactly one canonical "+ctx.label+" Task identity line required");
   return identity;
 }
-export function releaseReferences(body) {
+export function releaseReferences(body, ctx=frontendContext()) {
   if (readTaskIdentityMarker(body)) throw new Error("RELEASE: release is not a single Task identity");
   const lines = String(body ?? "").split(/\r?\n/u);
   function field(name) {
     const hit = lines.filter(line => line.startsWith(name + ":"));
     if (hit.length !== 1) throw new Error("RELEASE: exactly one " + name + ": line required");
     const refs = hit[0].slice(name.length + 1).split(",").map(x=>x.trim());
-    if (!refs.length || refs.some(x=>!FULL_REF.test(x)) || new Set(refs).size !== refs.length)
+    if (!refs.length || refs.some(x=>!ctx.taskRef.test(x)) || new Set(refs).size !== refs.length)
       throw new Error("RELEASE: invalid, ambiguous or duplicate " + name + " references");
-    return refs.map(x=>Number(FULL_REF.exec(x)[1]));
+    return refs.map(x=>Number(ctx.taskRef.exec(x)[1]));
   }
   return { prs:field("Included implementation PRs"), issues:field("Included Issues") };
 }
@@ -140,12 +202,12 @@ export async function prQaBlocker(client, pullUrl, body, qa) {
   return qaGap(paths, body, qa);
 }
 function assertQaPolicy(qa) {
-  const strings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item);
-  if (!strings(qa?.prefixes) || !strings(qa.files) || !strings(qa.excludePrefixes) || !strings(qa.testFilePrefixes))
+  if (!isStrings(qa?.prefixes) || !isStrings(qa.files) || !isStrings(qa.excludePrefixes) || !isStrings(qa.testFilePrefixes))
     throw new Error("CONFIG: qaPolicy needs prefixes, files, excludePrefixes and testFilePrefixes");
 }
-// .github#390: every implementation PR states its knowledge-base decision in one line
-// (docs/workflow/roles/core.md, "Knowledge-base sync"). Only the form is checked, not the linked item.
+// .github#390: every implementation PR states its knowledge-base decision in one line, unless the policy of the
+// repository says knowledgeBaseLine: false (docs/workflow/roles/core.md, "Knowledge-base sync"). Only the
+// form is checked, not the linked item.
 const KB_MARKER = "Knowledge base:";
 const KB_LINE = /^Knowledge base: (?:ChipIn-one\/chipin-knowledge-base#[1-9]\d*|not needed [\u2014-] (?<reason>\S.*))$/u;
 const KB_FORMS = "use `Knowledge base: ChipIn-one/chipin-knowledge-base#<n>` or `Knowledge base: not needed \u2014 <reason>`";
@@ -184,19 +246,19 @@ export function chooseReviewer({manual=[],approved=[],author}) {
 }
 // A single-Issue implementation identity also forbids stale manual Development links
 // to any other Issue (for example after a PR body edit).
-export async function assertSingleNativeIssue(client,number,issueNumber,requireLinked=false) {
+export async function assertSingleNativeIssue(client,number,issueNumber,requireLinked=false,ctx=frontendContext()) {
   let cursor=null,total=null;
   const seen=new Set();const nodes=[];
   do {
-    const data=await client.graphql(PR_NATIVE_QUERY,{number,after:cursor});
+    const data=await client.graphql(PR_NATIVE_QUERY,{owner:ctx.owner,name:ctx.name,number,after:cursor});
     const root=data?.repository,pr=root?.pullRequest,refs=pr?.closingIssuesReferences;
-    if (root?.nameWithOwner!==REPO || pr?.number!==number ||
+    if (root?.nameWithOwner!==ctx.repository || pr?.number!==number ||
         !Number.isInteger(refs?.totalCount) || !refs?.pageInfo || !Array.isArray(refs.nodes))
       throw new Error("NATIVE_IDENTITY: PR linked-Issue read is unavailable");
     if (total!==null && total!==refs.totalCount) throw new Error("NATIVE_IDENTITY: linked-Issue count changed during read");
     total=refs.totalCount;
     for (const node of refs.nodes) {
-      if (!node?.id || !Number.isInteger(node.number) || node.repository?.nameWithOwner!==REPO || seen.has(node.id))
+      if (!node?.id || !Number.isInteger(node.number) || node.repository?.nameWithOwner!==ctx.repository || seen.has(node.id))
         throw new Error("NATIVE_IDENTITY: unreadable/duplicate linked Issue");
       seen.add(node.id);nodes.push(node);
     }
@@ -212,43 +274,44 @@ export async function assertSingleNativeIssue(client,number,issueNumber,requireL
   return nodes.length===1;
 }
 
-export async function verifyRelease(client,refs,{integration}=FE_BRANCHES) {
+export async function verifyRelease(client,refs,branches,ctx=frontendContext()) {
+  const {integration}=branches??ctx.branches;
   const issues=[];
   for (const num of refs.prs) {
-    const impl=await client.request(ROOT+"/pulls/"+num);
+    const impl=await client.request(ctx.root+"/pulls/"+num);
     if (!impl?.merged_at || impl.base?.ref!==integration) throw new Error("RELEASE: PR #"+num+" not merged into "+integration);
-    const task=implementationIdentity(impl.body);
+    const task=implementationIdentity(impl.body,ctx);
     // Release verification is read-only. It may NEVER add a missing native link
     // to an already-merged implementation PR (especially a terminal Issue).
-    await assertSingleNativeIssue(client,num,task.issueNumber,true);
+    await assertSingleNativeIssue(client,num,task.issueNumber,true,ctx);
     issues.push(task.issueNumber);
   }
   if ([...new Set(issues)].sort((a,b)=>a-b).join(",")!==[...refs.issues].sort((a,b)=>a-b).join(","))
     throw new Error("RELEASE: listed Issue set does not match included PR identities");
 }
-export async function ensureCategory(client,prNumber,kind) {
+export async function ensureCategory(client,prNumber,kind,ctx=frontendContext()) {
   const label=CATEGORIES[kind];
   // Fetch every labels page: a conflicting category may be beyond GitHub's default 30.
-  const current=await client.listAll(ROOT+"/issues/"+prNumber+"/labels");
+  const current=await client.listAll(ctx.root+"/issues/"+prNumber+"/labels");
   if (!Array.isArray(current)) throw new Error("LABEL: unreadable existing labels");
   const conflicting=CATEGORIES[kind==="release"?"implementation":"release"];
   if (current.some(x=>x.name===conflicting))
     throw new Error("LABEL_CONFLICT: existing manual PR category "+conflicting+" conflicts with "+label+"; no overwrite");
-  if (!await client.request(ROOT+"/labels/"+encodeURIComponent(label),{allow404:true})) {
-    await client.request(ROOT+"/labels",{method:"POST",body:{name:label,color:kind==="release"?"0366d6":"0e8a16",description:"ChipIn PR category"}});
+  if (!await client.request(ctx.root+"/labels/"+encodeURIComponent(label),{allow404:true})) {
+    await client.request(ctx.root+"/labels",{method:"POST",body:{name:label,color:kind==="release"?"0366d6":"0e8a16",description:"ChipIn PR category"}});
   }
-  if (!current.some(x=>x.name===label)) await client.request(ROOT+"/issues/"+prNumber+"/labels",{method:"POST",body:{labels:[label]}});
-  const final=await client.listAll(ROOT+"/issues/"+prNumber+"/labels");
+  if (!current.some(x=>x.name===label)) await client.request(ctx.root+"/issues/"+prNumber+"/labels",{method:"POST",body:{labels:[label]}});
+  const final=await client.listAll(ctx.root+"/issues/"+prNumber+"/labels");
   if (!Array.isArray(final)||!final.some(x=>x.name===label)) throw new Error("LABEL: failed read-back");
   if (final.some(x=>x.name===conflicting)) throw new Error("LABEL_CONFLICT: contradictory category appeared during read-back");
 }
-async function assignable(client,login) {
+async function assignable(client,ctx,login) {
   if (!/^[a-z\d][a-z\d-]{0,38}$/iu.test(login)) throw new Error("OWNER_POLICY: invalid login");
-  await client.request(ROOT+"/assignees/"+login);
+  await client.request(ctx.root+"/assignees/"+login);
 }
-async function eligibleReviewer(client,login) {
+async function eligibleReviewer(client,ctx,login) {
   if (!/^[a-z\d][a-z\d-]{0,38}$/iu.test(login)) throw new Error("REVIEWER_POLICY: invalid login");
-  const p=await client.request(ROOT+"/collaborators/"+login+"/permission");
+  const p=await client.request(ctx.root+"/collaborators/"+login+"/permission");
   if (!["write","maintain","admin"].includes(p?.permission)) throw new Error("REVIEWER_POLICY: reviewer lacks write-or-higher collaborator eligibility");
 }
 // GitHub branch policy is the live authority for required checks, not a
@@ -256,10 +319,14 @@ async function eligibleReviewer(client,login) {
 // be the expected GitHub Actions workflow, for this PR and this base revision.
 // dev/main stay trusted until the rollback window of chipin-frontend#497 ends;
 // canonical master trusts frontend-ci (.github#214).
+// Per repository (.github#248): only a review request reads this map, so a repository without reviewers needs no entry.
+// A reviewer configured for a repository without an entry blocks the run instead of being requested.
 const TRUSTED_CI = Object.freeze({
-  dev: Object.freeze({ "frontend-ci": ".github/workflows/frontend-ci.yml" }),
-  main: Object.freeze({ "main-ci": ".github/workflows/main-ci.yml" }),
-  master: Object.freeze({ "frontend-ci": ".github/workflows/frontend-ci.yml" }),
+  "ChipIn-one/chipin-frontend": Object.freeze({
+    dev: Object.freeze({ "frontend-ci": ".github/workflows/frontend-ci.yml" }),
+    main: Object.freeze({ "main-ci": ".github/workflows/main-ci.yml" }),
+    master: Object.freeze({ "frontend-ci": ".github/workflows/frontend-ci.yml" }),
+  }),
 });
 const ACTIONS_APP_ID = 15368;
 const RULES_PAGE = 100;
@@ -268,8 +335,8 @@ const RULES_PAGE = 100;
 // without the admin-only /protection endpoint). A ruleset-only branch reports
 // protected=true with empty checks/contexts here, so an empty classic list is
 // valid; the combined list is checked for emptiness below.
-async function classicRequiredChecks(client, branch) {
-  const base = await client.request(ROOT + "/branches/" + encodeURIComponent(branch));
+async function classicRequiredChecks(client, ctx, branch) {
+  const base = await client.request(ctx.root + "/branches/" + encodeURIComponent(branch));
   const protection = base?.protection?.required_status_checks;
   const checks = protection?.checks;
   const contexts = protection?.contexts;
@@ -290,8 +357,8 @@ async function classicRequiredChecks(client, branch) {
 // code scanning) fail closed; other rule types (deletion, pull_request, ...) are
 // not CI results and are ignored.
 const UNVERIFIED_CI_RULES = new Set(["workflows", "code_scanning"]);
-async function rulesetRequiredChecks(client, branch) {
-  const rules = await client.request(ROOT + "/rules/branches/" + encodeURIComponent(branch) + "?per_page=" + RULES_PAGE);
+async function rulesetRequiredChecks(client, ctx, branch) {
+  const rules = await client.request(ctx.root + "/rules/branches/" + encodeURIComponent(branch) + "?per_page=" + RULES_PAGE);
   if (!Array.isArray(rules) || rules.length >= RULES_PAGE || rules.some(rule => typeof rule?.type !== "string"))
     throw new Error("REVIEW_CI: target-branch ruleset policy unreadable or incomplete");
   const unverified = rules.find(rule => UNVERIFIED_CI_RULES.has(rule.type));
@@ -308,10 +375,12 @@ async function rulesetRequiredChecks(client, branch) {
   return checks;
 }
 
-export async function requiredShaCIGreen(client, pr) {
+export async function requiredShaCIGreen(client, pr, ctx=frontendContext()) {
+  if (!Object.hasOwn(TRUSTED_CI, ctx.repository)) throw new Error("REVIEW_CI: no trusted CI workflows for " + ctx.repository);
+  const trusted = TRUSTED_CI[ctx.repository];
   const sha = pr?.head?.sha;
   const branch = pr?.base?.ref;
-  const workflows = Object.hasOwn(TRUSTED_CI, branch ?? "") ? TRUSTED_CI[branch] : null;
+  const workflows = Object.hasOwn(trusted, branch ?? "") ? trusted[branch] : null;
   if (!/^[0-9a-f]{40}$/iu.test(sha || "") || !workflows)
     throw new Error("REVIEW_CI: unsupported target branch or invalid current head SHA");
 
@@ -320,8 +389,8 @@ export async function requiredShaCIGreen(client, pr) {
   // the same context with a different producer is ambiguous.
   const checks = [];
   for (const item of [
-    ...await classicRequiredChecks(client, branch),
-    ...await rulesetRequiredChecks(client, branch),
+    ...await classicRequiredChecks(client, ctx, branch),
+    ...await rulesetRequiredChecks(client, ctx, branch),
   ]) {
     const same = checks.find(x => x.context === item.context);
     if (!same) checks.push(item);
@@ -333,7 +402,7 @@ export async function requiredShaCIGreen(client, pr) {
   if (checks.some(x => !Object.hasOwn(workflows, x.context) || x.app_id !== ACTIONS_APP_ID))
     throw new Error("REVIEW_CI: unapproved required check or producer for " + branch);
 
-  const found = await client.request(ROOT + "/commits/" + sha + "/check-runs?per_page=100&filter=latest");
+  const found = await client.request(ctx.root + "/commits/" + sha + "/check-runs?per_page=100&filter=latest");
   if (!Number.isInteger(found?.total_count) || !Array.isArray(found.check_runs) ||
       found.total_count !== found.check_runs.length || found.check_runs.length > 100)
     throw new Error("REVIEW_CI: current-SHA latest check runs unreadable or incomplete");
@@ -354,16 +423,16 @@ export async function requiredShaCIGreen(client, pr) {
       blockers.push(context + ": untrusted check-run producer");
       continue;
     }
-    const match = /^https:\/\/github\.com\/ChipIn-one\/chipin-frontend\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)$/u.exec(check.details_url || "");
+    const match = ctx.jobUrl.exec(check.details_url || "");
     if (!match || Number(match[2]) !== check.id) {
       blockers.push(context + ": untrusted workflow job URL");
       continue;
     }
-    const run = await client.request(ROOT + "/actions/runs/" + match[1]);
+    const run = await client.request(ctx.root + "/actions/runs/" + match[1]);
     const linked = run?.pull_requests?.some(p =>
       p.number === pr.number && p.head?.sha === sha && p.head?.ref === pr.head.ref &&
       p.base?.ref === branch && (!pr.base.sha || p.base?.sha === pr.base.sha));
-    if (run?.id !== Number(match[1]) || run?.repository?.full_name !== REPO ||
+    if (run?.id !== Number(match[1]) || run?.repository?.full_name !== ctx.repository ||
         run?.path !== workflows[context] || run?.event !== "pull_request" ||
         run?.head_sha !== sha || run?.head_branch !== pr.head.ref ||
         run?.status !== "completed" || run?.conclusion !== "success" || !linked)
@@ -375,14 +444,12 @@ export async function requiredShaCIGreen(client, pr) {
 // Nothing is written once the PR is seen closed: checked on the first and last PR read and before owner and
 // reviewer writes. The PR_DRIFT check, admission and the Development linker check the state themselves.
 const assertNotClosed=pr=>{if (pr?.state==="closed") throw new Error("PR: not open");};
-export async function reconcilePR(client,policy,number,expectedSha,{admissionClient,admissionConfig,admit=preflightPr,branches=FE_BRANCHES,readAdmission:readLiveAdmission,developmentLinkNotices=[]}={}) {
-  if (policy?.repository!==REPO || policy.project!==PROJECT || policy.ownerPolicy?.allowIssueOwner!==true
-      || !Array.isArray(policy.reviewerPolicy?.implementation) || !Array.isArray(policy.reviewerPolicy?.release))
-    throw new Error("CONFIG: explicit FE Project #5, owner and reviewer policy required");
-  if (policy.qaPolicy!==undefined) assertQaPolicy(policy.qaPolicy);
+export async function reconcilePR(client,policy,number,expectedSha,{admissionClient,admissionConfig,admit=preflightPr,branches,readAdmission:readLiveAdmission,developmentLinkNotices=[]}={}) {
+  const ctx=repositoryContext(policy?.repository);
+  assertPolicy(policy,ctx);
   const n=Number(number);
   if (!Number.isSafeInteger(n)||n<=0) throw new Error("PR: invalid PR number");
-  const url=ROOT+"/pulls/"+n;
+  const url=ctx.root+"/pulls/"+n;
   const pr=await client.request(url);
   if (pr?.number!==n) throw new Error("PR: unreadable");
   // Before the SHA gate: a rebased dependabot PR must not turn into a SHA failure either.
@@ -395,31 +462,31 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   assertNotClosed(pr);
   if (pr.state!=="open" || !pr.node_id || !pr.head?.sha) throw new Error("PR: unreadable");
   if (!expectedSha || pr.head.sha!==expectedSha) throw new Error("SHA: event head no longer matches PR");
-  const kind=classifyPR(pr,branches);
+  const kind=classifyPR(pr,branches,ctx);
   // Org #53 is the canonical authority; PR metadata is never an alternative
   // intake writer, and must not mutate Development/PR metadata without admission.
   if (!admissionClient || !admissionConfig) throw new Error("ADMISSION: read-only org credential and canonical config required");
   const admitted=await admit({
-    client:admissionClient,config:admissionConfig,repository:REPO,
+    client:admissionClient,config:admissionConfig,repository:ctx.repository,
     number:n,expectedHeadSha:expectedSha
   });
   const blockers=bodyGaps(pr.body);
   let issue=null,taskIdentity=null,developmentLink=null;
   if (kind==="implementation") {
-    const identity=implementationIdentity(pr.body);
-    await assertSingleNativeIssue(client,n,identity.issueNumber);
+    const identity=implementationIdentity(pr.body,ctx);
+    await assertSingleNativeIssue(client,n,identity.issueNumber,false,ctx);
     const receipt=admitted.receipts[0];
     const native=await reconcileDevelopmentLink(client,{
-      repository:REPO,pullRequestNumber:n,expectedHeadSha:expectedSha,
+      repository:ctx.repository,pullRequestNumber:n,expectedHeadSha:expectedSha,
       admission:{client:admissionClient,config:admissionConfig,
-        expectedRevision:receipt.revision,selectedOwner:"syllik",
+        expectedRevision:receipt.revision,selectedOwner:ctx.repositoryOwner,
         ...(readLiveAdmission?{read:readLiveAdmission}:{})}
     });
     // GitHub's per-Issue manual reference limit is the only accepted reason for a missing link:
     // the PR still must carry no conflicting native link, and its Task identity line stays the
     // PR -> Issue mapping (release notes read it; completion does not, see pr-metadata.md).
     const limitSkipped=native.result===REFERENCE_LIMIT_SKIPPED && native.issueNumber===identity.issueNumber;
-    await assertSingleNativeIssue(client,n,identity.issueNumber,!limitSkipped);
+    await assertSingleNativeIssue(client,n,identity.issueNumber,!limitSkipped,ctx);
     developmentLinkNotices.length=0; // the caller keeps the list across attempts: only the newest link result counts
     if (limitSkipped) {
       developmentLink={status:REFERENCE_LIMIT_SKIPPED,issue:identity.canonical};
@@ -427,17 +494,17 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
         "; PR #"+n+" maps to it through its Task identity line only. "+native.detail);
     } else if (!native.readBackConfirmed || native.issueNumber!==identity.issueNumber) throw new Error("NATIVE_LINK: missing exact userLinkedOnly read-back");
     else developmentLink={status:native.result,issue:identity.canonical};
-    issue=await client.request(ROOT+"/issues/"+identity.issueNumber);
+    issue=await client.request(ctx.root+"/issues/"+identity.issueNumber);
     if (issue?.number!==identity.issueNumber || issue.pull_request) throw new Error("IDENTITY: target is not an Issue");
     taskIdentity=identity.canonical;
-    const kbGap=knowledgeBaseGap(pr.body);
+    const kbGap=policy.knowledgeBaseLine===false ? null : knowledgeBaseGap(pr.body);
     if (kbGap) blockers.push(kbGap);
     if (policy.qaPolicy) {
       const gap=await prQaBlocker(client,url,pr.body,policy.qaPolicy);
       if (gap) blockers.push(gap);
     }
   } else {
-    await verifyRelease(client,releaseReferences(pr.body),branches);
+    await verifyRelease(client,releaseReferences(pr.body,ctx),branches,ctx);
   }
   const fresh=await client.request(url);
   if (fresh.head?.sha!==pr.head.sha || fresh.head?.ref!==pr.head.ref ||
@@ -446,12 +513,12 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   // Native linking may update the Issue revision. Before PR metadata mutation,
   // require a NEW current Issue/Project admission and PR identity read-back.
   await admit({client:admissionClient,config:admissionConfig,
-    repository:REPO,number:n,expectedHeadSha:expectedSha});
-  await ensureCategory(client,n,kind);
+    repository:ctx.repository,number:n,expectedHeadSha:expectedSha});
+  await ensureCategory(client,n,kind,ctx);
   // Project #5 holds Issues only (.github#157): a PR is never added as a Project item.
-  // The PR shows in its Issue's Development section; FE GITHUB_TOKEN has no Project credential.
-  const project={status:"issues-only",number:5};
-  const prIssue=await client.request(ROOT+"/issues/"+n);
+  // The PR shows in its Issue's Development section; the caller's GITHUB_TOKEN has no Project credential.
+  const project={status:"issues-only",number:ctx.project};
+  const prIssue=await client.request(ctx.root+"/issues/"+n);
   assertNotClosed(prIssue);
   const currentOwners=(prIssue.assignees??[]).map(x=>x.login);
   const issueOwners=issue?(issue.assignees??[]).map(x=>x.login):[];
@@ -460,9 +527,9 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
       approved:kind==="release"?policy.ownerPolicy.releaseOwner:policy.ownerPolicy.implementationOwner,
       author:pr.user?.login,allowAuthor:policy.ownerPolicy.allowAuthorFallback===true});
     if (selected) {
-      await assignable(client,selected);
-      await client.request(ROOT+"/issues/"+n+"/assignees",{method:"POST",body:{assignees:[selected]}});
-      if (!(await client.request(ROOT+"/issues/"+n)).assignees?.some(x=>x.login===selected)) throw new Error("OWNER_READ_BACK: missing");
+      await assignable(client,ctx,selected);
+      await client.request(ctx.root+"/issues/"+n+"/assignees",{method:"POST",body:{assignees:[selected]}});
+      if (!(await client.request(ctx.root+"/issues/"+n)).assignees?.some(x=>x.login===selected)) throw new Error("OWNER_READ_BACK: missing");
     }
   } catch (e) {blockers.push(e.message);}
   const live=await client.request(url);
@@ -472,18 +539,18 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     const selected=chooseReviewer({manual:[...reviewers.map(x=>x.login),...teams.map(x=>x.slug)],
       approved:policy.reviewerPolicy[kind],author:pr.user?.login});
     if (selected) {
-      const ci=await requiredShaCIGreen(client,pr);
+      const ci=await requiredShaCIGreen(client,pr,ctx);
       if (!ci.ok) {
         blockers.push("REVIEW_CI: required target-branch checks not green on current head " +
           pr.head.sha + ": " + ci.blockers.join("; ") + "; request deferred");
       } else {
-        const prior=await client.listAll(ROOT+"/pulls/"+n+"/reviews");
+        const prior=await client.listAll(ctx.root+"/pulls/"+n+"/reviews");
         if (!Array.isArray(prior)) throw new Error("REVIEW_POLICY: review history unreadable");
         const alreadyReviewed=prior.some(x=>x.user?.login===selected && x.commit_id===pr.head.sha
           && ["APPROVED","CHANGES_REQUESTED","COMMENTED"].includes(x.state));
         if (!alreadyReviewed) {
-          await eligibleReviewer(client,selected);
-          await client.request(ROOT+"/pulls/"+n+"/requested_reviewers",{method:"POST",body:{reviewers:[selected]}});
+          await eligibleReviewer(client,ctx,selected);
+          await client.request(ctx.root+"/pulls/"+n+"/requested_reviewers",{method:"POST",body:{reviewers:[selected]}});
           if (!(await client.request(url)).requested_reviewers?.some(x=>x.login===selected)) throw new Error("REVIEW_READ_BACK: missing");
         }
       }
@@ -494,7 +561,7 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
   if (last.head?.sha!==pr.head.sha) throw new Error("SHA: PR changed before receipt");
   // No Project GraphQL calls: PRs are not Project #5 items.
   if (issue) {
-    const afterIssue=await client.request(ROOT+"/issues/"+issue.number);
+    const afterIssue=await client.request(ctx.root+"/issues/"+issue.number);
     if (afterIssue.state!==issue.state || afterIssue.state_reason!==issue.state_reason)
       throw new Error("ISSUE_STATE: changed during reconciliation; task completion is exclusively Issue-owned");
   }
@@ -553,11 +620,11 @@ const isRateLimited=error=>{
 // One fresh read of the PR tells whether this event run still matters. Closed or merged: nothing is
 // left to reconcile, whatever the event SHA or the current head. Superseded: the PR is open and
 // provably has a newer valid head. Anything else, a failed read included, is null: the result stands.
-export async function overtakenRun(client,number,expectedSha) {
+export async function overtakenRun(client,number,expectedSha,ctx=frontendContext()) {
   const n=Number(number);
   if (!Number.isSafeInteger(n) || n<=0) return null;
   let pr;
-  try { pr=await client.request(ROOT+"/pulls/"+n); } catch { return null; }
+  try { pr=await client.request(ctx.root+"/pulls/"+n); } catch { return null; }
   if (pr?.number!==n) return null;
   if (pr.state==="closed") return {outcome:"closed",merged:Boolean(pr.merged||pr.merged_at)};
   const current=pr.head?.sha;
@@ -582,6 +649,7 @@ const sleepMs=ms=>new Promise(done=>setTimeout(done,ms));
 export const escapeCommand=value=>String(value).replace(/%/gu,"%25").replace(/\r/gu,"%0D").replace(/\n/gu,"%0A");
 export async function runReconcile(client,policy,number,expectedSha,{sleep=sleepMs,random=Math.random,
     log=console.log,delays=RETRY_DELAYS_MS,reconcile=reconcilePR,retryAfter=()=>null,eventName=null,now=Date.now,budgetMs=RETRY_BUDGET_MS,...options}={}) {
+  const ctx=repositoryContext(policy?.repository);
   const maxAttempts=delays.length+1;
   const started=now();
   // Filled by reconcilePR, kept here: a run that ends on a thrown error has no receipt to carry them.
@@ -595,7 +663,7 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
       receipt=await reconcile(client,policy,number,expectedSha,{...options,developmentLinkNotices});
     } catch (error) {
       const hint=retryAfter();
-      const overtaken=eventRun ? await overtakenRun(client,number,expectedSha) : null;
+      const overtaken=eventRun ? await overtakenRun(client,number,expectedSha,ctx) : null;
       if (overtaken) return {number:Number(number),attempts:attempt,...overtaken,developmentLinkNotices,error};
       const retryable=isRetryableError(error);
       if (!retryable || attempt>=maxAttempts)
@@ -613,7 +681,7 @@ export async function runReconcile(client,policy,number,expectedSha,{sleep=sleep
     // Body/link/owner/review blockers are a returned receipt, not a race: never retried. A failed owner or
     // review write is one of them, so a PR closed meanwhile is looked for here too.
     if (receipt.blockers.length && eventRun) {
-      const overtaken=await overtakenRun(client,number,expectedSha);
+      const overtaken=await overtakenRun(client,number,expectedSha,ctx);
       if (overtaken?.outcome==="closed") return {number:receipt.number,attempts:attempt,...overtaken,developmentLinkNotices,receipt};
     }
     return {outcome:receipt.blockers.length?"blocked":"ok",number:receipt.number,attempts:attempt,receipt};
@@ -660,10 +728,7 @@ export function reportOutcome(result,{log=console.log,error=console.error}={}) {
 async function main(){
   const {readFile}=await import("node:fs/promises");
   const config=JSON.parse(await readFile(new URL("./pr-metadata.config.json",import.meta.url),"utf8"));
-  // Repository owner comes from the registry; the config keeps only PR-metadata-specific policy.
-  const profile=requireRepositoryProfile(config.repository);
-  if (profile.capabilities.prMetadata==="off") throw new Error("CONFIG: prMetadata is off for "+config.repository+" in workflow-registry.yaml");
-  const policy={...config,ownerPolicy:{...config.ownerPolicy,implementationOwner:profile.owner,releaseOwner:profile.owner}};
+  const policy=repositoryPolicy(config,process.env.CHIPIN_PR_REPOSITORY);
   const admissionConfig=JSON.parse(await readFile(new URL("./metadata-migration.config.json",import.meta.url),"utf8"));
   let hint=null;
   const fetchImpl=githubFetch({onRetryAfter:ms=>{hint=ms;}});

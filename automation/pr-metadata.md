@@ -1,12 +1,28 @@
 # PR metadata reconciliation — FE #381
 
-FE-only rollout. Reuses shared GitHubClient from github-metadata.mjs and the existing native Development linker, which verifies userLinkedOnly relationship read-back. No backend or KB workflow is enabled.
+One shared check for every repository whose [`workflow-registry.yaml`](../workflow-registry.yaml) record has `prMetadata: required`: today `chipin-frontend` and `chipin-backend` (.github#248). A repository runs it through its own caller workflow. Reuses shared GitHubClient from github-metadata.mjs and the existing native Development linker, which verifies userLinkedOnly relationship read-back.
+
+## Repositories and policy — #248
+
+The action input `repository` names the repository of the PR. Its default is the calling repository, so a caller normally leaves it out. One run reads and writes only that repository; a PR, Task identity or native link of another one is refused (`SCOPE:`, `IDENTITY:`, `NATIVE_IDENTITY:`).
+
+From the registry record: the PR routes (`branches`), the owner (`owner`, used as implementation and release owner) and the Project number. From `pr-metadata.config.json`: the policy below. The frontend's policy is the top level of the file, because the frontend CI reads the top-level `qaPolicy`; every other repository has an entry under `repositories`.
+
+| Field | Meaning | Backend |
+| --- | --- | --- |
+| `project` | the registry Project number | `5` |
+| `ownerPolicy` | `allowIssueOwner` (must be `true`), `allowAuthorFallback` | author fallback off; owner `olegbal` from the registry |
+| `reviewerPolicy` | reviewers for `implementation` and `release` PRs | none |
+| `qaPolicy` | optional; the paths that need [QA steps](#qa-steps-for-ui-affecting-prs--268) | absent, so no QA check |
+| `knowledgeBaseLine` | optional; only `false` turns the [Knowledge base line](#knowledge-base-line--390) off | `true` |
+
+These end the run with a `CONFIG:` error before any GitHub request: a missing or malformed repository name, a repository outside the registry, `prMetadata` other than `required`, no policy, an unknown field or a wrong type. To add a repository, set `prMetadata: required` in its record and add its policy in the same PR; a test fails when one of the two is missing. The body headings, labels, retries and all other rules on this page are the same for every repository.
 
 ## Contract
 
-Routes come from the registry record of `chipin-frontend`. Canonical `master` (.github#216): implementation PRs only, base `master`; any other base, including `dev` and `main`, fails with `ROUTE: only implementation→master`. The release route below exists only for the dev/main rollback record (`branches.promotion: main`).
+Routes come from the registry record of the repository. The frontend (canonical `master`, .github#216) takes implementation PRs only, base `master`; any other base, including `dev` and `main`, fails with `ROUTE: only implementation→master`. The backend takes implementation PRs into `develop`. The release route below exists only for the dev/main rollback record (`branches.promotion: main`).
 
-Implementation PR: same-repo source → integration branch (`master`; `dev` on the rollback record), **one** exact "Task identity: ChipIn-one/chipin-frontend#381" body line. Native link is required and read back; free-text mentions, matching numbers, branch names and closing keywords are never substitutes. Single-Issue implementation identity only; multi-Issue implementation PRs are intentionally unsupported and fail closed.
+Implementation PR: same-repo source → integration branch (`master`; `dev` on the rollback record; `develop` in the backend), **one** exact "Task identity: ChipIn-one/chipin-frontend#381" body line with the repository of the PR. Native link is required and read back; free-text mentions, matching numbers, branch names and closing keywords are never substitutes. Single-Issue implementation identity only; multi-Issue implementation PRs are intentionally unsupported and fail closed.
 
 Release PR (rollback record only): same-repo dev → main, no "Task identity" marker. Body includes one each of:
 - "Included implementation PRs: ChipIn-one/chipin-frontend#123, ChipIn-one/chipin-frontend#124"
@@ -16,25 +32,25 @@ The referenced implementation PRs must be merged into dev; their Task identities
 
 ## Ownership and review
 
-Existing PR assignees and requested human/team reviewers are retained. For an otherwise unassigned implementation PR, precisely one Issue assignee is an acceptable owner; otherwise use the explicitly selected implementationOwner (`syllik`, as required for FE by #53) when present in multiple native Issue assignees. Additional human Issue owners are preserved; ambiguous owners lacking approved selection block. The approved releaseOwner is `syllik`; do not infer PR authors or replace human-selected assignees. Author fallback is opt-in and disabled. GitHub assignability is checked before adding an assignee.
+Existing PR assignees and requested human/team reviewers are retained. For an otherwise unassigned implementation PR, precisely one Issue assignee is an acceptable owner; otherwise use the implementationOwner, the registry `owner` (`syllik` for the frontend, as required by #53, `olegbal` for the backend), when present in multiple native Issue assignees. Additional human Issue owners are preserved; ambiguous owners lacking approved selection block. The approved releaseOwner is the registry `owner` too; do not infer PR authors or replace human-selected assignees. Author fallback is opt-in and disabled. GitHub assignability is checked before adding an assignee.
 
 Requested reviewers use a **separate approved list**, currently empty by design because there is only one maintainer. Never self-request or fabricate a reviewer. If a distinct reviewer is later explicitly approved, validate collaborator write-or-higher permission. A review request is permitted only after **all** required checks of the target branch are successful on the exact PR head SHA and current base revision.
 
-Required checks are the union of classic branch protection (`GET /branches/{branch}`) and active rulesets (`GET /rules/branches/{branch}`, rules of type `required_status_checks`); a ruleset-only branch reports no checks on the branch endpoint, so both are read. Identical context/app pairs from several sources count once; the same context with a different app is ambiguous. The union must be non-empty, and every check must be in the trusted map with the GitHub Actions app (id 15368) as producer: `frontend-ci` → `.github/workflows/frontend-ci.yml` for target `master` or `dev`, `main-ci` → `.github/workflows/main-ci.yml` for target `main` (`dev`/`main` stay until the rollback window of chipin-frontend#497 ends). Each check must come from that workflow's run linked to this PR. Ruleset rules of type `workflows` or `code_scanning` also gate merges but are not verified here, so their presence fails closed; other rule types are ignored.
+Required checks are the union of classic branch protection (`GET /branches/{branch}`) and active rulesets (`GET /rules/branches/{branch}`, rules of type `required_status_checks`); a ruleset-only branch reports no checks on the branch endpoint, so both are read. Identical context/app pairs from several sources count once; the same context with a different app is ambiguous. The union must be non-empty, and every check must be in the trusted map of the repository with the GitHub Actions app (id 15368) as producer: `frontend-ci` → `.github/workflows/frontend-ci.yml` for target `master` or `dev`, `main-ci` → `.github/workflows/main-ci.yml` for target `main` (`dev`/`main` stay until the rollback window of chipin-frontend#497 ends). Each check must come from that workflow's run linked to this PR. Only the frontend has a trusted map. A repository without reviewers needs none; a reviewer configured for a repository without a map is not requested, and the run is blocked with `REVIEW_CI: no trusted CI workflows for …`. Ruleset rules of type `workflows` or `code_scanning` also gate merges but are not verified here, so their presence fails closed; other rule types are ignored.
 
 Missing/pending/failing/stale results, a changed required-check policy, an unexpected workflow or unreadable run fail closed. `frontend-ci=success` does not authorize release review while required `main-ci` fails or is pending. Existing reviewer requests remain untouched. This does not approve review or invoke paid review bots.
 
-Taxonomy: additive pr:implementation / pr:release category label, no duplication of Issue Priority/Severity/Type/Milestone/Project Status. Frontend is implicit in FE-only rollout. Missing category labels are created deterministically. Read-back required.
+Taxonomy: additive pr:implementation / pr:release category label, no duplication of Issue Priority/Severity/Type/Milestone/Project Status. The labels do not name the repository. Missing category labels are created deterministically. Read-back required.
 
 Project #5 holds Issues only (.github#157, owner decision 2026-10-29): a PR is never added as a Project item. The PR is visible in its Issue's Development section. The reconciler makes no Project GraphQL call; its receipt reports `project: {status: "issues-only", number: 5}`. The former org Project writer (`pr-project-writer.mjs` and the scheduled `pr-metadata-project-reconcile.yml`) is removed, and conformance reports any PR card as `PROJECT_HAS_PULL_REQUESTS` drift. The Issue remains authoritative for completed/open; no Issue state write anywhere in this reconciler, and existing Issue Project memberships are not modified. The Project #5 built-in workflows are listed in [docs/workflow/README.md](../docs/workflow/README.md#project-5-built-in-workflows).
 
 ## Deployment and blocker policy
 
-Trusted FE pull_request metadata events only: opened, edited, reopened, synchronize, ready_for_review; manual workflow_dispatch retry. No PR-head code checkout. Shared composite action pinned to exact commit. Serialized per PR. FE uses its local GITHUB_TOKEN (PR/Issue metadata) and CHIPIN_DEV_READ_TOKEN (read-only canonical admission). No org Project credential is ever copied into FE. Review requests are deferred until current-SHA CI; do not pay for bot review on metadata events. New FE implementation/release PRs require a live admission/native-link receipt. Human-only merges remain unchanged, and independent code review does not impersonate native GitHub approval.
+Trusted pull_request metadata events only: opened, edited, reopened, synchronize, ready_for_review; manual workflow_dispatch retry. No PR-head code checkout. Shared composite action pinned to exact commit. Serialized per PR. The caller passes its local GITHUB_TOKEN (PR/Issue metadata) and CHIPIN_DEV_READ_TOKEN (read-only canonical admission). No org Project credential is ever copied into the calling repository. Review requests are deferred until current-SHA CI; do not pay for bot review on metadata events. New implementation/release PRs require a live admission/native-link receipt. Human-only merges remain unchanged, and independent code review does not impersonate native GitHub approval.
 
 ## QA steps for UI-affecting PRs — #268
 
-The frontend release QA Issue takes its steps from the merged PRs' bodies ([chipin-frontend release QA](https://github.com/ChipIn-one/chipin-frontend/blob/master/docs/engineering/release-qa.md), chipin-frontend#635). So an implementation PR whose changed files (the old name of a renamed file counts too) match `qaPolicy` in `pr-metadata.config.json` must carry at least one QA step, otherwise the run reports the blocker `QA: PR changes UI-affecting paths (…) but its body has no QA steps; …` and fails like a missing body heading.
+Only for a repository with a `qaPolicy`: today the frontend. The frontend release QA Issue takes its steps from the merged PRs' bodies ([chipin-frontend release QA](https://github.com/ChipIn-one/chipin-frontend/blob/master/docs/engineering/release-qa.md), chipin-frontend#635). So an implementation PR whose changed files (the old name of a renamed file counts too) match `qaPolicy` in `pr-metadata.config.json` must carry at least one QA step, otherwise the run reports the blocker `QA: PR changes UI-affecting paths (…) but its body has no QA steps; …` and fails like a missing body heading.
 
 - **UI-affecting:** a path in `files`, or under `prefixes` and not under `excludePrefixes`; a `*.test.*` file under `testFilePrefixes` does not count. The policy says what chipin-frontend `scripts/release-qa/ui-paths.mjs` decides: the sources, static files and Worker of `apps/app`, `packages/i18n-content` and `packages/tokens`, without test files and `apps/app/src/test/`, and the entry HTML, Worker, Vite and PWA configs and build scripts of `apps/app`. The frontend file is the source. Whoever changes it changes `qaPolicy` first, in a release of this repository, and then raises the `ChipIn-one/.github` pins (all of them are one commit) in the frontend pull request that changes the file. The frontend CI step `Check the pinned QA policy` (`scripts/check-qa-policy.mjs` there, added with the first pin that has this list) fails while the pinned config and the file differ; the tests here do not compare the two. Build-affecting-only changes (`package.json`, lockfile, `tsconfig*.json`) are covered by the release SMOKE-SHORT and need no QA step.
 - **A QA step** is a `- [ ] QA: <step> => <expected>` line anywhere, or a real list item (`-`, `*`, `+` or numbered) of a `## QA` section. A label in parentheses (`## QA (owner)`, `## QA (tester)`) is allowed and means nothing: the tester is whoever the frontend release QA run assigns (`qa_login`), not something the PR body chooses. Nested items and indented continuation lines join their parent step. Items inside code blocks or HTML comments, empty checkboxes, thematic breaks and `None`/`n/a`/`No QA needed` items (alone or followed by a reason, also as `- [ ] QA: n/a`) do not count, so there is no opt-out: a UI-affecting PR states how to check it. `qaSteps` uses the same per-PR parse as chipin-frontend `prQaSteps` (release-wide size limits aside), so a body passes exactly when the release QA Issue would list a step from it. The `QA_PARITY` table in `pr-metadata.test.mjs` records the cases both parsers must agree on; the frontend has no mirror of it, so change both parsers together.
@@ -42,14 +58,14 @@ The frontend release QA Issue takes its steps from the merged PRs' bodies ([chip
 
 ## Knowledge base line — #390
 
-Every implementation PR states its [knowledge-base decision](../docs/workflow/roles/core.md#knowledge-base-sync) in exactly one body line, in one of two forms:
+Every implementation PR, unless the policy of its repository says `knowledgeBaseLine: false`, states its [knowledge-base decision](../docs/workflow/roles/core.md#knowledge-base-sync) in exactly one body line, in one of two forms:
 
 - `Knowledge base: ChipIn-one/chipin-knowledge-base#<n>`
 - `Knowledge base: not needed — <reason>` (a plain `-` instead of `—` is fine)
 
 The line stands alone (no list marker, bold or text after the number) and is case-sensitive. The reason must say something: an empty one, `<reason>`, `none`, `n/a`, `TBD` and similar do not count. Lines inside code blocks or HTML comments are ignored, as for QA steps. A missing, repeated or malformed line is a `BODY:` blocker that names both forms; edit the PR body to fix it. Only the form is checked: whether the linked item exists and whether `not needed` is right stays with the reviewer.
 
-Release PRs and Dependabot PRs are not asked for the line. The check lives in this FE-only reconciler, so no other repository is affected, and the frontend gets it when it raises its action pin.
+Release PRs and Dependabot PRs are not asked for the line. A repository gets a change of this check, or of its switch, when it raises its action pin.
 
 ## Dependabot skip — #138
 
@@ -73,7 +89,7 @@ What the missing link does not cover: the completion engine reads only native De
 
 ## Admission dependency — org #53
 
-This #381 reconciler is not a replacement for canonical issue intake. The shared `automation/issue-intake.mjs` and its versioned fresh `INTAKE_COMPLETE` read-back remain sole admission authority. Org #53 is deployed in the shared org, FE dev and FE main. Each current task publication/handoff and release acceptance must fail closed without a fresh read-only gate; an Issue URL or a queued connector bridge event is not a valid receipt. The existing #381 Issue is a scoped pre-#53 bootstrap; do not bulk-fix historic tasks or silently manufacture receipts. The PR metadata adapter never writes Issue Type/Priority/Severity/Status.
+This reconciler is not a replacement for canonical issue intake. The shared `automation/issue-intake.mjs` and its versioned fresh `INTAKE_COMPLETE` read-back remain sole admission authority. Org #53 is deployed in the shared org, FE dev and FE main. Each current task publication/handoff and release acceptance must fail closed without a fresh read-only gate; an Issue URL or a queued connector bridge event is not a valid receipt. The existing #381 Issue is a scoped pre-#53 bootstrap; do not bulk-fix historic tasks or silently manufacture receipts. The PR metadata adapter never writes Issue Type/Priority/Severity/Status.
 
 ## Audit reproduction
 
