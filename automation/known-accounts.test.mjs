@@ -19,7 +19,7 @@ test('REST and GraphQL shapes of one account give one login', () => {
   }
 });
 
-test('other, look-alike, deleted and kindless accounts are not known', () => {
+test('other, deleted and kindless accounts are not known', () => {
   for (const account of [
     { login: 'external-user', type: 'User' }, { login: 'external-user', __typename: 'User' },
     { login: 'github-actions', type: 'User' }, { login: 'github-actions', __typename: 'User' },

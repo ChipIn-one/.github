@@ -28,6 +28,7 @@ repositories:
   - repository: ChipIn-one/chipin-frontend
     kind: code                 # code | docs | meta
     visibility: public
+    # `owner` is also a known account: the org automation acts on its Issues (automation/known-accounts.mjs)
     owner: syllik              # required native assignee; null is allowed for docs (chosen at intake)
     branches: { default: master, integration: master }   # canonical master, no promotion branch (chipin-frontend#497)
     deploymentProfile: production      # none | staging | production

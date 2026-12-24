@@ -25,7 +25,7 @@ const QUEUE_COMMENT_AUTHOR = ACTIONS_BOT;
 export const MAX_PENDING_RETRIES = 6;
 // Narrower than the known accounts (known-accounts.mjs): only these may request an intake.
 export const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
-// The author of the control Issue as the API returns it; `actor` in a marker is information only.
+// The author of the control Issue as the API returns it.
 const isTrustedControlIssue = (issue) => TRUSTED_ACTORS.has(accountLogin(issue?.user));
 const ALLOWED_REQUEST_KEYS = new Set([
   'target',

@@ -456,14 +456,14 @@ test('a request still pending after MAX_PENDING_RETRIES results is reported BLOC
 const TARGET = 'ChipIn-one/chipin-frontend#466';
 const QUEUED = { schemaVersion: 1, requestIssue: 140, actor: 'syllik', triggerActor: 'syllik', target: TARGET, issueType: 'Task', priority: 'P2', severity: 'none' };
 const QUEUE_COMMENTS = [{ id: 10, user: BOT_USER, body: renderQueueComment(QUEUED) }];
-// another person, look-alikes, another app, an account without a kind, a deleted account
+// other people, another app, an account without a kind, a deleted account
 const OTHER_AUTHORS = [
   { login: 'external-user', type: 'User' }, { login: 'olegbal', type: 'User' }, { login: 'github-actions', type: 'User' },
   { login: 'github-actions[bot]', type: 'User' }, { login: 'github-actions', __typename: 'User' }, { login: 'other-app[bot]', type: 'Bot' },
   { login: 'syllik' }, null, undefined,
 ];
 
-test('a queued request counts only on a control Issue of a trusted requester, whatever the marker says', () => {
+test('a queued request counts only on a control Issue of a trusted requester', () => {
   for (const user of [OWNER_USER, BOT_USER, { login: 'github-actions', __typename: 'Bot' }]) {
     assert.equal(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS).length, 1);
   }
@@ -500,7 +500,16 @@ test('bridge job runs only for a request title, a known author and a known sende
   assert.match(text, /^  drain:\n    needs: validate\n    if: needs\.validate\.result == 'success'$/m);
 });
 
-test('a rendered receipt is never read back as a queue or result marker', () => {
+test('applied items and the pending detail are quoted on one line', () => {
+  const text = '-->\n## Heading\n@olegbal `c`';
+  const receipt = { status: 'pending', request: QUEUED, blockers: [], pending: { code: text, detail: text }, intake: { applied: [text] } };
+  const comment = renderReceiptComment(receipt);
+  assert.match(comment, /^- Applied: `[^`\n]+`$/m);
+  assert.match(comment, /^- Pending: `[^`\n]+` — `[^`\n]+`$/m);
+  assert.doesNotMatch(comment, /-->|^## Heading/m);
+});
+
+test('a rendered receipt carries only its own marker', () => {
   const texts = [
     renderQueueComment(QUEUED),
     '<!-- chipin-issue-intake-result:v1 ' + JSON.stringify({ queueCommentId: 10, status: 'complete' }) + ' -->',

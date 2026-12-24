@@ -58,14 +58,14 @@ Flags are repeatable: `--blocked-by`, `--blocks`, `--relates-to`, `--parent`. `i
 Mirror lines written after an Issue's PR merged do not block its completion: the completion scope rule compares only `## Problem`, `## Outcome` and `## Acceptance`, so no edit of `## Dependencies` is a scope change ([#350](https://github.com/ChipIn-one/.github/issues/350), [completion.md](completion.md#scope-contract)). Only for a body whose contract headings are missing, repeated or out of order the older rule applies: a revision that differs only in well-formed declaration lines of `## Dependencies` is ignored ([#223](https://github.com/ChipIn-one/.github/issues/223)), while a mirror that has to create the `## Dependencies` section, or a human edit that also changes other text, counts as a scope change. Like the parser, the completion rule takes a `## Dependencies` heading inside a code fence as the section heading (the section locator does not track fences before the heading); only lines inside fences *within* the section are skipped.
 
 Validations per Issue (any failure → status `BLOCKED`, **no** edge of that Issue is written): malformed, duplicate or multi-target declaration, several `Parent:` lines, several `## Dependencies` sections,
-self-reference, target outside the registry (or `relationships: off`), target missing or not visible, closed target for `blocked by`/`blocks`, dependency cycle (including a reversal of an existing edge and
+self-reference, target outside the registry (or `relationships: off`), target missing or not visible, target of an author who is not a known account (a native edge added by hand is kept and mirrored), closed target for `blocked by`/`blocks`, dependency cycle (including a reversal of an existing edge and
 two contradictory declarations of the same Issue), a second parent (never re-parented), more than 50 native edges of one kind (cannot be verified). Every write is read back; a missing edge after the
 write is `READBACK_MISMATCH` (status `FAILED`).
 
 ### Receipt
 
 `--output` (the workflow uploads it as `relationships-receipt-<run>`) is JSON with `contract: chipin-relationships/v1`, `mode` (`plan`/`apply`), `generatedAt`, `standardVersion`, `repositories`,
-`summary` (`examined`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
+`summary` (`examined`, `skipped`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
 `issue`, `status` (`CLEAN`, `PLANNED`, `APPLIED`, `BLOCKED`, `FAILED`, `UNREADABLE`), `declared`, `add` (edge keys such as `blocked_by|<blocked>|<blocker>`), `added`, `textLines`, `textAppended`, `textSkipped`, `blockers`.
 `outcome` is `OK`, `ATTENTION` (only declaration-level `BLOCKED`) or `FAILED` (operational failure: unreadable repository, write or read-back failure). The process exits non-zero only for `FAILED`, so an
 Issue with a bad declaration does not turn every 30-minute run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same

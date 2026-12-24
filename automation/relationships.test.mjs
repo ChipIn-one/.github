@@ -694,7 +694,7 @@ test('stripDeclarationLines drops exactly the well-formed declarations of ## Dep
 });
 
 // --- Issue authors ---------------------------------------------------------------------------------
-// Every author the reconciler skips: another person, a person or another app with a similar name, a deleted account.
+// Every author the reconciler skips: another person, another app, a deleted account.
 const UNKNOWN_AUTHORS = [
   { __typename: 'User', login: 'external-user' }, { __typename: 'User', login: 'github-actions' },
   { __typename: 'Bot', login: 'syllik' }, { __typename: 'Bot', login: 'other-app' }, null,
