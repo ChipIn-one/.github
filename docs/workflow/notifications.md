@@ -10,6 +10,7 @@ Owner decision, 2026-11-14:
 - A standalone service is reconsidered only when one of two things happens:
   1. an event source outside GitHub cannot be wrapped in a workflow;
   2. Slack needs state: deduplication, digests or routing.
+- The daily summary in `#day-summary` ([#439](https://github.com/ChipIn-one/.github/issues/439)) is not such a digest: every run reads the current GitHub state and posts one new message, and nothing is kept between runs, so it is no reason for a service.
 - End-user notifications (push, email, Telegram) are out of scope. They are tracked in [chipin-frontend#222](https://github.com/ChipIn-one/chipin-frontend/issues/222).
 
 The repository `chipin-notifications` held the design of a standalone service that was never built. It is archived.
@@ -34,10 +35,11 @@ Owner decision, 2026-11-25: releases and CI never share a channel.
 | `#ci` | red CI and failed deploys from every repository | `SLACK_WEBHOOK_CI` |
 | `#fe-releases` | frontend release QA (handoff and results) and production release announcements | `SLACK_WEBHOOK_FE_RELEASES` |
 | `#be-releases` | reserved for backend release announcements; nothing posts there yet | none yet |
+| `#day-summary` | once a day, the open work of every active repository | `SLACK_WEBHOOK_TODAY` (only in `.github`; it holds the `#day-summary` webhook) |
 | `#ci-releases` | the GitHub Slack app feed; no workflow writes there | none |
 | `#backend-health` | the external health check of the staging and production API: down and recovered | none in GitHub; see [Outside GitHub Actions](#outside-github-actions) |
 
-A secret name always means the same channel in every repository. A new kind of message that fits neither `#ci` nor a release channel gets a new channel, a new webhook and a new secret name.
+A secret name always means the same channel in every repository. A new kind of message that fits none of these channels gets a new channel, a new webhook and a new secret name.
 
 ## Events
 
@@ -49,8 +51,9 @@ A secret name always means the same channel in every repository. A new kind of m
 | `chipin-frontend` | `release-qa-result.yml` | a QA result is posted or withdrawn on the QA Issue | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-frontend` | `release-followup.yml`, job `notify` | production release or rollback announcement ([chipin-frontend#484](https://github.com/ChipIn-one/chipin-frontend/issues/484)) | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-backend` | `notify-deploy-failure.yml` ([chipin-backend#312](https://github.com/ChipIn-one/chipin-backend/issues/312)) | `Deploy Staging`, `Redeploy Staging` or `Deploy Production` fails or times out | `#ci` | `SLACK_WEBHOOK_CI` |
+| `.github` | `daily-summary.yml` ([#439](https://github.com/ChipIn-one/.github/issues/439)) | every day at about 10:07 (+07): per repository the open P0 to P2 Issues, work in progress, open pull requests, Issues awaiting release and the number of pull requests merged in 24 hours. If any repository cannot be read, or Slack refuses the message, the run fails and `#ci` gets it; this needs `SLACK_WEBHOOK_CI` in `.github`, which is not set yet ([#397](https://github.com/ChipIn-one/.github/issues/397)). A manual run only builds the message unless its input `post` is on | `#day-summary` | `SLACK_WEBHOOK_TODAY` |
 
-There is no feed of successes. Only failures, QA handoffs and results, and production releases post.
+There is no feed of successes. Only failures, QA handoffs and results, production releases and the daily summary post.
 
 ### Outside GitHub Actions
 
@@ -62,9 +65,9 @@ One source is not a workflow: the external health check of the backend, owned by
 ## Secrets
 
 - Each repository stores its own webhook secret.
-- `SLACK_WEBHOOK_CI` holds the `#ci` webhook and `SLACK_WEBHOOK_FE_RELEASES` the `#fe-releases` webhook. The same URL is stored in every repository that posts to that channel, always under the same secret name.
+- `SLACK_WEBHOOK_CI` holds the `#ci` webhook, `SLACK_WEBHOOK_FE_RELEASES` the `#fe-releases` webhook and `SLACK_WEBHOOK_TODAY` the `#day-summary` webhook. The same URL is stored in every repository that posts to that channel, always under the same secret name.
 - A webhook URL posts to exactly one channel, so pointing a secret at another channel means storing that channel's webhook URL; the workflows do not change.
-- A missing secret means the step is skipped. It is never a failure. In `.github`, `master-failures.yml` then ends with a warning on the run.
+- A missing secret means the step is skipped. It is never a failure. In `.github`, `master-failures.yml` and `daily-summary.yml` then end with a warning on the run.
 - The URL must come from `secrets.*`, never `vars.*`: variables are not secret and are not masked in logs.
 - The URL is never printed, echoed or written to a summary.
 
@@ -77,6 +80,8 @@ One source is not a workflow: the external health check of the backend, owned by
 5. Pass multi-line text through `$GITHUB_OUTPUT` with a random heredoc delimiter.
 6. Call the action pinned by full commit SHA with a version comment, with `continue-on-error: true`.
 7. Add a row to the events table.
+
+In a public repository the runner's log shows every input and env value of a step. A message about private repositories therefore never goes through an output or the action: `daily-summary.yml` writes it to a file in `$RUNNER_TEMP` and posts it with `automation/slack-notify-cli.mjs` of its own checkout.
 
 Minimal example:
 
@@ -110,6 +115,6 @@ The step that posts holds the webhook and nothing else: no write token in that s
 - Escape `&`, `<` and `>` before external text goes into a message. Mentions come from a fixed map of GitHub login to Slack user ID, never from message content.
 - The webhook URL lives only in `secrets.*`. It is never logged, put in a summary, an artifact or a message.
 - The webhook never shares a step with write tokens, and never shares a job with pull request code or install scripts (`npm install`, build steps).
-- A notification never gates anything. It is not a required check, its step uses `continue-on-error: true`, and a Slack outage cannot block CI, QA or a release.
+- A notification never gates anything. It is not a required check, its step uses `continue-on-error: true`, and a Slack outage cannot block CI, QA or a release. The one step without it is the post of `daily-summary.yml`: that workflow does nothing else, so a failed post fails only its own run.
 - A message is a hint, not evidence. A release announcement is sent only from a verified production deployment, and a QA result is bound to one full commit SHA. A message never grants QA, merge or release authority.
 - Pin the action by full commit SHA. Dependabot raises the pin in repositories that enable its `github-actions` ecosystem.

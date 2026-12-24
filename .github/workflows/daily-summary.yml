@@ -1,0 +1,77 @@
+name: Daily summary
+
+# Posts the open work of every active repository to the Slack channel #day-summary once a day (docs/workflow/notifications.md, #439).
+#
+# This repository is public, and so are its logs, while the message lists Issues of private repositories. The runner prints
+# the `with:` and `env:` values of a step, so the message is never an input, an output or an env value of a step: the build
+# step writes it as JSON to a file outside the workspace, and the post step reads `text` and `blocks` from that file inside
+# its shell and sets them only for the notifier process. The errors of jq are hidden, because they can quote the file. This
+# is why the post step runs the notifier of this checkout and not slack-notify-action.
+#
+# A repository that cannot be read fails the build, so nothing is posted; a failed post fails the run as well. Both reach
+# #ci through master-failures.yml once SLACK_WEBHOOK_CI is set in this repository (#397). A missing webhook is only a warning.
+on:
+  schedule:
+    - cron: '7 3 * * *'   # 10:07 in +07; GitHub delays runs at the full hour the most
+  workflow_dispatch:
+    inputs:
+      post:
+        description: "Post to #day-summary (false = build the message only)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chipin-daily-summary
+  cancel-in-progress: false
+  queue: max   # a waiting dispatch carries its own input
+
+jobs:
+  summary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout trusted org workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.21.0
+          package-manager-cache: false
+      - name: Build the message
+        timeout-minutes: 6   # both step timeouts together stay below the job: a hang is a failure, not `cancelled` (#397)
+        env:
+          GITHUB_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          node automation/daily-summary.mjs --output "$RUNNER_TEMP/daily-summary.json"
+      - name: Post to Slack
+        if: github.event_name == 'schedule' || inputs.post == true
+        timeout-minutes: 2
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_TODAY }}
+        run: |
+          set -euo pipefail
+          message="$RUNNER_TEMP/daily-summary.json"
+          if ! text="$(jq -er '.text | strings' "$message" 2>/dev/null)" ||
+             ! blocks="$(jq -ec '.blocks | arrays | select(length > 0)' "$message" 2>/dev/null)"; then
+            echo "::error title=Daily summary not posted::The message file cannot be read."
+            exit 1
+          fi
+          # The notifier always exits 0 and writes result=sent|skipped|failed to its output file.
+          output="$RUNNER_TEMP/daily-summary-result.txt"
+          : > "$output"
+          SLACK_TEXT="$text" SLACK_BLOCKS="$blocks" GITHUB_OUTPUT="$output" node automation/slack-notify-cli.mjs
+          case "$(cat "$output")" in
+            result=sent) ;;
+            result=skipped)
+              echo "::warning title=Daily summary not posted::The secret SLACK_WEBHOOK_TODAY is not set in this repository, so no Slack message was sent (docs/workflow/notifications.md)." ;;
+            *)
+              echo "::error title=Daily summary not posted::Slack did not accept the message."
+              exit 1 ;;
+          esac
