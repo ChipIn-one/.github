@@ -131,7 +131,7 @@ export function qaGap(files, body, qa) {
   return "QA: PR changes UI-affecting paths (" + shown + ") but its body has no QA steps; add a ## QA"
     + " section with checklist steps a tester can follow (or - [ ] QA: <step> => <expected> lines)";
 }
-// Renamed files count under both names: moving a file out of src/ still changes the shipped UI.
+// Renamed files count under both names: moving a file out of apps/app/src/ still changes the shipped UI.
 export async function prQaBlocker(client, pullUrl, body, qa) {
   const changed = await client.listAll(pullUrl + "/files");
   if (!Array.isArray(changed) || changed.length === 0 || changed.length >= 3000)

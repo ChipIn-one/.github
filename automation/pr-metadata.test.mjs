@@ -376,16 +376,26 @@ test("#214 unknown or prototype-named target branches are rejected",async()=>{
 import {isUiAffectingPath,hasQaSteps,qaSteps,qaGap,prQaBlocker} from "./pr-metadata.mjs";
 const shippedConfig=JSON.parse(await (await import("node:fs/promises")).readFile(new URL("./pr-metadata.config.json",import.meta.url),"utf8"));
 const qa=shippedConfig.qaPolicy;
-test("the shipped QA policy mirrors chipin-frontend scripts/release-qa/ui-paths.mjs",()=>{
-  assert.deepEqual(qa,{prefixes:["src/","public/"],files:["index.html","app.html","vercel.json","vite.config.ts",
-    "pwa-assets.config.ts","scripts/prerender-before-workbox.mjs","scripts/prerender-public.mjs",
-    "scripts/private-spa-navigation.ts"],excludePrefixes:["src/test/"],testFilePrefixes:["src/"]});
+// No copy of the path list here: chipin-frontend scripts/check-qa-policy.mjs compares the config of the commit it pins
+// with its scripts/release-qa/ui-paths.mjs. These tests cover what the shipped policy does.
+test("the shipped QA policy counts the frontend app, its shared packages and its build inputs",()=>{
+  for (const path of ["apps/app/src/App.tsx","apps/app/src/i18n/locales/en/common.json","apps/app/public/robots.txt",
+    "packages/i18n-content/common/en.json","packages/tokens/tokens.css","apps/app/cloudflare/worker.ts",
+    "apps/app/index.html","apps/app/wrangler.jsonc","apps/app/vite.config.ts","apps/app/scripts/private-spa-navigation.ts"])
+    assert.equal(isUiAffectingPath(path,qa),true,path);
+  for (const path of ["apps/app/src/test/setup.ts","docs/help.md",".github/workflows/frontend-ci.yml","package.json",
+    "apps/app/package.json","apps/site/src/pages/index.astro","scripts/release-qa/core.mjs","apps/app/srcx/a.ts","",null])
+    assert.equal(isUiAffectingPath(path,qa),false,String(path));
 });
-test("UI-affecting paths follow the frontend release QA list",()=>{
-  for (const path of ["src/App.tsx","src/i18n/locales/en/common.json","public/robots.txt","index.html","vercel.json",
-    "scripts/private-spa-navigation.ts","public/x.test.js"]) assert.equal(isUiAffectingPath(path,qa),true,path);
-  for (const path of ["src/App.test.tsx","src/test/setup.ts","docs/help.md",".github/workflows/frontend-ci.yml",
-    "package.json","scripts/release-qa/core.mjs","srcx/a.ts","",null]) assert.equal(isUiAffectingPath(path,qa),false,String(path));
+test("a test file does not count under any prefix of the shipped QA policy",()=>{
+  for (const prefix of qa.prefixes) {
+    assert.equal(isUiAffectingPath(prefix+"x.ts",qa),true,prefix);
+    assert.equal(isUiAffectingPath(prefix+"x.test.ts",qa),false,prefix);
+  }
+});
+test("the paths from before the move to apps/app no longer count",()=>{
+  for (const path of ["src/App.tsx","public/robots.txt","index.html","app.html","vercel.json","vite.config.ts",
+    "pwa-assets.config.ts","scripts/private-spa-navigation.ts"]) assert.equal(isUiAffectingPath(path,qa),false,path);
 });
 test("QA steps are a QA: line or a real item of a ## QA section, never a placeholder",()=>{
   assert.equal(hasQaSteps("## Summary\nx\n- [ ] QA: Open settings => Settings appear"),true);
@@ -415,22 +425,23 @@ test("QA step parsing agrees with the frontend release QA parser",()=>{
   }
 });
 test("only a UI-affecting PR without QA steps gets a QA blocker",()=>{
-  assert.equal(qaGap(["docs/help.md",".github/workflows/x.yml","src/App.test.tsx"],"",qa),null);
-  assert.equal(qaGap(["src/App.tsx"],"## QA (owner)\n- [ ] Open the app: it loads",qa),null);
-  const gap=qaGap(["src/a.ts","src/b.ts","public/c.svg","index.html","docs/d.md"],"## Summary\nx",qa);
-  assert.match(gap,/^QA: PR changes UI-affecting paths \(src\/a\.ts, src\/b\.ts, public\/c\.svg, \+1 more\) but its body has no QA steps; add a ## QA section with checklist steps a tester can follow/u);
+  assert.equal(qaGap(["docs/help.md",".github/workflows/x.yml","apps/app/src/App.test.tsx"],"",qa),null);
+  assert.match(qaGap(["apps/app/src/App.tsx"],"## Summary\nx",qa),/^QA: .*apps\/app\/src\/App\.tsx/u);
+  assert.equal(qaGap(["apps/app/src/App.tsx"],"## Summary\nx\n## QA (owner)\n- [ ] Open the app: it loads",qa),null);
+  const gap=qaGap(["apps/app/src/a.ts","apps/app/src/b.ts","apps/app/public/c.svg","apps/app/index.html","docs/d.md"],"## Summary\nx",qa);
+  assert.match(gap,/^QA: PR changes UI-affecting paths \(apps\/app\/src\/a\.ts, apps\/app\/src\/b\.ts, apps\/app\/public\/c\.svg, \+1 more\) but its body has no QA steps; add a ## QA section with checklist steps a tester can follow/u);
   assert.doesNotMatch(gap,/owner/u);
 });
 test("the QA blocker reads every changed file, including the old name of a renamed file, and fails closed",async()=>{
   const client=files=>({calls:[],async listAll(path){this.calls.push(path);return files;}});
-  const renamed=client([{filename:"legacy/App.tsx",previous_filename:"src/App.tsx"}]);
-  assert.match(await prQaBlocker(renamed,"/repos/"+repo+"/pulls/7","",qa),/src\/App\.tsx/u);
+  const renamed=client([{filename:"legacy/App.tsx",previous_filename:"apps/app/src/App.tsx"}]);
+  assert.match(await prQaBlocker(renamed,"/repos/"+repo+"/pulls/7","",qa),/apps\/app\/src\/App\.tsx/u);
   assert.deepEqual(renamed.calls,["/repos/"+repo+"/pulls/7/files"]);
   assert.equal(await prQaBlocker(client([{filename:"docs/a.md"}]),"/p","",qa),null);
   await assert.rejects(prQaBlocker(client([]),"/p","",qa),/QA: PR changed files are unreadable/u);
   await assert.rejects(prQaBlocker(client(null),"/p","",qa),/unreadable/u);
   await assert.rejects(prQaBlocker(client(Array.from({length:3000},()=>({filename:"docs/a.md"}))),"/p","",qa),/unreadable/u);
-  assert.match(await prQaBlocker(client([{filename:"src/a.ts",previous_filename:null},{filename:"docs/b.md"}]),"/p","",qa),/src\/a\.ts/u);
+  assert.match(await prQaBlocker(client([{filename:"apps/app/src/a.ts",previous_filename:null},{filename:"docs/b.md"}]),"/p","",qa),/apps\/app\/src\/a\.ts/u);
 });
 test("an invalid QA policy fails closed before any read",async()=>{
   const policy={repository:repo,project:5,ownerPolicy:{allowIssueOwner:true,allowAuthorFallback:false},
