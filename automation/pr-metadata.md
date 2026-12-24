@@ -4,7 +4,9 @@ One shared check for every repository whose [`workflow-registry.yaml`](../workfl
 
 ## Repositories and policy — #248
 
-The action input `repository` names the repository of the PR. Its default is the calling repository, so a caller normally leaves it out. One run reads and writes only that repository; a PR, Task identity or native link of another one is refused (`SCOPE:`, `IDENTITY:`, `NATIVE_IDENTITY:`).
+The action input `repository` names the repository of the PR. Its default is the calling repository, so a caller leaves it out: a name that differs from `GITHUB_REPOSITORY`, or a missing `GITHUB_REPOSITORY`, is a `CONFIG:` error. One run reads and writes PRs, their Issues and labels only in that repository. A fork PR (`SCOPE:`), a Task identity (`IDENTITY:`) or a native link (`NATIVE_IDENTITY:`) of another repository is refused. The read-only admission client also reads the organization's Issue schema, Project #5 and the Issues that block the task, which may be in other repositories.
+
+Every repository except the frontend must pin the release that contains this change (the first one after `v1.24.2`) or a later one. An older action has no `repository` input and always reads `chipin-frontend`.
 
 From the registry record: the PR routes (`branches`), the owner (`owner`, used as implementation and release owner) and the Project number. From `pr-metadata.config.json`: the policy below. The frontend's policy is the top level of the file, because the frontend CI reads the top-level `qaPolicy`; every other repository has an entry under `repositories`.
 
@@ -16,7 +18,7 @@ From the registry record: the PR routes (`branches`), the owner (`owner`, used a
 | `qaPolicy` | optional; the paths that need [QA steps](#qa-steps-for-ui-affecting-prs--268) | absent, so no QA check |
 | `knowledgeBaseLine` | optional; only `false` turns the [Knowledge base line](#knowledge-base-line--390) off | `true` |
 
-These end the run with a `CONFIG:` error before any GitHub request: a missing or malformed repository name, a repository outside the registry, `prMetadata` other than `required`, no policy, an unknown field or a wrong type. To add a repository, set `prMetadata: required` in its record and add its policy in the same PR; a test fails when one of the two is missing. The body headings, labels, retries and all other rules on this page are the same for every repository.
+These end the run with a `CONFIG:` error before any GitHub request: a missing or malformed repository name, a repository other than the calling one, a repository outside the registry, `prMetadata` other than `required`, no policy, an unknown field or a wrong type. To add a repository, set `prMetadata: required` in its record and add its policy in the same PR; a test fails when one of the two is missing. The body headings, labels, retries and all other rules on this page are the same for every repository.
 
 ## Contract
 
@@ -46,7 +48,11 @@ Project #5 holds Issues only (.github#157, owner decision 2026-10-29): a PR is n
 
 ## Deployment and blocker policy
 
-Trusted pull_request metadata events only: opened, edited, reopened, synchronize, ready_for_review; manual workflow_dispatch retry. No PR-head code checkout. Shared composite action pinned to exact commit. Serialized per PR. The caller passes its local GITHUB_TOKEN (PR/Issue metadata) and CHIPIN_DEV_READ_TOKEN (read-only canonical admission). No org Project credential is ever copied into the calling repository. Review requests are deferred until current-SHA CI; do not pay for bot review on metadata events. New implementation/release PRs require a live admission/native-link receipt. Human-only merges remain unchanged, and independent code review does not impersonate native GitHub approval.
+Trusted pull_request metadata events only: opened, edited, reopened, synchronize, ready_for_review; manual workflow_dispatch retry. No PR-head code checkout. Shared composite action pinned to exact commit. Serialized per PR. The caller passes its local GITHUB_TOKEN (PR/Issue metadata) and CHIPIN_DEV_READ_TOKEN (read-only canonical admission). No org Project credential is ever copied into the calling repository.
+
+Caller permissions: `contents: read`, `issues: write`, `pull-requests: write`, and the secret for `admission-token` (`CHIPIN_DEV_READ_TOKEN`). `checks: read` and `actions: read` are needed only once a reviewer is configured. The caller replaces the repository's `native-development-link.yml` and never runs beside it: both write the Development link, and two parallel writers race on the same Issue revision (chipin-frontend#760).
+
+Review requests are deferred until current-SHA CI; do not pay for bot review on metadata events. New implementation/release PRs require a live admission/native-link receipt. Human-only merges remain unchanged, and independent code review does not impersonate native GitHub approval.
 
 ## QA steps for UI-affecting PRs — #268
 

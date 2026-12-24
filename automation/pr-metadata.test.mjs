@@ -315,6 +315,12 @@ test("#214 master: failing frontend-ci or a non-frontend-ci workflow blocks",asy
   assert.equal((await requiredShaCIGreen(masterClient({path:".github/workflows/main-ci.yml"}),masterPR)).ok,false);
 });
 
+test("#248 a workflow run of another repository cannot authorize review",async()=>{
+  const client=masterClient(),request=client.request;
+  client.request=async url=>url.endsWith("/actions/runs/300")?{...await request(url),repository:{full_name:"ChipIn-one/chipin-backend"}}:request(url);
+  assert.deepEqual((await requiredShaCIGreen(client,masterPR)).blockers,["frontend-ci: stale, untrusted or wrong-PR workflow run"]);
+});
+
 test("#214 master: classic-protection shape is still read (same strictness)",async()=>{
   const result=await requiredShaCIGreen(masterClient({branch:classicBranch("master","frontend-ci"),rules:otherRules}),masterPR);
   assert.equal(result.ok,true);
@@ -1143,6 +1149,7 @@ test("#248 the whole reconcile works for chipin-backend: base develop, owner ole
   assert.equal(result.receipt.kind,"implementation");
   assert.equal(result.receipt.taskIdentity,BE+"#5");
   assert.deepEqual(result.receipt.developmentLink,{status:"linked",issue:BE+"#5"});
+  assert.deepEqual(result.receipt.project,{status:"issues-only",number:loadRegistry().project.number});
   assert.deepEqual(client.writes,["POST /repos/"+BE+"/issues/30/labels","POST /repos/"+BE+"/issues/30/assignees"]);
   assert.deepEqual((await client.request("/repos/"+BE+"/issues/30")).assignees,[{login:"olegbal"}]);
   assert.ok(listed.length>0 && !listed.some(path=>path.endsWith("/files")),listed.join(" "));
@@ -1183,6 +1190,7 @@ test("#248 a PR or identity of another repository is refused both ways, without 
   assert.equal(classifyPR(at(BE,"develop"),undefined,beContext),"implementation");
   assert.throws(()=>classifyPR(at(repo,"develop"),undefined,beContext),/^Error: SCOPE: same-repo backend PR only$/u);
   assert.throws(()=>classifyPR(at(BE,"master")),/^Error: SCOPE: same-repo frontend PR only$/u);
+  assert.throws(()=>classifyPR({...at(BE,"develop"),base:at(repo,"develop").base},undefined,beContext),/^Error: SCOPE:/u,"foreign base, own head");
   assert.throws(()=>classifyPR(at(BE,"master"),undefined,beContext),/^Error: ROUTE: only implementation→develop$/u);
   assert.equal(implementationIdentity("Task identity: "+BE+"#7",beContext).canonical,BE+"#7");
   assert.throws(()=>implementationIdentity("Task identity: "+repo+"#7",beContext),/^Error: IDENTITY: exactly one canonical backend Task identity line required$/u);
@@ -1345,5 +1353,30 @@ test("#248 the CLI fails with a CONFIG error for a missing or unsupported reposi
     const run=spawnSync(process.execPath,[script],{encoding:"utf8",env:{PATH:process.env.PATH,...(name===null?{}:{CHIPIN_PR_REPOSITORY:name})}});
     assert.equal(run.status,1,String(name));
     assert.ok(run.stderr.startsWith("PR METADATA BLOCKED: CONFIG: "+message),run.stderr);
+  }
+});
+// The real CLI with a fetch that logs each request to stderr and answers every one with the given PR.
+const cliScript=fileURLToPath(new URL("./pr-metadata.mjs",import.meta.url));
+function runCli(env,answer) {
+  const preload="globalThis.fetch=async url=>{console.error('REQUEST '+url);return new Response("+JSON.stringify(JSON.stringify(answer))+");};";
+  return spawnSync(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(preload),cliScript],{encoding:"utf8",
+    env:{PATH:process.env.PATH,CHIPIN_PR_NUMBER:"30",CHIPIN_PR_SHA:RUN_SHA,CHIPIN_PR_METADATA_TOKEN:"test",
+      CHIPIN_ADMISSION_READ_TOKEN:"test",GITHUB_EVENT_NAME:"pull_request",...env}});
+}
+test("#248 the CLI refuses a repository other than the calling one before any request",()=>{
+  const open={...dependencyPR({login:"human",ref:"feat/x",sha:NEW_SHA}),number:30};
+  const answers={closed:{...open,state:"closed",merged:true},dependabot:{...dependencyPR(),number:30},open};
+  const mismatch="PR METADATA BLOCKED: CONFIG: repository "+repo+" is not the calling repository ";
+  for (const [kind,answer] of Object.entries(answers)) {
+    for (const [caller,shown] of [[{GITHUB_REPOSITORY:BE},BE],[{GITHUB_REPOSITORY:""},"(GITHUB_REPOSITORY is missing)"],[{},"(GITHUB_REPOSITORY is missing)"]]) {
+      const run=runCli({CHIPIN_PR_REPOSITORY:repo,...caller},answer);
+      assert.equal(run.status,1,kind+": "+run.stdout+run.stderr);
+      assert.equal(run.stderr,mismatch+shown+"\n",kind);
+      assert.equal(run.stdout,"",kind);
+    }
+    // the same answer for the calling repository itself is read and ends green, so the refusals above are the check's
+    const own=runCli({CHIPIN_PR_REPOSITORY:repo,GITHUB_REPOSITORY:repo},answer);
+    assert.equal(own.status,0,kind+": "+own.stderr);
+    assert.match(own.stderr,/^REQUEST https:\/\/api\.github\.com\/repos\/ChipIn-one\/chipin-frontend\/pulls\/30\n/u);
   }
 });

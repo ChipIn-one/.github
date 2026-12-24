@@ -728,7 +728,11 @@ export function reportOutcome(result,{log=console.log,error=console.error}={}) {
 async function main(){
   const {readFile}=await import("node:fs/promises");
   const config=JSON.parse(await readFile(new URL("./pr-metadata.config.json",import.meta.url),"utf8"));
-  const policy=repositoryPolicy(config,process.env.CHIPIN_PR_REPOSITORY);
+  const repository=process.env.CHIPIN_PR_REPOSITORY,caller=process.env.GITHUB_REPOSITORY;
+  const policy=repositoryPolicy(config,repository);
+  // Another repository's PR of the same number could end green (closed, Dependabot, superseded) for this caller's PR.
+  if (repository!==caller)
+    throw new Error("CONFIG: repository "+repository+" is not the calling repository "+(caller||"(GITHUB_REPOSITORY is missing)"));
   const admissionConfig=JSON.parse(await readFile(new URL("./metadata-migration.config.json",import.meta.url),"utf8"));
   let hint=null;
   const fetchImpl=githubFetch({onRetryAfter:ms=>{hint=ms;}});

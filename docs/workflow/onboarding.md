@@ -8,6 +8,8 @@ existing caller workflows of `chipin-frontend` (on its canonical `master` since 
    `node automation/registry.mjs --validate` and `node --test automation/*.test.mjs`. Open the PR in `ChipIn-one/.github`; a patch or minor tag follows the merge.
    With `prMetadata: required` (the default for `kind: code`), add the policy of the repository under `repositories` in
    [`automation/pr-metadata.config.json`](../../automation/pr-metadata.config.json) in the same PR ([fields](../../automation/pr-metadata.md#repositories-and-policy--248)); a test fails without it.
+   The caller of `pr-metadata-action` in any repository except `chipin-frontend` must pin the release that contains [#248](https://github.com/ChipIn-one/.github/issues/248)
+   (the first one after `v1.24.2`) or a later one: an older action always reads `chipin-frontend`.
 2. **Callers.** Copy `templates/caller-pr-gate.yml` (and `caller-create-milestone.yml` when `milestones: enabled`) into the repository, set the integration branch
    from the registry and pin the tagged SHA with a version comment (`@<sha> # v1.x.y`). Admission, the Development link and PR metadata accept only the
    routes the record allows: an implementation PR into `branches.integration`, plus `integration -> promotion` release PRs when `branches.promotion` is set;
