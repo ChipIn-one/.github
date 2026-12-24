@@ -45,7 +45,7 @@ repositories:
     # give a verdict on PR heads only (no result or skipped on master), so nothing may wait for them on a master commit
     # (.github#390, .github#248)
     requiredChecks: [frontend-ci, design-approval, semgrep, zizmor-gitleaks, admission]
-    requireUpToDateBranch: true        # optional, default false: the ruleset requires a branch to be up to date before it merges (.github#400)
+    requireUpToDateBranch: false       # optional, default false: the ruleset requires a branch to be up to date before it merges (.github#400); off since 2026-12-25 (.github#437)
     # tag + GitHub Release by the frontend release.yml, before the production build
     release: { strategy: deploy-tag, trigger: production-deploy, tagPrefix: v, tagProtection: ruleset }   # v* tags cannot be moved or deleted
     capabilities:

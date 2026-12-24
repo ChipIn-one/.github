@@ -449,7 +449,7 @@ test('protection: unavailable is a note, stale registry is drift, checks must be
   assert.deepEqual(checkProtection(profile(META), meta, { state: 'unprotected' }), []);
   assert.deepEqual(checks(checkProtection(profile(META), { ...meta, requiredChecks: [] }, { state: 'unprotected' })), ['REQUIRED_CHECKS_MISSING']);
   assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: ['required_status_checks'], requiredChecks: ['evaluate-fixtures'], upToDate: true }, { state: 'unprotected' })), ['RULESET_NO_PULL_REQUEST']);
-  const fe = checkProtection(profile(FE), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'ok', requiredChecks: FE_CHECKS, upToDate: true });
+  const fe = checkProtection(profile(FE), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'ok', requiredChecks: FE_CHECKS, upToDate: false });
   assert.deepEqual(fe.map(f => [f.check, f.severity]), [['PROTECTION_MECHANISM', 'note']], 'classic protection satisfies the required check');
   assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'unprotected' }).filter(f => f.severity === 'drift')), ['REQUIRED_CHECKS_MISSING', 'BRANCH_UP_TO_DATE_MISMATCH']);
   assert.deepEqual(checkProtection(profile(META), { state: 'unreadable' }, { state: 'unreadable' }).map(f => f.check), ['PROTECTION_UNVERIFIABLE']);
@@ -462,11 +462,12 @@ test('protection: an unreadable mechanism turns missing required checks into a n
   assert.deepEqual(fe.map(f => [f.check, f.severity]), [['PROTECTION_UNVERIFIABLE', 'note']]);
   assert.match(fe[0].message, /classic branch protection/);
   assert.deepEqual(checkProtection(profile(FE), { state: 'unreadable' }, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['PROTECTION_UNVERIFIABLE']);
-  assert.deepEqual(checkProtection(profile(FE), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'BRANCH_UP_TO_DATE_MISMATCH', 'PROTECTION_MECHANISM'], 'both readable and still missing: real drift');
+  assert.deepEqual(checkProtection(profile(FE), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'PROTECTION_MECHANISM'], 'both readable and still missing: real drift');
+  assert.deepEqual(checkProtection(profile(META), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'BRANCH_UP_TO_DATE_MISMATCH', 'PROTECTION_MECHANISM'], 'the up-to-date rule is missing too');
 });
 
 test('protection: every required check of the frontend and KB rulesets must be enforced (.github#390, .github#399)', () => {
-  const live = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks'], requiredChecks: FE_CHECKS, upToDate: true };
+  const live = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks'], requiredChecks: FE_CHECKS, upToDate: false };
   assert.deepEqual(checkProtection(profile(FE), live, { state: 'unreadable' }), []);
   const fewer = checkProtection(profile(FE), { ...live, requiredChecks: ['frontend-ci', 'semgrep'] }, { state: 'unprotected' });
   assert.deepEqual(checks(fewer), ['REQUIRED_CHECKS_MISSING']);
@@ -483,7 +484,7 @@ test('protection: an enforced check that is not in the registry is drift; a priv
   assert.deepEqual(extra.map(f => [f.check, f.severity]), [['REQUIRED_CHECKS_UNREGISTERED', 'drift']]);
   assert.match(extra[0].message, /enforced on master but not in requiredChecks: new-check\.$/);
   // the finding is written to an Issue of this public repository
-  const fe = checkProtection(profile(FE), { ...meta, requiredChecks: [...FE_CHECKS, 'hidden-one'] }, { state: 'ok', requiredChecks: ['hidden-one', 'hidden-two'], upToDate: false });
+  const fe = checkProtection(profile(FE), { ...meta, requiredChecks: [...FE_CHECKS, 'hidden-one'], upToDate: false }, { state: 'ok', requiredChecks: ['hidden-one', 'hidden-two'], upToDate: false });
   assert.deepEqual(checks(fe), ['REQUIRED_CHECKS_UNREGISTERED']);
   assert.match(fe[0].message, /not in requiredChecks: 2 \(/);
   assert.doesNotMatch(JSON.stringify(fe), /hidden-/);
@@ -496,15 +497,15 @@ test('protection: an enforced check that is not in the registry is drift; a priv
 test('protection: the up-to-date rule is compared with requireUpToDateBranch in both directions (.github#400)', () => {
   const open = { state: 'unprotected' };
   const live = (requiredChecks, upToDate) => ({ state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks, upToDate });
-  const off = checkProtection(profile(FE), live(FE_CHECKS, false), open);
+  const off = checkProtection(profile(META), live(['evaluate-fixtures'], false), open);
   assert.deepEqual(off.map(f => [f.check, f.severity]), [['BRANCH_UP_TO_DATE_MISMATCH', 'drift']]);
   assert.match(off[0].message, /^Registry says requireUpToDateBranch: true but master does not require/);
   const on = checkProtection(profile(KB), live(['docs-check'], true), open);
   assert.deepEqual(on.map(f => [f.check, f.severity]), [['BRANCH_UP_TO_DATE_MISMATCH', 'drift']]);
   assert.match(on[0].message, /^Registry says requireUpToDateBranch: false but master requires/);
   assert.deepEqual(checkProtection(profile(KB), live(['docs-check'], false), open), []);
-  assert.deepEqual(checkProtection(profile(FE), live(FE_CHECKS, false), { state: 'ok', requiredChecks: ['frontend-ci'], upToDate: true }), [], 'either mechanism is enough');
-  const hidden = checkProtection(profile(FE), live(FE_CHECKS, false), { state: 'unreadable' });
+  assert.deepEqual(checkProtection(profile(META), live(['evaluate-fixtures'], false), { state: 'ok', requiredChecks: ['evaluate-fixtures'], upToDate: true }), [], 'either mechanism is enough');
+  const hidden = checkProtection(profile(META), live(['evaluate-fixtures'], false), { state: 'unreadable' });
   assert.deepEqual(hidden.map(f => [f.check, f.severity]), [['PROTECTION_UNVERIFIABLE', 'note']]);
   assert.match(hidden[0].message, /up to date/);
   assert.deepEqual(checks(checkProtection(profile(KB), live(['docs-check'], true), { state: 'unreadable' })), ['BRANCH_UP_TO_DATE_MISMATCH']);
@@ -641,7 +642,7 @@ function fakeSource(over = {}) {
     productionState: async () => ({ sha: V1, label: 'test' }),
     releasePlan: async () => { throw new Error('a tagged production SHA needs no release plan'); },
     branchRules: async repo => (repo === META ? { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'], upToDate: true } : repo === FE ? { state: 'ok', rules: [], requiredChecks: [] } : na),
-    classicProtection: async repo => (repo === FE ? { state: 'ok', requiredChecks: FE_CHECKS, upToDate: true } : repo === META ? { state: 'unprotected' } : na),
+    classicProtection: async repo => (repo === FE ? { state: 'ok', requiredChecks: FE_CHECKS, upToDate: false } : repo === META ? { state: 'unprotected' } : na),
     repositoryVisibility: async repo => (repo === META ? 'public' : 'private'),
     tagRulesets: async repo => { assert.equal(repo, FE, 'read only where the registry asks for it'); return { state: 'ok', rulesets: [TAG_RULESET] }; },
     openIssues: async () => [],
