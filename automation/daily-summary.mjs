@@ -243,6 +243,14 @@ function repositoryBlocks({ repository, lines }, last) {
   return [{ type: 'divider' }, headerBlock(`${emoji ? `${emoji} ` : ''}${heading(repository)}`), ...texts.map(sectionBlock)];
 }
 
+/** When the read started. Slack shows it in the time zone of the reader; the text after `|` is the fallback. */
+function snapshotTime(now) {
+  const format = options => new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'Asia/Ho_Chi_Minh' }).format(now); // +07
+  const date = format({ day: 'numeric', month: 'long', year: 'numeric' });
+  const time = format({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return `<!date^${Math.floor(now / 1_000)}^As of {date} at {time}|As of ${date}, ${time} (+07)>`;
+}
+
 /** The Slack message for the result of readSummary: `blocks` is the message, `text` the short text of a notification. */
 export function buildMessage(summary, now = Date.now()) {
   const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', timeZone: 'Asia/Ho_Chi_Minh' }).format(now); // +07
@@ -252,6 +260,7 @@ export function buildMessage(summary, now = Date.now()) {
   const shown = sorted.map(entry => ({ repository: entry.repository, lines: repositoryLines(entry, now) })).filter(({ lines }) => lines.length);
   const blocks = [
     headerBlock(`🗓️ ${title}`),
+    sectionBlock(snapshotTime(now)),
     ...(shown.length ? shown.flatMap((entry, at) => repositoryBlocks(entry, at === shown.length - 1)) : [sectionBlock('No open work.')]),
   ];
   if (blocks.length > MAX_BLOCKS) throw new OwnError(`the message has more blocks than Slack accepts (${blocks.length})`);

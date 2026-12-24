@@ -24,7 +24,7 @@ const numbers = line => [...line.matchAll(/\|#(\d+)>/g)].map(([, number]) => Num
 /** The repositories of the message: the header text and the section texts of each. */
 const parts = summary => {
   const found = [];
-  for (const { type, text } of buildMessage(summary, NOW).blocks.slice(1)) {
+  for (const { type, text } of buildMessage(summary, NOW).blocks.slice(2)) { // after the title and the time
     if (type === 'header') found.push({ name: text.text, sections: [] });
     if (type === 'section') found.at(-1).sections.push(text.text);
   }
@@ -69,6 +69,7 @@ const DIVIDER = { type: 'divider' };
 const header = text => ({ type: 'header', text: { type: 'plain_text', text, emoji: true } });
 const section = (...lines) => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text: lines.join('\n') } });
 const TITLE = header('🗓️ Open work, 25 December');
+const AS_OF = section('<!date^1798168020^As of {date} at {time}|As of 25 December 2026, 10:07 (+07)>');
 const PROJECT = 'https://github.com/orgs/ChipIn-one/projects/5/views/1?filterQuery=';
 const project = (repository, filter, text) => `<${PROJECT}${encodeURIComponent(`repo:${repository} is:issue is:open ${filter}`)}|${text}>`;
 const pulls = (repository, query, text) => `<https://github.com/${repository}/pulls?q=${encodeURIComponent(query)}|${text}>`;
@@ -91,7 +92,7 @@ test('the exact message: titled lines, the other P1, pull requests and counts, e
   const url = `https://github.com/${BE}`;
   const old = 'is:pr is:open created:<2026-12-18T03:07:00Z';
   const merged = 'is:pr is:merged merged:>=2026-12-24T03:07:00Z';
-  assert.deepEqual(message, { text: 'Open work, 25 December', blocks: [TITLE, DIVIDER, header('⚙️ Backend'), section(
+  assert.deepEqual(message, { text: 'Open work, 25 December', blocks: [TITLE, AS_OF, DIVIDER, header('⚙️ Backend'), section(
     `:alert: <${url}/issues/301|#301> Title 301`,
     `:gachi-bass: <${url}/issues/356|#356> Title 356`,
     `:gachi-bass: <${url}/issues/357|#357> Title 357`,
@@ -107,8 +108,15 @@ test('the exact message: titled lines, the other P1, pull requests and counts, e
     ].join(' · '),
     '\u200B',
   ), DIVIDER, header('📚 Knowledge base'), section(`:amaze-gachi: ${pulls(KB, merged, '1 merged')}`)] });
-  assert.deepEqual(buildMessage([repo(FE)], NOW).blocks, [TITLE, section('No open work.')]);
+  assert.deepEqual(buildMessage([repo(FE)], NOW).blocks, [TITLE, AS_OF, section('No open work.')]);
   assert.match(buildMessage([], Date.parse('2026-12-24T17:00:00Z')).text, /25 December/, 'the date is the one in +07');
+});
+
+test('the time under the title: whole seconds, and a fallback in +07 with a 24-hour clock', () => {
+  const asOf = time => buildMessage([], Date.parse(time)).blocks[1].text.text;
+  assert.equal(asOf('2026-12-24T16:59:59.999Z'), '<!date^1798131599^As of {date} at {time}|As of 24 December 2026, 23:59 (+07)>');
+  assert.equal(asOf('2026-12-24T17:00:00Z'), '<!date^1798131600^As of {date} at {time}|As of 25 December 2026, 00:00 (+07)>');
+  assert.equal(asOf('2026-12-31T18:05:00Z'), '<!date^1798740300^As of {date} at {time}|As of 1 January 2027, 01:05 (+07)>');
 });
 
 test('repositories: the order and emoji of the message, then any other by its short name', () => {
@@ -161,7 +169,7 @@ test('pull requests: singular, older than exactly 7 days, oldest first, five num
 test('links: queries are encoded, whole seconds, and the Project is the one of the registry', () => {
   assert.ok(PROJECT.includes(`/ChipIn-one/projects/${registry.project.number}/`));
   const issues = [issue(1), issue(2, { priority: 'P2' }), ...[3, 4, 5, 6].map(n => issue(n, { priority: 'P1' })), issue(7, { status: 'In Progress' }), issue(8, { status: 'Awaiting release' }), issue(9, { type: 'Bug', severity: 'Minor' })];
-  const text = buildMessage([repo(FE, { issues, merged: 2, openPullRequests: [pr(1, 9)] })], NOW + 1).blocks.map(block => block.text?.text).join('\n');
+  const text = buildMessage([repo(FE, { issues, merged: 2, openPullRequests: [pr(1, 9)] })], NOW + 1).blocks.toSpliced(1, 1).map(block => block.text?.text).join('\n');
   const links = [...text.matchAll(/<([^>]*)>/g)].map(([, link]) => link.split('|'));
   assert.equal(links.length, 14);
   for (const link of links) {
@@ -265,10 +273,10 @@ test('a header holds at most 150 characters', () => {
 
 test('a message has at most 50 blocks', () => {
   assert.equal(MAX_BLOCKS, 50);
-  // the title, then a divider, a header and one section per repository, and one more for each of the `long` ones
+  // the title and the time, then a divider, a header and one section per repository, and one more for each of the `long` ones
   const many = long => Array.from({ length: 16 }, (_, i) => sized(`r${String(i).padStart(2, '0')}`, i < long ? 3_001 : 100));
-  assert.equal(buildMessage(many(1), NOW).blocks.length, 50);
-  assert.throws(() => buildMessage(many(2), NOW), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
+  assert.equal(buildMessage(many(0), NOW).blocks.length, 50);
+  assert.throws(() => buildMessage(many(1), NOW), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
 });
 
 test('repositories come from the registry, without one that has admission off', () => {

@@ -68,7 +68,7 @@ Tests: `slack-notify.test.mjs` (injected fetch, no network; includes the action 
 
 ## Daily summary
 
-`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439, look: .github#445, layout: .github#448) as JSON with `text` (the title) and `blocks`: a header with the title, then a divider, a header and the lines for each repository. Repositories never share a section; one whose lines are over 3,000 characters continues in another section. A blank line ends every repository but the last, unless it does not fit. It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state.
+`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439, look: .github#445, layout: .github#448) as JSON with `text` (the title) and `blocks`: a header with the title, the time of the snapshot, then a divider, a header and the lines for each repository. The time is the moment the read started, and Slack shows it in the time zone of each reader. Repositories never share a section; one whose lines are over 3,000 characters continues in another section. A blank line ends every repository but the last, unless it does not fit. It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state.
 
 Per registry repository (without `admission: off`), leaving out zeros and repositories without content:
 
