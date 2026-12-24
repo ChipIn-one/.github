@@ -22,7 +22,7 @@ Native tags and GitHub Releases for ChipIn repositories. Owner decisions of 2026
 | `chipin-frontend` | `deploy-tag` | `production-deploy` | Canonical `master` since [#216](https://github.com/ChipIn-one/.github/issues/216): no `dev -> main` release PR. The owner starts `.github/workflows/release.yml`, which tags the release candidate SHA and uploads the build; the owner then promotes it ([Frontend specifics](#frontend-specifics)). |
 | `chipin-backend` | `deploy-tag` | `production-deploy` | After every successful `Deploy Production` the deployed SHA gets the tag and Release; a rollback to an older SHA creates none. The deploy workflow change is reviewed and merged by olegbal (relates to [#156](https://github.com/ChipIn-one/.github/issues/156)). |
 | `.github` | `semver-by-impact` | `integration-merge` | A merge to `master` that changes `automation/`, reusable workflows or the registry produces the tag and Release; documentation-only merges (`none`) create nothing. |
-| `chipin-android` | `none` | — | No release yet; a store release comes later and changes this record first ([#428](https://github.com/ChipIn-one/.github/issues/428)). |
+| `chipin-android` | `none` | — | No release yet; this record changes before the first one ([#428](https://github.com/ChipIn-one/.github/issues/428)). |
 | `chipin-knowledge-base`, `chipin-notifications` | `none` | — | Documents: no versions, no releases. `chipin-notifications` is registered for this policy only; every other capability is off until the owner opts in. |
 | `chipin-backend-python`, `slack-rofls` | — | — | Outside the standard (owner decision); reported as `UNREGISTERED`. |
 

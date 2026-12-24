@@ -81,7 +81,7 @@ repositories:
     completion: integration-merge       # the Issue closes after its linked PR merged into master; needs the repository caller (docs/workflow/completion.md)
     protection: unavailable             # no ruleset and no required check yet: both come after the first code (#428)
     requiredChecks: []
-    release: { strategy: none }         # no release now; a store release comes later
+    release: { strategy: none }         # no release yet
     capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/chipin-knowledge-base
     kind: docs
