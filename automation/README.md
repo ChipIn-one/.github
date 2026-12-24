@@ -68,7 +68,7 @@ Tests: `slack-notify.test.mjs` (injected fetch, no network; includes the action 
 
 ## Daily summary
 
-`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439, look: .github#445) as JSON with `text` (the heading) and `blocks` (sections of at most 3,000 characters, broken between repositories where possible). It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state.
+`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439, look: .github#445, layout: .github#448) as JSON with `text` (the title) and `blocks`: a header with the title, then a divider, a header and the lines for each repository. Repositories never share a section; one whose lines are over 3,000 characters continues in another section. A blank line ends every repository but the last, unless it does not fit. It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state.
 
 Per registry repository (without `admission: off`), leaving out zeros and repositories without content:
 
@@ -78,7 +78,7 @@ Per registry repository (without `admission: off`), leaving out zeros and reposi
 
 Every number is a link. The pull request counts lead to a search in the repository, the others to Project #5 (view 1, "All") with a filter, because search does not know the Status. The lists are live, so they move on after the message, and the list behind `N more P1` holds all P1 that have not started, also the three above it. A title is external text: `titleText` makes it one line of at most 70 characters without markup, and mentions, emoji codes and URLs in it stay plain text.
 
-It is all or nothing: a failed or incomplete read, a Status that the registry does not name, or a message that Slack would refuse (more than 50 blocks, or a line over 3,000 characters) ends with exit code 1 and no file. The log holds totals only, never a title or an Issue number; among them are the open P0 to P2 Issues without a Project Status, which the message leaves out. `.github/workflows/daily-summary.yml` runs it and posts the file; the channel and secret are in [notifications.md](../docs/workflow/notifications.md).
+It is all or nothing: a failed or incomplete read, a Status that the registry does not name, or a message that Slack would refuse (more than 50 blocks, a line over 3,000 characters, or a header over 150) ends with exit code 1 and no file. The log holds totals only, never a title or an Issue number; among them are the open P0 to P2 Issues without a Project Status, which the message leaves out. `.github/workflows/daily-summary.yml` runs it and posts the file; the channel and secret are in [notifications.md](../docs/workflow/notifications.md).
 
 Tests: `daily-summary.test.mjs`.
 
