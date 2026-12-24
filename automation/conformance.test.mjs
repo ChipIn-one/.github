@@ -13,6 +13,7 @@ import { ReleaseBlocked } from './release.mjs';
 const FE = 'ChipIn-one/chipin-frontend';
 const BE = 'ChipIn-one/chipin-backend';
 const ANDROID = 'ChipIn-one/chipin-android';
+const IOS = 'ChipIn-one/chipin-ios';
 const KB = 'ChipIn-one/chipin-knowledge-base';
 const META = 'ChipIn-one/.github';
 const NOTIF = 'ChipIn-one/chipin-notifications';
@@ -627,6 +628,7 @@ function fakeSource(over = {}) {
     [META]: [ORG_SWEEP, { path: '.github/workflows/release-on-master.yml', text: `on:\n  push:\n    branches: [master]\n${releaseUses(V1, 'v1.0.0')}` }],
     [NOTIF]: [],
     [ANDROID]: [],
+    [IOS]: [],
   };
   const na = { state: 'unavailable' };
   return {
@@ -700,7 +702,7 @@ test('audit: a failed canon read makes routing records UNREADABLE and never clos
   assert.equal(store.issues[0].state, 'open');
 });
 
-test('audit: .github and FE conform; BE, KB and the empty Android repository show the expected drift; unregistered repos are listed only', async () => {
+test('audit: .github and FE conform; BE, KB, Android and iOS (both without workflows) show the expected drift; unregistered repos are listed only', async () => {
   const report = await audit({ source: fakeSource() });
   const by = name => report.repositories.find(r => r.repository === name);
   assert.equal(by(META).status, 'CONFORMANT');
@@ -718,7 +720,7 @@ test('audit: .github and FE conform; BE, KB and the empty Android repository sho
   assert.equal(by(KB).status, 'DRIFT');
   assert.ok(checks(by(KB).findings).includes('DEPENDABOT_MISSING'));
   assert.deepEqual(report.unregistered, ['ChipIn-one/chipin-backend-python']);
-  assert.deepEqual(report.summary, { repositories: 6, conformant: 3, drift: 3, unreadable: 0, unregistered: 1 });
+  assert.deepEqual(report.summary, { repositories: 7, conformant: 3, drift: 4, unreadable: 0, unregistered: 1 });
   assert.equal(by(NOTIF).status, 'CONFORMANT', 'every capability is off, protection is unavailable on the plan');
   assert.match(renderSummary(report), /UNREGISTERED \(no action\)\n- ChipIn-one\/chipin-backend-python/);
 });
@@ -752,7 +754,7 @@ test('audit: any read failure makes the repository UNREADABLE with no findings',
   assert.deepEqual(report.repositories[0].findings, []);
   assert.match(report.repositories[0].error, /403/);
   const shared = await audit({ source: fakeSource({ tags: async () => { throw new Error('boom'); } }) });
-  assert.equal(shared.summary.unreadable, 6);
+  assert.equal(shared.summary.unreadable, 7);
 });
 
 // --- release flow (.github#174) ---------------------------------------------------------------------------
@@ -1137,22 +1139,22 @@ test('drift Issue: marker, shape, owner fallback for KB, no duplicates on rerun,
   const report = await audit({ source: fakeSource() });
   const store = new FakeStore();
   const plan = await upsertIssues({ report, store, apply: false });
-  assert.deepEqual(plan.actions.filter(a => a.action === 'create').map(a => a.repository), [BE, ANDROID, KB]);
+  assert.deepEqual(plan.actions.filter(a => a.action === 'create').map(a => a.repository), [BE, ANDROID, IOS, KB]);
   assert.equal(store.calls.length, 0, 'plan writes nothing');
   const first = await upsertIssues({ report, store, apply: true });
-  assert.deepEqual(first.actions.filter(a => a.action === 'created').length, 3);
-  assert.deepEqual(store.calls.map(c => c.slice(0, 3)), [['create', BE, 'olegbal'], ['create', ANDROID, 'olegbal'], ['create', KB, 'syllik']], 'KB has no registry owner: falls back to the .github owner');
+  assert.deepEqual(first.actions.filter(a => a.action === 'created').length, 4);
+  assert.deepEqual(store.calls.map(c => c.slice(0, 3)), [['create', BE, 'olegbal'], ['create', ANDROID, 'olegbal'], ['create', IOS, 'olegbal'], ['create', KB, 'syllik']], 'KB has no registry owner: falls back to the .github owner');
   assert.equal(parseMarker(store.issues[0].body), BE);
   assert.match(store.issues[0].body, /^Conformance: ChipIn-one\/chipin-backend\n\n## Problem/);
   assert.match(store.issues[0].body, /## Acceptance\n\n- \[ \] /);
   const again = await upsertIssues({ report, store, apply: true });
-  assert.deepEqual(again.actions.map(a => a.action), Array(6).fill('unchanged'));
-  assert.equal(store.issues.length, 3);
+  assert.deepEqual(again.actions.map(a => a.action), Array(7).fill('unchanged'));
+  assert.equal(store.issues.length, 4);
   const later = { ...report, repositories: report.repositories.map(r => ({ ...r, checkedAt: 'later' })) };
   assert.equal((await upsertIssues({ report: later, store, apply: true })).actions.every(a => a.action === 'unchanged'), true, 'a new audit time alone does not rewrite the Issue');
   const clean = { ...report, repositories: report.repositories.map(r => ({ ...r, status: 'CONFORMANT', findings: [] })) };
   const closed = await upsertIssues({ report: clean, store, apply: true });
-  assert.deepEqual(closed.actions.filter(a => a.action === 'closed').map(a => a.repository), [BE, ANDROID, KB]);
+  assert.deepEqual(closed.actions.filter(a => a.action === 'closed').map(a => a.repository), [BE, ANDROID, IOS, KB]);
   assert.ok(store.issues.every(i => i.state === 'closed'));
 });
 
@@ -1283,12 +1285,12 @@ test('CLI: audit writes per-repository artifacts; upsert apply needs activation'
   const writeFile = async (p, text) => written.set(p, text);
   const saved = process.exitCode;
   const report = await main(['audit', '--dir', 'out', '--output', 'report.json', '--summary', 's.md'], {}, { source: fakeSource(), writeFile });
-  assert.equal(report.summary.drift, 3);
-  assert.deepEqual([...written.keys()].sort(), ['out/conformance-chipin-android.json', 'out/conformance-chipin-backend.json', 'out/conformance-chipin-frontend.json', 'out/conformance-chipin-knowledge-base.json', 'out/conformance-chipin-notifications.json', 'out/conformance-dot-github.json', 'report.json', 's.md']);
+  assert.equal(report.summary.drift, 4);
+  assert.deepEqual([...written.keys()].sort(), ['out/conformance-chipin-android.json', 'out/conformance-chipin-backend.json', 'out/conformance-chipin-frontend.json', 'out/conformance-chipin-ios.json', 'out/conformance-chipin-knowledge-base.json', 'out/conformance-chipin-notifications.json', 'out/conformance-dot-github.json', 'report.json', 's.md']);
   await assert.rejects(main(['upsert', '--apply', '--report', 'report.json'], {}, { store: new FakeStore(), readFile: async () => written.get('report.json') }), /requires --activate/);
   const store = new FakeStore();
   const result = await main(['upsert', '--apply', '--activate', 'conformance-v1', '--report', 'report.json', '--output', 'u.json'], { CHIPIN_CONFORMANCE_WRITE: '1' }, { store, readFile: async () => written.get('report.json'), writeFile });
-  assert.equal(result.actions.filter(a => a.action === 'created').length, 3);
+  assert.equal(result.actions.filter(a => a.action === 'created').length, 4);
   await assert.rejects(main(['nope'], {}, {}), /audit or upsert/);
   process.exitCode = saved;
 });
@@ -1317,12 +1319,13 @@ test('audit: a repository without commits is DRIFT, not a crash, and the next re
   const report = await audit({ source, repositories: [ANDROID, KB] });
   assert.deepEqual(report.repositories.map(r => [r.repository, r.status]), [[ANDROID, 'DRIFT'], [KB, 'DRIFT']]);
   assert.deepEqual(checks(report.repositories[0].findings), ['CALLER_MISSING', 'CALLER_MISSING', 'CALLER_MISSING', 'CALLER_MISSING',
-    'DEPENDABOT_MISSING', 'ROUTING_BLOCK_MISSING', 'PROTECTION_REGISTRY_STALE']);
-  assert.deepEqual(checks(report.repositories[0].notes), ['RELEASE_UNVERSIONED']);
+    'DEPENDABOT_MISSING', 'ROUTING_BLOCK_MISSING']);
+  // no branch: the classic protection cannot be read, so the registered ruleset is "unverifiable", not missing
+  assert.deepEqual(checks(report.repositories[0].notes), ['RELEASE_UNVERSIONED', 'PROTECTION_UNVERIFIABLE']);
 });
 
 test('the real registry yields a profile for each audited repository', () => {
-  assert.equal(loadRegistry().repositories.length, 6);
+  assert.equal(loadRegistry().repositories.length, 7);
 });
 
 test('source: a Project that grew while it was read is read again; a short read still fails', async () => {

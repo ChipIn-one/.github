@@ -79,7 +79,19 @@ repositories:
     branches: { default: master, integration: master }
     deploymentProfile: none
     completion: integration-merge       # the Issue closes after its linked PR merged into master; needs the repository caller (docs/workflow/completion.md)
-    protection: unavailable             # no ruleset and no required check yet: both come after the first code (#428)
+    protection: ruleset                 # on since 2026-12-24, before the first code (chipin-android#1)
+    requiredChecks: [admission, secret-scan]
+    requireUpToDateBranch: true
+    release: { strategy: none }         # no release yet
+    capabilities: { admission: required, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
+  - repository: ChipIn-one/chipin-ios
+    kind: code                          # native iOS client (Swift 6, SwiftUI) (#433)
+    visibility: private
+    owner: olegbal
+    branches: { default: master, integration: master }
+    deploymentProfile: none
+    completion: integration-merge       # the Issue closes after its linked PR merged into master; needs the repository caller (docs/workflow/completion.md)
+    protection: unavailable             # no ruleset and no required check yet (#433); builds and tests run on a Mac, never in GitHub Actions
     requiredChecks: []
     release: { strategy: none }         # no release yet
     capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
