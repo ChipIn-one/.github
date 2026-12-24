@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { readAdmission, verifyAdmission } from './issue-admission.mjs';
-import { blockerProjectStatus, readIssueSnapshot } from './github-metadata.mjs';
+import { GitHubClient, blockerProjectStatus, readIssueSnapshot } from './github-metadata.mjs';
 import { run as runIntake } from './issue-intake.mjs';
 import { safeAdmissionDiagnostics } from './issue-admission-transport.mjs';
 import {
@@ -267,6 +267,8 @@ test('readIssueSnapshot: closed-only blockers need no GraphQL read and carry no 
 
 test('readIssueSnapshot: transient blocker Project read failures are rethrown, never dependency blockers', async () => {
   const rest = [restBlocker(FE, 490, 'open')];
+  const offline = new GitHubClient('t', async () => { throw new TypeError('fetch failed'); }, { attempts: 1 });
+  await assert.rejects(readIssueSnapshot(snapshotClient({ blockedBy: rest, graphql: () => offline.graphql('query { x }', {}) }), FE, 493), { code: 'FETCH_FAILED' });
   const transportError = Object.assign(new Error('TRANSPORT_ERROR'), { code: 'TRANSPORT_ERROR' });
   for (const failure of [new Error('GraphQL -> 502: <html>bad gateway</html>'), new Error('GraphQL -> 429: slow down'), transportError,
     Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }), new Error('You have exceeded a secondary rate limit')]) {
@@ -618,15 +620,43 @@ test('GitHubNativeStore: reads normalized Issues and sends correctly oriented mu
   assert.equal(calls.every(c => !/remove|delete/i.test(c.query)), true, 'no removal mutation is ever issued');
 });
 
-test('GitHubNativeStore retries transient failures only', async () => {
-  let attempts = 0;
-  const store = new GitHubNativeStore({ graphql: async () => { attempts += 1; if (attempts < 3) throw new Error('GraphQL -> 502'); return { repository: { issue: null } }; } }, { pause: async () => {} });
-  assert.equal(await store.fetchIssue(`${FE}#1`), null);
-  assert.equal(attempts, 3);
-  let denied = 0;
-  const strict = new GitHubNativeStore({ graphql: async () => { denied += 1; throw new Error('GraphQL -> 403 forbidden'); } }, { pause: async () => {} });
-  await assert.rejects(strict.fetchIssue(`${FE}#1`), /403/);
-  assert.equal(denied, 1);
+test('GitHubNativeStore leaves repeated reads to the client and sends a write once', async () => {
+  const documents = [];
+  const client = new GitHubClient('t', async (url, { body }) => { documents.push(JSON.parse(body).query.slice(0, 8)); throw new TypeError('fetch failed'); }, { wait: async () => {} });
+  const store = new GitHubNativeStore(client);
+  await assert.rejects(store.fetchIssue(`${FE}#1`), /read failed after 3 attempts/);
+  await assert.rejects(store.listOpen(FE), /read failed after 3 attempts/);
+  await assert.rejects(store.addEdge({ type: 'blocked_by', issue: `${FE}#1`, blocker: `${BE}#2` }, {}), /fetch failed/);
+  assert.deepEqual(documents.map(d => d.trim().slice(0, 5)), [...Array(6).fill('query'), 'mutat']);
+});
+
+test('an edge whose write lost its answer: the read-back decides whether it is written again', async () => {
+  const run = async (error, applied) => {
+    const s = new MemoryStore();
+    s.add(`${FE}#1`, { body: deps(`Blocked by: ${BE}#2`) }); s.add(`${BE}#2`);
+    const add = s.addEdge.bind(s);
+    let writes = 0;
+    s.addEdge = async edge => { writes += 1; if (writes > 1) return add(edge); if (applied) await add(edge); throw error; };
+    const row = find(await reconcile({ store: s, mode: 'apply', notify: false }), `${FE}#1`);
+    return { writes, blockers: row.blockers.length, written: s.blockedBy.has(`${FE}#1>${BE}#2`) };
+  };
+  const lost = extra => Object.assign(new Error('GraphQL: fetch failed (ECONNRESET)'), { transient: true }, extra);
+  assert.deepEqual(await run(lost(), true), { writes: 1, blockers: 0, written: true }, 'it was written: not repeated, not a failure');
+  assert.deepEqual(await run(lost(), false), { writes: 2, blockers: 0, written: true }, 'it was not written: once more');
+  // write 1 applied but its answer was lost, the first read-back is stale, write 2 is refused, the second one shows the edge
+  const stale = new MemoryStore();
+  stale.add(`${FE}#1`, { body: deps(`Blocked by: ${BE}#2`) }); stale.add(`${BE}#2`);
+  let writes = 0;
+  stale.addEdge = async edge => {
+    writes += 1;
+    if (writes === 1) throw lost();
+    stale.blockedBy.add(`${edge.issue}>${edge.blocker}`);
+    throw new Error('Blocking issue has already been taken');
+  };
+  const row = find(await reconcile({ store: stale, mode: 'apply', notify: false }), `${FE}#1`);
+  assert.deepEqual([writes, row.blockers, row.added], [2, [], [`blocked_by|${FE}#1|${BE}#2`]]);
+  assert.deepEqual(await run(new Error('GraphQL -> 403: forbidden'), false), { writes: 1, blockers: 2, written: false }, 'refused');
+  assert.deepEqual(await run(lost({ retryAfterMs: 60000 }), false), { writes: 1, blockers: 2, written: false }, 'rate limit: the next run');
 });
 
 test('GitHubNativeStore comments: one marker comment is updated in place', async () => {

@@ -18,7 +18,7 @@ export function isPublicRun(env = process.env, registry = loadRegistry()) {
 // Error classes whose messages this code writes. Any other error may carry an API answer, so a public run never prints its text.
 const OWN_ERRORS = new Set(['OwnError', 'CompletionBlocked', 'InProgressBlocked', 'PreflightError', 'RegistryError', 'RelationshipError', 'UntrustedProductionEvidence']);
 export class OwnError extends Error {
-  constructor(message) { super(message); this.name = 'OwnError'; }
+  constructor(message, options) { super(message, options); this.name = 'OwnError'; }
 }
 
 // every string inside a value, one per line, with encoded separators decoded

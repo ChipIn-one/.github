@@ -3,7 +3,7 @@ import process from "node:process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { GitHubClient, readProjectSnapshot } from "./github-metadata.mjs";
+import { GitHubClient, readProjectSnapshot, rereadGrownList } from "./github-metadata.mjs";
 import {
   FRONTEND_REPOSITORY,
   INTEGRATION_BRANCH,
@@ -190,6 +190,10 @@ function normalizeIssue(node) {
 }
 
 export async function readOpenFrontendIssues(client, repository = FRONTEND_REPOSITORY) {
+  return rereadGrownList(() => readOpenFrontendIssuesOnce(client, repository));
+}
+
+async function readOpenFrontendIssuesOnce(client, repository) {
   const { owner, repo } = splitRepository(repository);
   const issues = [];
   let after = null;
@@ -213,8 +217,10 @@ export async function readOpenFrontendIssues(client, repository = FRONTEND_REPOS
   }
 
   if (Number.isInteger(totalCount) && issues.length !== totalCount) {
-    throw new Error("Frontend open-issue pagination is incomplete: read "
+    const error = new Error("Frontend open-issue pagination is incomplete: read "
       + issues.length + " of " + totalCount);
+    if (issues.length > totalCount) error.code = "OPEN_ISSUES_GREW";
+    throw error;
   }
   return issues;
 }

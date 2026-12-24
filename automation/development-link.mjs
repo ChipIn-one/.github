@@ -213,7 +213,7 @@ async function readNativeState(client, { repository, issueNumber, pullRequestNum
         after,
       });
     } catch (error) {
-      throw new OwnError(`Native Development relationship state is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+      throw new OwnError(`Native Development relationship state is unreadable: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
 
     const root = data?.repository;
@@ -339,7 +339,7 @@ query DevelopmentLinkPullRequest($owner: String!, $repo: String!, $pullRequestNu
   }
 }`, { owner, repo, pullRequestNumber });
   } catch (error) {
-    throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+    throw new OwnError(`Pull request ${repository}#${pullRequestNumber} is unreadable: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
   const pullRequest = data?.repository?.pullRequest;
   if (
@@ -731,7 +731,7 @@ export async function reconcileDevelopmentLink(client, {
     // the PR node ID alone survives pushes and cannot prove current admission.
     let current;
     try { current = await client.request('/repos/' + repository + '/pulls/' + prNumber); }
-    catch (error) { throw new OwnError('Current PR head before Development mutation is unreadable: ' + error.message); }
+    catch (error) { throw new OwnError('Current PR head before Development mutation is unreadable: ' + error.message, { cause: error }); }
     if (current?.number !== prNumber || current?.state !== 'open' ||
         current?.head?.sha !== expectedHeadSha || current?.head?.repo?.full_name !== repository ||
         current?.base?.repo?.full_name !== repository ||
@@ -779,7 +779,7 @@ export async function reconcileDevelopmentLink(client, {
     // must not authorize a different PR revision to receive a native link.
     let afterAdmission;
     try { afterAdmission = await client.request('/repos/' + repository + '/pulls/' + prNumber); }
-    catch (error) { throw new OwnError('Current PR head after Issue admission is unreadable: ' + error.message); }
+    catch (error) { throw new OwnError('Current PR head after Issue admission is unreadable: ' + error.message, { cause: error }); }
     if (afterAdmission?.number !== prNumber || afterAdmission?.state !== 'open' ||
         afterAdmission?.head?.sha !== expectedHeadSha ||
         afterAdmission?.head?.repo?.full_name !== repository ||
@@ -847,6 +847,7 @@ export async function reconcileDevelopmentLink(client, {
     }
     throw new OwnError(
       `Native Development link mutation failed for ${task.canonical} -> ${repository}#${prNumber}: ${error instanceof Error ? error.message : String(error)}. Check Issues write permission and GraphQL addCloseIssueReferences capability.`,
+      { cause: error },
     );
   }
 
@@ -900,6 +901,10 @@ function parseArgs(argv) {
   return values;
 }
 
+// The job has 5 minutes, and before this process issue-admission-pr.mjs may already lose READ_RETRY_BUDGET_MS (90 s). Up to
+// three clients work here, so each may lose 45 s: 225 s together. A longer rate limit fails the run with its reason.
+const makeJobClient = (token) => new GitHubClient(token, undefined, { budgetMs: 45_000 });
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repository = args.get("--repository") || process.env.CHIPIN_PR_REPOSITORY;
@@ -918,11 +923,11 @@ async function main() {
     : resolve('automation/metadata-migration.config.json');
   const config = JSON.parse(await readFile(configPath, 'utf8'));
   const admission = {
-    client: new GitHubClient(process.env.CHIPIN_ADMISSION_TOKEN),
+    client: makeJobClient(process.env.CHIPIN_ADMISSION_TOKEN),
     config, expectedRevision: process.env.CHIPIN_EXPECTED_ADMISSION_REVISION,
     selectedOwner: process.env.CHIPIN_SELECTED_OWNER,
   };
-  const client = new GitHubClient(process.env.GITHUB_TOKEN);
+  const client = makeJobClient(process.env.GITHUB_TOKEN);
   const inProgress = readInProgressOptIn(process.env, config);
   const receipt = await reconcileDevelopmentLink(client, {
     repository,
@@ -944,7 +949,7 @@ async function main() {
 // (`true` / `false`; `invalid` for any other input). Off for `false` or unset. A misconfigured opt-in (an
 // invalid value, or `true` without a Project #5 write token) never blocks the link: the link runs, the Status
 // move is skipped and reported as OPT_IN_MISCONFIGURED, an error (exit 1) after the link.
-export function readInProgressOptIn(env, config, makeClient = (token) => new GitHubClient(token)) {
+export function readInProgressOptIn(env, config, makeClient = makeJobClient) {
   const flag = env.CHIPIN_SET_IN_PROGRESS ?? "";
   if (flag === "" || flag === "false") return null;
   if (flag !== "true") return { misconfigured: `set-in-progress must be exactly true or false (got ${JSON.stringify(flag)}); Project Status left unchanged.` };

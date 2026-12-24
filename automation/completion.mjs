@@ -97,15 +97,15 @@ const SET_PROJECT_STATUS = [
 ].join("\n");
 
 export class CompletionBlocked extends Error {
-  constructor(code, message) {
-    super(message);
+  constructor(code, message, options) {
+    super(message, options);
     this.name = "CompletionBlocked";
     this.code = code;
   }
 }
 
-function blocked(code, message) {
-  return new CompletionBlocked(code, message);
+function blocked(code, message, options) {
+  return new CompletionBlocked(code, message, options);
 }
 
 function leaveOpen(code, detail) {
@@ -875,7 +875,7 @@ export async function readProductionDeployments(client, repository, {
           + encodeURIComponent(name) + "&per_page=" + pageSize + "&page=" + page);
       } catch (error) {
         throw blocked("PRODUCTION_EVIDENCE_UNREADABLE", "Deployments of " + repository + " are unreadable: "
-          + (error instanceof Error ? error.message : String(error)));
+          + (error instanceof Error ? error.message : String(error)), { cause: error });
       }
       if (!Array.isArray(batch)) {
         throw blocked("PRODUCTION_EVIDENCE_UNREADABLE", "Deployments page " + page + " of " + repository

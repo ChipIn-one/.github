@@ -54,7 +54,7 @@ test('error text: only messages of our own classes that quote nothing are whole;
     assert.equal(shown(new Error(text)), `ERROR: ${WITHHELD}`, text);
   }
   assert.equal(shown(new TypeError('fetch failed', { cause: Object.assign(new Error('quoted'), { code: 'ECONNRESET' }) })), `TypeError ECONNRESET: ${WITHHELD}`);
-  assert.equal(shown(Object.assign(new Error('quoted'), { name: 'Quoted title', cause: { code: 'quoted text' } })), `ERROR: ${WITHHELD}`, 'only constants');
+  assert.equal(shown(Object.assign(new Error('quoted'), { name: 'Quoted title', code: 'quoted text', cause: { code: 'quoted text' } })), `ERROR: ${WITHHELD}`, 'only constants');
   assert.equal(shown('Quoted private title'), `ERROR: ${WITHHELD}`, 'a thrown string');
   assert.equal(shown(new Error('GraphQL -> 502: quoted private title')), `ERROR: ${WITHHELD}, HTTP 502`);
   assert.equal(shown(new CompletionBlocked('UNREADABLE', 'Deployments are unreadable: quoted private title')), `UNREADABLE: ${WITHHELD}`, 'an own message that wraps another error');

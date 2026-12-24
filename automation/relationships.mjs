@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { GitHubClient } from './github-metadata.mjs';
+import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS } from './github-metadata.mjs';
 import { inertText } from './inert-text.mjs';
 import { isKnownAccount } from './known-accounts.mjs';
 import { isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
@@ -261,26 +261,15 @@ export function normalizeIssue(node) {
   };
 }
 
-const TRANSIENT = /\b(502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timeout|timed out|rate limit|secondary)\b/i;
-async function retrying(task, { attempts = 3, pause = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
-  for (let i = 1; ; i += 1) {
-    try { return await task(); }
-    catch (error) {
-      if (i >= attempts || !TRANSIENT.test(String(error?.message))) throw error;
-      await pause(500 * i);
-    }
-  }
-}
-
 // The marker counts only in a comment of a known account.
 const isOwnComment = comment => String(comment?.body ?? '').startsWith(COMMENT_MARKER) && isKnownAccount(comment.user);
 
 export class GitHubNativeStore {
-  constructor(client, { pause } = {}) { this.client = client; this.pause = pause; }
+  constructor(client) { this.client = client; }
   async fetchIssue(ref) {
     const { repository, number } = parseIssueRef(ref);
     const [owner, name] = repository.split('/');
-    const data = await retrying(() => this.client.graphql(ONE_QUERY, { owner, name, number }), { pause: this.pause });
+    const data = await this.client.graphql(ONE_QUERY, { owner, name, number });
     return normalizeIssue(data?.repository?.issue ?? null);
   }
   async listOpen(repository) {
@@ -288,7 +277,7 @@ export class GitHubNativeStore {
     const issues = [];
     let after = null;
     for (;;) {
-      const data = await retrying(() => this.client.graphql(LIST_QUERY, { owner, name, after }), { pause: this.pause });
+      const data = await this.client.graphql(LIST_QUERY, { owner, name, after });
       const page = data?.repository?.issues;
       if (!page?.pageInfo || !Array.isArray(page.nodes)) throw new RelationshipError('UNREADABLE', `open Issues of ${repository}`);
       issues.push(...page.nodes.filter(Boolean).map(normalizeIssue));
@@ -300,7 +289,7 @@ export class GitHubNativeStore {
     const variables = edge.type === 'blocked_by' ? { a: ids[edge.issue], b: ids[edge.blocker] }
       : edge.type === 'relates_to' ? { a: ids[edge.a], b: ids[edge.b] }
       : { a: ids[edge.parent], b: ids[edge.child] };
-    await retrying(() => this.client.graphql(MUTATIONS[edge.type], variables), { pause: this.pause });
+    await this.client.graphql(MUTATIONS[edge.type], variables);
   }
   async readBody(ref) {
     const { repository, number } = parseIssueRef(ref);
@@ -461,15 +450,27 @@ export async function applyPlan(plan, node, { store, reader, writeText = true })
         ids[ref] = found.id;
       }
     }
-    for (const edge of plan.add) {
-      try { await store.addEdge(edge, ids); result.added.push(edge.key); }
-      catch (error) { result.blockers.push(`Write failed for ${edge.key}: ${error.message}`); }
-    }
-    reader.invalidate();
-    const after = await reader.get(node.ref);
-    const present = new Set(nativeEdges(after).map(e => e.key));
-    for (const edge of plan.add) {
-      if (!present.has(edge.key)) result.blockers.push(`READBACK_MISMATCH: ${edge.key} is not present after the write.`);
+    const readBack = async () => {
+      reader.invalidate();
+      return new Set(nativeEdges(await reader.get(node.ref)).map(e => e.key));
+    };
+    const failures = new Map();
+    const write = async edge => {
+      try { await store.addEdge(edge, ids); failures.delete(edge.key); }
+      catch (error) { failures.set(edge.key, error); }
+    };
+    for (const edge of plan.add) await write(edge);
+    let present = await readBack();
+    // A lost answer is not a lost write: the read-back decides, also when the write itself was refused (an edge that
+    // exists already). A missing edge is written once more, unless GitHub refused it or asked to wait (then the next run).
+    const again = plan.add.filter(({ key }) => !present.has(key) && failures.get(key)?.transient === true && failures.get(key).retryAfterMs === undefined);
+    for (const edge of again) await write(edge);
+    if (again.length) present = await readBack();
+    for (const { key } of plan.add) {
+      const failure = failures.get(key);
+      if (!failure || present.has(key)) result.added.push(key);
+      else result.blockers.push(`Write failed for ${key}: ${failure.message}`);
+      if (!present.has(key)) result.blockers.push(`READBACK_MISMATCH: ${key} is not present after the write.`);
     }
   }
   if (writeText && plan.textLines.length && !result.blockers.length) {
@@ -648,7 +649,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
   if (args.apply && (args.activate !== ACTIVATION || env.CHIPIN_RELATIONSHIPS_WRITE !== '1')) {
     throw new RelationshipError('NOT_ACTIVATED', `apply requires --activate ${ACTIVATION} and CHIPIN_RELATIONSHIPS_WRITE=1`);
   }
-  const store = overrides.store ?? new GitHubNativeStore(new GitHubClient(env.GITHUB_TOKEN));
+  const store = overrides.store ?? new GitHubNativeStore(new GitHubClient(env.GITHUB_TOKEN, undefined, { budgetMs: LONG_SCAN_RETRY_BUDGET_MS }));
   let result;
   if (args.command === 'reconcile') {
     result = await reconcile({ store, mode: args.apply ? 'apply' : 'plan', repositories: args.repositories.length ? args.repositories : null, writeText: args.textSync });

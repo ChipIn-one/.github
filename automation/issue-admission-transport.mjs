@@ -124,7 +124,7 @@ function normalizeTokenReadFailure(cause, capability) {
   const status = statusMatch ? Number(statusMatch[1]) : null;
   const networkCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
     'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET']);
-  const transient = status === 408 || status === 429 || (status >= 500 && status <= 599) ||
+  const transient = status === 408 || status === 429 || (status >= 500 && status <= 599) || cause?.transient === true ||
     cause?.name === 'AbortError' || (cause instanceof TypeError && message === 'fetch failed') ||
     networkCodes.has(cause?.code) || networkCodes.has(cause?.cause?.code);
   const code = status === 401 || status === 403 ? 'PERMISSION_DENIED'

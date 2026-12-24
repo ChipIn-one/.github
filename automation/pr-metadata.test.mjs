@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {GitHubClient} from "./github-metadata.mjs";
 import {classifyPR,implementationIdentity,releaseReferences,bodyGaps,chooseOwner,chooseReviewer,ensureCategory,reconcilePR,assertSingleNativeIssue,requiredShaCIGreen} from "./pr-metadata.mjs";
 const repo="ChipIn-one/chipin-frontend";
 const pr=(base,head)=>({base:{ref:base,repo:{full_name:repo}},head:{ref:head,repo:{full_name:repo}}});
@@ -613,7 +614,7 @@ test("#278 an invalid event SHA of an open PR or an unreadable PR still fails",a
 });
 
 // .github#278 review R1.
-import {githubFetch,escapeCommand,RETRY_AFTER_CAP_MS} from "./pr-metadata.mjs";
+import {escapeCommand,RETRY_AFTER_CAP_MS} from "./pr-metadata.mjs";
 import {ADMISSION_CONTRACT} from "./issue-admission.mjs";
 test("#278 output lines cannot inject workflow commands",()=>{
   const lines=[];const out={log:x=>lines.push(...String(x).split("\n")),error:x=>lines.push(...String(x).split("\n"))};
@@ -648,37 +649,29 @@ test("#278 HTTP 500, GraphQL 'Something went wrong' and GraphQL rate limits are 
     assert.equal(isRetryableError(new Error(message)),true,message);
   assert.equal(isRetryableError(new Error("GET /repos/x -> 403: {\"message\":\"API rate limit exceeded for x\"}")),false);
 });
-test("#278 Retry-After is honoured for rate limits, capped, otherwise the normal backoff",async()=>{
-  for (const [message,hint,expected] of [
-    ["GET /repos/x -> 429: slow",12000,12000],
-    ["GET /repos/x -> 403: You have exceeded a secondary rate limit",90000,RETRY_AFTER_CAP_MS],
-    ["GET /repos/x -> 429: slow",null,2000],
-    ["GET /repos/x -> 429: slow",500,2000],
-    ["fetch failed",12000,2000]]) {
-    let calls=0,hints=[null,hint];
+test("#278 the wait GitHub asked for is honoured, capped, otherwise the normal backoff",async()=>{
+  const asked=(ms,wrap)=>{const e=Object.assign(new Error("POST /repos/x -> 429: slow"),{retryAfterMs:ms});return wrap?new Error("Link mutation failed: "+e.message,{cause:e}):e;};
+  for (const [errors,expected] of [
+    [[asked(12000)],[12000]],[[asked(12000,true)],[12000]],[[asked(90000)],[RETRY_AFTER_CAP_MS]],[[asked(500)],[2000]],
+    [[new Error("POST /repos/x -> 429: slow")],[2000]],
+    [[asked(20000),new Error("fetch failed")],[20000,5000]]]) { // never reused by a later attempt
     const sleeps=[];
     await runReconcile({async request(){return null;}},relPolicy,20,RUN_SHA,{sleep:async ms=>{sleeps.push(ms);},random:()=>0,log:()=>{},
-      retryAfter:()=>hints.shift()??null,
-      reconcile:async()=>{if(++calls===1)throw new Error(message);return {number:20,blockers:[]};}});
-    assert.deepEqual(sleeps,[expected],message+" "+hint);
+      reconcile:async()=>{const e=errors.shift();if(e)throw e;return {number:20,blockers:[]};}});
+    assert.deepEqual(sleeps,expected);
   }
 });
-test("#278 githubFetch adds a request timeout only when no signal is given and reports Retry-After",async()=>{
-  const seen=[],hints=[];
-  const fake=async(url,init)=>{seen.push(init);return {status:url.endsWith("/limited")?429:200,headers:new Headers({"retry-after":"7"})};};
-  const wrapped=githubFetch({fetchImpl:fake,timeoutMs:1000,onRetryAfter:ms=>hints.push(ms)});
-  await wrapped("https://api.github.com/x",{method:"GET"});
-  assert.ok(seen[0].signal instanceof AbortSignal);assert.equal(seen[0].method,"GET");
-  const own=new AbortController().signal;
-  await wrapped("https://api.github.com/y",{signal:own});
-  assert.equal(seen[1].signal,own);
-  assert.deepEqual(hints,[]);
-  await wrapped("https://api.github.com/limited");
-  assert.deepEqual(hints,[7000]);
-  // deterministic timeout: a fake signal that is already aborted with the TimeoutError AbortSignal.timeout uses
-  const timedOut=()=>{const c=new AbortController();c.abort(new DOMException("The operation was aborted due to timeout","TimeoutError"));return c.signal;};
-  const slow=githubFetch({fetchImpl:(url,init)=>Promise.reject(init.signal.reason),timeoutMs:30000,timeoutSignal:ms=>{assert.equal(ms,30000);return timedOut();}});
-  await assert.rejects(slow("https://api.github.com/z"),error=>error.name==="TimeoutError" && isRetryableError(error));
+test("#396 a read the client gave up on is not started over; a lost write is",async()=>{
+  const gaveUp=[],lostWrite=[];
+  const client=log=>new GitHubClient("t",async(url,{method})=>{log.push(method);throw new TypeError("fetch failed",{cause:Object.assign(new Error("x"),{code:"ECONNRESET"})});},{wait:async()=>{}});
+  const run=(log,reconcile)=>runReconcile(client(log),relPolicy,20,RUN_SHA,{sleep:async()=>{},random:()=>0,log:()=>{},eventName:"workflow_dispatch",reconcile});
+  const read=await run(gaveUp,c=>c.request("/x"));
+  assert.deepEqual([read.outcome,read.attempts,read.retryable,gaveUp.length],["blocked",1,false,3],"3 requests, not 9");
+  const write=await run(lostWrite,c=>c.request("/x",{method:"POST",body:{}}));
+  assert.deepEqual([write.attempts,write.retryable,lostWrite.length],[3,true,3]);
+  // the same inside an admission blocker, whatever the answer body holds
+  for (const text of ["GET /x: fetch failed (ECONNRESET) (read failed after 3 attempts)","GET /x -> 503: (read failed after 3 attempts) a; b"])
+    assert.equal(isRetryableError(new Error(repo+"#5 BLOCKED: Native Issue unreadable: "+text+"; Missing Priority")),false,text);
 });
 
 // The implementation path with the real reconcileDevelopmentLink under retry.
@@ -765,15 +758,6 @@ test("#278 reportOutcome prints the SKIPPED receipt and exits 0",async()=>{
   assert.match(logs[2],/^::notice title=PR metadata skipped::PR METADATA SKIPPED: /u);
 });
 
-test("#278 a Retry-After hint from an earlier attempt is not reused",async()=>{
-  // per attempt retryAfter() is read twice: at the start (discarded) and after the failure
-  const hints=[null,20000,15000,null];const sleeps=[];let calls=0;
-  const result=await runReconcile({async request(){return null;}},relPolicy,20,RUN_SHA,{sleep:async ms=>{sleeps.push(ms);},
-    random:()=>0,log:()=>{},retryAfter:()=>hints.shift()??null,
-    reconcile:async()=>{calls++;throw new Error("GET /repos/x -> 429: slow down");}});
-  assert.deepEqual(sleeps,[20000,5000]);
-  assert.equal(calls,3);assert.equal(result.outcome,"blocked");assert.equal(result.attempts,3);
-});
 test("#278 no new attempt starts past the retry budget",async()=>{
   let clock=0;const sleeps=[];let calls=0;
   const result=await runReconcile({async request(){return null;}},relPolicy,20,RUN_SHA,{sleep:async ms=>{sleeps.push(ms);clock+=ms;},
