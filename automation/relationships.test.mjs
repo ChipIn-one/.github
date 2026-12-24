@@ -7,7 +7,7 @@ import { run as runIntake } from './issue-intake.mjs';
 import { safeAdmissionDiagnostics } from './issue-admission-transport.mjs';
 import {
   BLOCKED_BY_DEPENDENCY, COMMENT_MARKER, GitHubNativeStore, appendDeclarations, declare, dependencyBlockers,
-  main, nativeEdges, normalizeIssue, parseDeclarations, parseIssueRef, planIssue, reconcile, renderComment,
+  main, nativeEdges, normalizeIssue, parseDeclarations, parseIssueRef, planIssue, publicReceipt, reconcile, renderComment,
   stripDeclarationLines,
 } from './relationships.mjs';
 
@@ -660,6 +660,56 @@ test('CLI: apply needs explicit activation; plan prints a receipt and sets no fa
   assert.equal(applied.outcome, 'OK');
   assert.ok(s.blockedBy.has(`${FE}#1>${BE}#2`));
   process.exitCode = saved;
+});
+
+test('CLI: a public run publishes counts for private repositories, whole entries only for public ones', async () => {
+  const META = 'ChipIn-one/.github';
+  const s = new MemoryStore();
+  s.add(`${FE}#1`, { body: deps('Blocked by: the quoted plan') });
+  s.add(`${FE}#2`, { body: deps(`Relates to: ${META}#5`) });
+  s.add(`${META}#5`);
+  s.add(`${META}#6`, { body: deps('Blocked by: public words') });
+  s.add(`${META}#7`, { body: deps(`Blocked by: ${BE}#999`) });
+  const listOpen = s.listOpen.bind(s);
+  s.listOpen = async repository => { if (repository === BE) throw new Error('quoted answer'); return listOpen(repository); };
+  const run = async env => {
+    const saved = process.exitCode;
+    const write = process.stdout.write;
+    let text; let log = '';
+    process.stdout.write = chunk => { log += chunk; return true; };
+    try {
+      await main(['reconcile', '--repository', FE, '--repository', BE, '--repository', META, '--output', 'r.json'], env, { store: s, writeFile: async (path, value) => { text = value; } });
+    } finally { process.stdout.write = write; process.exitCode = saved; }
+    return { text, log, receipt: JSON.parse(text) };
+  };
+
+  const shown = await run({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: META });
+  for (const text of [shown.text, shown.log]) assert.doesNotMatch(text, /quoted|chipin-(frontend|backend)#/);
+  assert.deepEqual(shown.receipt.privateRepositories, [{ repository: FE, statuses: { BLOCKED: 1, PLANNED: 1 } }, { repository: BE, statuses: { UNREADABLE: 1 } }]);
+  assert.deepEqual(shown.receipt.issues.map(e => [e.issue, e.status]), [[`${META}#5`, 'CLEAN'], [`${META}#6`, 'BLOCKED'], [`${META}#7`, 'BLOCKED']]);
+  assert.match(shown.receipt.issues[1].blockers.join(), /public words/);
+  assert.deepEqual(shown.receipt.issues[2], { issue: `${META}#7`, status: 'BLOCKED', blockers: ['details withheld (public run)'] }, 'mixed edge');
+  assert.equal(shown.receipt.summary.blocked, 3);
+  assert.match(shown.log, /title=Relationships BLOCKED::ChipIn-one\/chipin-frontend: 1 Issue\(s\)\n/);
+  assert.match(shown.log, /::ChipIn-one\/\.github#6: .*public words/);
+
+  const inside = await run({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: FE });
+  assert.match(inside.text, /the quoted plan/);
+  assert.match(inside.log, /chipin-frontend#1: .*the quoted plan/);
+});
+
+test('public receipt: a public Issue keeps no error text', () => {
+  const META = 'ChipIn-one/.github';
+  const entry = (status, blocker) => ({ issue: `${META}#1`, status, declared: [], blockers: [blocker] });
+  const shown = publicReceipt({ issues: [entry('FAILED', '#123 is open'), entry('UNREADABLE', 'GraphQL -> 502: quoted'), entry('BLOCKED', `Target ${META}#2 is unreadable: a title`), entry('BLOCKED', 'own words')] });
+  assert.deepEqual(shown.issues.map(e => e.blockers[0]), ['details withheld (public run)', 'details withheld (public run), HTTP 502', 'details withheld (public run)', 'own words']);
+});
+
+test('public receipt: the mirror block follows the same rule', () => {
+  const entry = issue => ({ issue, status: 'APPLIED', textAppended: ['x'], blockers: [] });
+  const shown = publicReceipt({ issues: [], mirror: [entry(`${FE}#1`), entry('ChipIn-one/.github#2'), entry('ChipIn-one/unknown#3')] });
+  assert.deepEqual(shown.mirror, [entry('ChipIn-one/.github#2')]);
+  assert.deepEqual(shown.privateMirror, [{ repository: FE, statuses: { APPLIED: 1 } }, { repository: 'ChipIn-one/unknown', statuses: { APPLIED: 1 } }]);
 });
 
 test('intake: relationship flags are create-only and refs are validated', async () => {

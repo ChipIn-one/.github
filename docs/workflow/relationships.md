@@ -71,6 +71,9 @@ write is `READBACK_MISMATCH` (status `FAILED`).
 Issue with a bad declaration does not turn every 30-minute run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same
 comment is updated to "Resolved". Issues that were never blocked get no comment.
 
+**Public output.** In a run of a public repository the receipt and the warnings hold counts per status for private repositories (`privateRepositories`, `privateMirror`), and no details of a public Issue whose entry refers to a private one or carries an error text.
+`visibility` in the registry decides, an unknown repository counts as private ([`public-output.mjs`](../../automation/public-output.mjs)). The bot comment on the Issue says what to fix; a local run prints the full receipt.
+
 ### Rollout
 
 `relationships-reconcile.yml` runs `*/30` and on `workflow_dispatch`. Scheduled runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only

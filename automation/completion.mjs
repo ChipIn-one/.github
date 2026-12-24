@@ -42,6 +42,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { GitHubClient, readProjectSnapshot } from "./github-metadata.mjs";
+import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, OwnError, visibleErrorText, withheldError } from "./public-output.mjs";
 import { AUTOMATIC_COMPLETION_STRATEGIES, loadRegistry, requireRepositoryProfile } from "./registry.mjs";
 import {
   closeIssueAsCompleted,
@@ -2243,7 +2244,7 @@ function formatEarlyCloseComments(block) {
     + failed.map((entry) => "; #" + entry.number + " failed: " + entry.detail).join("");
 }
 
-// Numbers only: this summary is public, the list Issue is not.
+// Numbers only, never titles.
 function formatReleasedOpenList(block) {
   const outcome = block.failed ? "failed: " + block.failed
     : block.action + (block.issue ? " (Issue #" + block.issue + ")" : "") + ", " + block.listed.length + " Issue(s) listed";
@@ -2293,6 +2294,77 @@ export function formatCompletionSummary(receipt) {
   return lines.join("\n") + "\n";
 }
 
+const countBy = (values) => [...values.reduce((counts, value) => counts.set(value, (counts.get(value) ?? 0) + 1), new Map())];
+
+// The summary of a private repository in a public run: counts per result code, no Issue numbers, links or diagnostics.
+function formatCompletionCounts(receipt) {
+  const results = receipt.results ?? [];
+  const early = receipt.earlyCloseComments;
+  const list = receipt.releasedOpenList;
+  const evidence = receipt.productionEvidence;
+  const awaiting = receipt.awaitingRelease;
+  return [
+    "# Completion " + receipt.repository + " (" + receipt.strategy + ")",
+    "",
+    "- Evaluated open Issues: " + results.length,
+    "- Awaiting release: " + (awaiting?.enabled
+      ? "set " + awaiting.updated.length + ", unchanged " + awaiting.skipped + ", failed " + (awaiting.failed ?? []).length : "off"),
+    "- Early close comments: " + (early?.enabled
+      ? "created " + early.created.length + ", updated " + early.updated.length + ", unchanged " + early.unchanged + ", failed " + (early.failed ?? []).length : "off"),
+    ...(list ? ["- Released but still open list: " + (list.failed ? "failed" : list.listed.length + " Issue(s) listed") + ", " + list.unjudged.length + " not judged"] : []),
+    ...(evidence ? ["- Production evidence: " + evidence.deploymentsRead + " deployment(s) read, " + (evidence.checked ?? []).length + " checked, "
+      + (evidence.checked ?? []).filter((row) => row.valid).length + " valid"] : []),
+    "",
+    "| Result | Issues |",
+    "| --- | --- |",
+    ...countBy(results.map((result) => result.decision.code)).map(([code, count]) => "| " + code + " | " + count + " |"),
+  ].join("\n") + "\n";
+}
+
+/**
+ * What a run publishes: the summary, the failure lines (exit 1), the warnings and the receipt. A public run shows counts for a private
+ * repository; for a public one it withholds error texts and each diagnostic that refers to a private repository. `receipt` is
+ * what `--output` writes.
+ */
+export function completionOutput(receipt, { env = process.env, registry = loadRegistry() } = {}) {
+  const early = receipt.earlyCloseComments?.failed ?? [];
+  const warn = (text) => "::warning title=Early close comment failed::" + text;
+  const publicRun = isPublicRun(env, registry);
+  if (publicRun && !receipt.skipped && !isPublicRepository(receipt.repository, registry)) {
+    const awaitingFailed = (receipt.awaitingRelease?.failed ?? []).length;
+    return {
+      summary: formatCompletionCounts(receipt),
+      failures: [
+        ...(awaitingFailed > 0 ? ["Awaiting release write failed for " + awaitingFailed + " Issue(s) of " + receipt.repository] : []),
+        ...(receipt.releasedOpenList?.failed ? ["Released but still open list failed for " + receipt.repository] : []),
+      ],
+      warnings: early.length > 0 ? [warn(early.length + " Issue(s) of " + receipt.repository)] : [],
+      receipt: {
+        contract: receipt.contract, repository: receipt.repository, strategy: receipt.strategy,
+        counts: Object.fromEntries(countBy((receipt.results ?? []).map((result) => result.decision.code))), note: WITHHELD,
+      },
+    };
+  }
+  const safe = (text) => (publicRun && !isPublishable(String(text ?? ""), registry) ? withheldError(text) : text);
+  const safeError = (text) => (publicRun ? withheldError(text) : text);
+  const shown = receipt.skipped ? receipt : {
+    ...receipt,
+    results: (receipt.results ?? []).map((result) => ({ ...result, decision: { ...result.decision, detail: safe(result.decision.detail) } })),
+    ...(receipt.earlyCloseComments ? { earlyCloseComments: { ...receipt.earlyCloseComments,
+      failed: early.map((entry) => ({ ...entry, detail: safeError(entry.detail) })),
+      ...(receipt.earlyCloseComments.skipped ? { skipped: safe(receipt.earlyCloseComments.skipped) } : {}) } } : {}),
+    ...(receipt.productionEvidence?.checked ? { productionEvidence: { ...receipt.productionEvidence,
+      checked: receipt.productionEvidence.checked.map((row) => (row.reason ? { ...row, reason: safe(row.reason) } : row)) } } : {}),
+    ...(receipt.releasedOpenList?.failed ? { releasedOpenList: { ...receipt.releasedOpenList, failed: safeError(receipt.releasedOpenList.failed) } } : {}),
+  };
+  return {
+    receipt: shown,
+    summary: formatCompletionSummary(shown),
+    failures: completionFailures(shown),
+    warnings: (shown.earlyCloseComments?.failed ?? []).map((entry) => warn("#" + entry.number + ": " + entry.detail.replaceAll("\n", " "))),
+  };
+}
+
 function parseArgs(argv) {
   const args = new Map();
   for (let index = 0; index < argv.length; index += 1) {
@@ -2330,33 +2402,31 @@ export function completionFailures(receipt) {
   ];
 }
 
-async function main() {
-  if (process.env.CHIPIN_COMPLETION_WRITE !== "1") {
-    throw new Error("CHIPIN_COMPLETION_WRITE=1 is required");
+export async function main(argv = process.argv.slice(2), env = process.env, overrides = {}) {
+  const { stdout = process.stdout, stderr = process.stderr } = overrides;
+  if (env.CHIPIN_COMPLETION_WRITE !== "1") {
+    throw new OwnError("CHIPIN_COMPLETION_WRITE=1 is required");
   }
-  const token = process.env.CHIPIN_CANONICAL_WRITE_TOKEN;
-  if (!token) throw new Error("CHIPIN_CANONICAL_WRITE_TOKEN is required");
+  const token = env.CHIPIN_CANONICAL_WRITE_TOKEN;
+  if (!token) throw new OwnError("CHIPIN_CANONICAL_WRITE_TOKEN is required");
 
-  const args = parseArgs(process.argv.slice(2));
-  const repository = args.get("--repository") ?? process.env.GITHUB_REPOSITORY ?? null;
-  if (!repository) throw new Error("--repository owner/name (or GITHUB_REPOSITORY) is required");
+  const args = parseArgs(argv);
+  const repository = args.get("--repository") ?? env.GITHUB_REPOSITORY ?? null;
+  if (!repository) throw new OwnError("--repository owner/name (or GITHUB_REPOSITORY) is required");
 
-  const receipt = await runCompletion(new GitHubClient(token), { repository, ...completionOptionsFromEnv(process.env) });
-  const summary = formatCompletionSummary(receipt);
+  const receipt = await (overrides.run ?? runCompletion)(overrides.client ?? new GitHubClient(token), { repository, ...completionOptionsFromEnv(env) });
+  const { summary, failures, warnings, receipt: published } = completionOutput(receipt, { env });
   const notice = completionSkipNotice(receipt);
-  if (notice) process.stdout.write(notice + "\n");
-  process.stdout.write(summary);
-  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
-  if (args.get("--output")) fs.writeFileSync(args.get("--output"), JSON.stringify(receipt, null, 2) + "\n", "utf8");
-  for (const failure of completionFailures(receipt)) {
-    process.stderr.write(failure + "\n");
+  if (notice) stdout.write(notice + "\n");
+  stdout.write(summary);
+  if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, summary, "utf8");
+  if (args.get("--output")) fs.writeFileSync(args.get("--output"), JSON.stringify(published, null, 2) + "\n", "utf8");
+  for (const failure of failures) {
+    stderr.write(failure + "\n");
     process.exitCode = 1;
   }
   // a failed early close comment never fails the run (the closes are done); it is annotated for the run page
-  for (const entry of receipt.earlyCloseComments?.failed ?? []) {
-    process.stdout.write("::warning title=Early close comment failed::#" + entry.number + ": "
-      + entry.detail.replaceAll("\n", " ") + "\n");
-  }
+  for (const warning of warnings) stdout.write(warning + "\n");
 }
 
 const isMainModule = process.argv[1]
@@ -2364,7 +2434,9 @@ const isMainModule = process.argv[1]
 
 if (isMainModule) {
   main().catch((error) => {
-    process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n");
+    const index = process.argv.indexOf("--repository");
+    process.stderr.write(visibleErrorText(error, index > 0 ? process.argv[index + 1] : process.env.GITHUB_REPOSITORY,
+      { text: error instanceof Error ? error.stack ?? error.message : String(error) }) + "\n");
     process.exitCode = 1;
   });
 }

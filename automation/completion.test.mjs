@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
   AWAITING_RELEASE_STATUS,
   CompletionBlocked,
+  completionOutput,
   completionSkipNotice,
   RECEIPT_MAX_PAGES,
   RECEIPT_PAGE_SIZE,
@@ -18,6 +21,7 @@ import {
   evaluateIssueForDeploymentReceiptCompletion,
   evaluateIssueForIntegrationCompletion,
   formatCompletionSummary,
+  main,
   projectStatusCoordinates,
   readBranchHead,
   readCommentAuthor,
@@ -574,6 +578,97 @@ test("summary names repository and strategy and escapes the diagnostic", () => {
   assert.match(summary, /Project #5 reconciliation: off/u);
   assert.match(summary, /\| \[#1\]\(https:\/\/github\.com\/ChipIn-one\/\.github\/issues\/1\) \| closed-completed \| a \\\| b c \|/u);
   assert.match(summary, /\| #2 \| missing-development \| x \|/u);
+});
+
+test("a public run prints counts for a private repository and withholds mixed diagnostics of a public one", () => {
+  const env = { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: ORG };
+  const receipt = (repository) => ({
+    repository, strategy: "deployment-receipt", projectNumber: 5, projectReconciliation: true,
+    awaitingRelease: { enabled: true, updated: [71], skipped: 0, failed: [72] },
+    earlyCloseComments: { enabled: true, created: [], updated: [], unchanged: 0, failed: [{ number: 73, detail: "quoted answer of " + FE }],
+      skipped: "unreadable: quoted answer of " + FE },
+    releasedOpenList: { enabled: true, action: "updated", issue: 74, listed: [75], unjudged: [], failed: "quoted answer of " + FE },
+    productionEvidence: { environment: "Production", creator: "x", deploymentsRead: 3, checked: [{ valid: true, deploymentId: 76, sha: "abcdef0123", statusId: 77 },
+      { valid: false, reason: "unreadable: quoted answer of " + FE }] },
+    results: [
+      { issue: { number: 78, url: "https://github.com/" + repository + "/issues/78" }, decision: { code: "open-blockers", detail: "Blocked by " + FE + "#79" } },
+      { issue: { number: 80 }, decision: { code: "missing-development", detail: "own words" } },
+    ],
+  });
+  const lines = (output) => [output.summary, ...output.failures, ...output.warnings].join("\n");
+
+  for (const repository of [FE, "ChipIn-one/unknown"]) {
+    const text = lines(completionOutput(receipt(repository), { env }));
+    assert.doesNotMatch(text, /7\d|80|abcdef|quoted|own words/u, repository);
+    assert.match(text, /\| open-blockers \| 1 \|/u);
+    assert.match(text, /Awaiting release write failed for 1 Issue\(s\) of/u);
+    assert.match(text, /::warning title=Early close comment failed::1 Issue\(s\) of/u);
+    assert.match(text, /Released but still open list failed/u);
+  }
+  const mixedOutput = completionOutput(receipt(ORG), { env });
+  assert.doesNotMatch(JSON.stringify(mixedOutput.receipt), /quoted/u);
+  const mixed = lines(mixedOutput);
+  assert.doesNotMatch(mixed, /#79|quoted/u);
+  assert.match(mixed, /\| open-blockers \| details withheld \(public run\) \|/u);
+  assert.match(mixed, /\| #80 \| missing-development \| own words \|/u);
+
+  const inside = completionOutput(receipt(FE), { env: { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: FE } });
+  assert.equal(inside.summary, formatCompletionSummary(receipt(FE)));
+  assert.match(lines(inside), /Blocked by ChipIn-one\/chipin-frontend#79/u);
+});
+
+// The CLI with everything it publishes: stdout, stderr, the step summary and `--output`.
+async function runCli(env, overrides, repository) {
+  const directory = await mkdtemp(join(tmpdir(), "completion-"));
+  const saved = process.exitCode;
+  const out = { stdout: "", stderr: "" };
+  const sink = (name) => ({ write: (text) => { out[name] += text; } });
+  try {
+    await main(["--repository", repository, "--output", join(directory, "receipt.json")], {
+      CHIPIN_COMPLETION_WRITE: "1", CHIPIN_CANONICAL_WRITE_TOKEN: "x", CHIPIN_COMPLETION_PROJECT_RECONCILE: "0",
+      GITHUB_STEP_SUMMARY: join(directory, "summary.md"), ...env,
+    }, { ...overrides, stdout: sink("stdout"), stderr: sink("stderr") });
+    out.exitCode = process.exitCode;
+    out.summary = await readFile(join(directory, "summary.md"), "utf8");
+    out.receipt = await readFile(join(directory, "receipt.json"), "utf8");
+  } finally {
+    process.exitCode = saved;
+    await rm(directory, { recursive: true, force: true });
+  }
+  return out;
+}
+
+test("CLI: stdout, stderr, the step summary and --output of a public run hold counts for a private repository", async () => {
+  const run = async () => ({
+    contract: "c", repository: FE, strategy: "deployment-receipt", projectNumber: 5, projectReconciliation: true,
+    awaitingRelease: { enabled: true, updated: [], skipped: 0, failed: [72] },
+    earlyCloseComments: { enabled: true, created: [], updated: [], unchanged: 0, failed: [{ number: 73, detail: "quoted" }] },
+    releasedOpenList: { enabled: true, listed: [74], unjudged: [], failed: "quoted" },
+    results: [{ issue: { number: 78 }, decision: { code: "open-blockers", detail: "quoted" } }],
+  });
+  const shown = await runCli({ GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: ORG }, { run }, FE);
+  for (const name of ["stdout", "stderr", "summary", "receipt"]) assert.doesNotMatch(shown[name], /#?7[2348]|quoted/u, name);
+  assert.ok(shown.stdout.startsWith(shown.summary));
+  assert.match(shown.summary, /\| open-blockers \| 1 \|/u);
+  assert.match(shown.stderr, /failed for 1 Issue\(s\)[^]*list failed for/u);
+  assert.match(shown.stdout, /::warning title=Early close comment failed::1 Issue/u);
+  assert.deepEqual(JSON.parse(shown.receipt).counts, { "open-blockers": 1 });
+  assert.equal(shown.exitCode, 1);
+
+  const inside = await runCli({ GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: FE }, { run }, FE);
+  assert.match(inside.stderr, /#72[^]*quoted/u);
+  assert.match(inside.summary, /\| #78 \| open-blockers \| quoted \|/u);
+  assert.equal(JSON.parse(inside.receipt).results.length, 1);
+});
+
+test("CLI: a real sweep of the public repository prints its rows and withholds error texts", async () => {
+  const env = { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: ORG };
+  const closed = await runCli(env, { client: fakeClient() }, ORG);
+  assert.match(closed.summary, /Closed as completed: 1/u);
+  assert.match(closed.summary, /\| closed-completed \| .*master/u);
+  const failing = await runCli(env, { client: fakeClient({ compareError: "GraphQL -> 502: quoted private title" }) }, ORG);
+  assert.match(failing.summary, /details withheld \(public run\), HTTP 502/u);
+  for (const text of [failing.stdout, failing.summary, failing.receipt]) assert.doesNotMatch(text, /quoted private title/u);
 });
 
 test("registry: .github and the knowledge base are automatic integration-merge, backend is automatic deployment-receipt", () => {

@@ -10,7 +10,7 @@
 # (chipin-frontend#1398, .github#348). It moves Todo / In Progress to
 # `Awaiting release` for merged but not yet released work (the repository GITHUB_TOKEN cannot write the org Project).
 # After the closing pass it keeps one Issue in chipin-frontend (label `waits-owner`) with the released Issues it did not
-# close and why (.github#387). This log is public and that repository is private: only Issue numbers are printed here.
+# close and why (.github#387). This log is public and that repository is private: only counts per result are printed here.
 # Latency (.github#228): within minutes of a release when chipin-frontend's release-followup.yml sends the Workers app
 # receipt after a successful release-after-promote.yml run as repository_dispatch `frontend-production-deployed`
 # (chipin-frontend#559, .github#337); otherwise on the

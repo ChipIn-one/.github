@@ -9,6 +9,7 @@ import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitHubClient, projectReadBudget, readProjectItemsPage } from './github-metadata.mjs';
 import { isKnownAccount } from './known-accounts.mjs';
+import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
 import { ReleaseBlocked, githubStore, planRelease, sortedVersionTags } from './release.mjs';
 import {
@@ -58,7 +59,7 @@ export function extractPins(workflows) {
 }
 
 const ADMISSION_CORE = [/^automation\/issue-admission[a-z-]*\.mjs$/, /^automation\/github-metadata\.mjs$/, /^automation\/registry\.mjs$/,
-  /^automation\/relationships\.mjs$/, /^automation\/metadata-migration\.config\.json$/, /^workflow-registry\.yaml$/];
+  /^automation\/public-output\.mjs$/, /^automation\/relationships\.mjs$/, /^automation\/metadata-migration\.config\.json$/, /^workflow-registry\.yaml$/];
 const TOUCHES = {
   'issue-admission-action': [/^automation\/issue-admission-action\//, ...ADMISSION_CORE],
   'development-link-action': [/^automation\/development-link(-action\/|\.mjs$)/, ...ADMISSION_CORE],
@@ -1135,29 +1136,44 @@ export class GitHubConformanceSource {
 // CLI
 // ---------------------------------------------------------------------------
 
+// The report a public run may show: status and counts for private repositories, and no error text or
+// reference to a private repository in the row of a public one. The full report goes only to `--full-report`, which the upsert step reads and nothing uploads.
+export function publicReport(report, registry = loadRegistry()) {
+  const visible = f => (isPublishable(f, registry) ? f : { ...f, message: withheldError(f.message), remediation: WITHHELD });
+  return {
+    ...report,
+    ...(report.unregisteredError ? { unregisteredError: withheldError(report.unregisteredError) } : {}),
+    repositories: report.repositories.map(r => (isPublicRepository(r.repository, registry)
+      ? { ...r, findings: r.findings.map(visible), notes: r.notes.map(visible), ...(r.error ? { error: withheldError(r.error) } : {}) }
+      : { repository: r.repository, kind: r.kind, status: r.status, counts: { drift: r.findings.length, notes: r.notes.length }, checkedAt: r.checkedAt })),
+  };
+}
+
 export function renderSummary(report) {
   const lines = [`## Conformance audit (${report.standardVersion}, latest tag ${report.latestTag ?? 'none'})`, '', '| Repository | Status | Drift | Notes |', '| --- | --- | --- | --- |'];
-  for (const r of report.repositories) lines.push(`| ${r.repository} | ${r.status} | ${r.findings.length} | ${r.notes?.length ?? 0} |`);
-  for (const r of report.repositories.filter(x => x.findings.length)) lines.push('', `### ${r.repository}`, ...r.findings.map(f => `- **${f.check}** ${f.message}`));
-  for (const r of report.repositories.filter(x => x.status === 'UNREADABLE')) lines.push('', `### ${r.repository} UNREADABLE`, `- ${r.error}`);
+  for (const r of report.repositories) lines.push(`| ${r.repository} | ${r.status} | ${r.counts?.drift ?? r.findings.length} | ${r.counts?.notes ?? r.notes?.length ?? 0} |`);
+  for (const r of report.repositories.filter(x => x.findings?.length)) lines.push('', `### ${r.repository}`, ...r.findings.map(f => `- **${f.check}** ${f.message}`));
+  for (const r of report.repositories.filter(x => x.status === 'UNREADABLE')) lines.push('', `### ${r.repository} UNREADABLE`, `- ${r.error ?? WITHHELD}`);
   if (report.unregistered.length) lines.push('', '### UNREGISTERED (no action)', ...report.unregistered.map(n => `- ${n}`));
   return `${lines.join('\n')}\n`;
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, overrides = {}) {
   const [command, ...rest] = argv;
-  const opt = { repositories: [], apply: false, activate: null, output: null, summary: null, report: null, dir: null };
+  const opt = { repositories: [], apply: false, activate: null, output: null, summary: null, report: null, dir: null, 'full-report': null };
   for (let i = 0; i < rest.length; i += 1) {
     const flag = rest[i];
     if (flag === '--apply') opt.apply = true;
     else if (flag === '--repository') opt.repositories.push(rest[++i]);
-    else if (['--activate', '--output', '--summary', '--report', '--dir'].includes(flag)) opt[flag.slice(2)] = rest[++i];
+    else if (['--activate', '--output', '--summary', '--report', '--dir', '--full-report'].includes(flag)) opt[flag.slice(2)] = rest[++i];
     else throw new Error(`unknown argument ${flag}`);
   }
   const write = overrides.writeFile ?? writeFile;
   if (command === 'audit') {
     const source = overrides.source ?? new GitHubConformanceSource(new GitHubClient(env.GITHUB_TOKEN));
-    const report = await audit({ source, repositories: opt.repositories.length ? opt.repositories : null });
+    const full = await audit({ source, repositories: opt.repositories.length ? opt.repositories : null });
+    if (opt['full-report']) await write(opt['full-report'], JSON.stringify(full, null, 2) + '\n', { mode: 0o600 });
+    const report = isPublicRun(env) ? publicReport(full) : full;
     if (opt.dir) for (const r of report.repositories) await write(`${opt.dir}/conformance-${r.repository.split('/')[1].replace(/^\./, 'dot-')}.json`, JSON.stringify({ ...r, standardVersion: report.standardVersion, latestTag: report.latestTag }, null, 2) + '\n');
     if (opt.output) await write(opt.output, JSON.stringify(report, null, 2) + '\n');
     if (opt.summary) await write(opt.summary, renderSummary(report));
@@ -1180,5 +1196,5 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(error => { process.stderr.write(`CONFORMANCE BLOCKED: ${error.message}\n`); process.exitCode = 2; });
+  main().catch(error => { process.stderr.write(`CONFORMANCE BLOCKED: ${visibleErrorText(error, SHARED)}\n`); process.exitCode = 2; });
 }

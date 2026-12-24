@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { GitHubClient } from './github-metadata.mjs';
 import { inertText } from './inert-text.mjs';
 import { isKnownAccount } from './known-accounts.mjs';
+import { isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, listRepositories, loadRegistry } from './registry.mjs';
 
 export const RELATIONSHIPS_CONTRACT = 'chipin-relationships/v1';
@@ -556,6 +557,39 @@ export async function reconcile({ store, registry = loadRegistry(), mode = 'plan
   return receipt;
 }
 
+// The receipt and warnings a public run may show: counts per status for private repositories, and no details of a public
+// Issue whose entry refers to a private one or carries an error text (the bot comment on the Issue itself says what to fix).
+export function publicReceipt(receipt, registry = loadRegistry()) {
+  const split = entries => {
+    const issues = [];
+    const counts = new Map();
+    for (const entry of entries) {
+      const repository = entry.issue.split('#')[0];
+      if (isPublicRepository(repository, registry)) {
+        const whole = !['FAILED', 'UNREADABLE'].includes(entry.status) && isPublishable(entry, registry);
+        issues.push(whole ? entry : { issue: entry.issue, status: entry.status, blockers: [withheldError(entry.blockers)] });
+        continue;
+      }
+      const statuses = counts.get(repository) ?? {};
+      statuses[entry.status] = (statuses[entry.status] ?? 0) + 1;
+      counts.set(repository, statuses);
+    }
+    return { issues, privateRepositories: [...counts].map(([repository, statuses]) => ({ repository, statuses })) };
+  };
+  const mirror = receipt.mirror ? split(receipt.mirror) : null;
+  return { ...receipt, ...split(receipt.issues), ...(mirror ? { mirror: mirror.issues, privateMirror: mirror.privateRepositories } : {}) };
+}
+
+export function reconcileWarnings(receipt) {
+  const failing = ['BLOCKED', 'FAILED', 'UNREADABLE'];
+  return [
+    ...receipt.issues.filter(e => e.status === 'BLOCKED' || e.status === 'FAILED')
+      .map(e => `::warning title=Relationships ${e.status}::${e.issue}: ${e.blockers.join(' | ').slice(0, 400)}`),
+    ...(receipt.privateRepositories ?? []).flatMap(({ repository, statuses }) => failing.filter(status => statuses[status])
+      .map(status => `::warning title=Relationships ${status}::${repository}: ${status === 'UNREADABLE' ? 'the repository could not be read' : `${statuses[status]} Issue(s)`}`)),
+  ];
+}
+
 // Declare edges for one Issue in one apply: validates everything first, writes edges, then the lines.
 export async function declare({ store, registry = loadRegistry(), issue, additions, apply = false }) {
   const self = parseIssueRef(issue).canonical;
@@ -619,9 +653,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
   if (args.command === 'reconcile') {
     result = await reconcile({ store, mode: args.apply ? 'apply' : 'plan', repositories: args.repositories.length ? args.repositories : null, writeText: args.textSync });
     process.exitCode = result.outcome === 'FAILED' ? 2 : 0;
-    for (const entry of result.issues.filter(e => e.status === 'BLOCKED' || e.status === 'FAILED')) {
-      process.stdout.write(`::warning title=Relationships ${entry.status}::${entry.issue}: ${entry.blockers.join(' | ').slice(0, 400)}\n`);
-    }
+    if (isPublicRun(env)) result = publicReceipt(result);
+    for (const warning of reconcileWarnings(result)) process.stdout.write(warning + '\n');
   } else {
     if (!args.issue || !args.additions.length) throw new RelationshipError('USAGE', 'declare needs --issue and at least one edge flag');
     result = await declare({ store, issue: args.issue, additions: args.additions, apply: args.apply });
@@ -635,7 +668,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(error => {
-    process.stderr.write(`RELATIONSHIPS BLOCKED: ${error.message}\n`);
+    process.stderr.write(`RELATIONSHIPS BLOCKED: ${visibleErrorText(error, process.env.GITHUB_REPOSITORY)}\n`);
     process.exitCode = 2;
   });
 }
