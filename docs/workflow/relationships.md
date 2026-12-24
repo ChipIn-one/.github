@@ -47,7 +47,7 @@ Flags are repeatable: `--blocked-by`, `--blocks`, `--relates-to`, `--parent`. `i
 
 ## Reconciler
 
-`automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (after each successful intake run, on a schedule and by `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
+`automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (after successful intake runs, on a schedule and by `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
 
 - reads open Issues of registry repositories whose `relationships` capability is not `off`, parses the declarations and compares them with the native state;
 - acts only on Issues whose author is a known account (a registry `owner` or `github-actions[bot]`): any other open Issue is skipped and counted in `summary.skipped`, and no new edge is written to it from another Issue;
@@ -76,7 +76,7 @@ comment is updated to "Resolved". Issues that were never blocked get no comment.
 
 ### Rollout
 
-`relationships-reconcile.yml` runs a few minutes after each successful run of the issue metadata finalizer or the connector bridge, on a schedule and on `workflow_dispatch`. The cron says hourly, but GitHub starts scheduled runs far less often than written: in December 2026 about three times a day ([#397](https://github.com/ChipIn-one/.github/issues/397)). So a `## Dependencies` line edited by hand can wait most of a day; to have it sooner, dispatch the workflow. Scheduled and intake-started runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only
+`relationships-reconcile.yml` runs 10 minutes or more after a successful run of the issue metadata finalizer (also a plan without writes) or the connector bridge, at most one such scan per 10 minutes, on a schedule and on `workflow_dispatch`. The cron says hourly, but GitHub starts scheduled runs far less often than written: in December 2026 about three times a day ([#397](https://github.com/ChipIn-one/.github/issues/397)). So a `## Dependencies` line edited by hand can wait most of a day; to have it sooner, dispatch the workflow. Scheduled and intake-started runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only
 with `apply=true`. Writes use `CHIPIN_ISSUE_WRITE_TOKEN` and need `--activate relationships-v1` plus `CHIPIN_RELATIONSHIPS_WRITE=1`. The live acceptance in #152 confirmed that the token writes
 cross-repository edges; setting the variable is the owner's decision in [#188](https://github.com/ChipIn-one/.github/issues/188). A 403 ends as a `FAILED` receipt with the diagnostic and is never worked around.
 

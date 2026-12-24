@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   MAX_PENDING_MS,
+  PENDING_RETRY_GAP_MS,
   TRUSTED_ACTORS,
   buildIntakeArgs,
   drainQueue,
@@ -442,13 +443,24 @@ test('a request still pending after MAX_PENDING_MS is reported BLOCKED and its c
   };
   const stillPending = async (argv) => ({ issue: argv[2], action: 'pending-readback', blockers: [], receipt: null, applied: [], pending: { code: 'PROJECT_MEMBERSHIP_READBACK_PENDING', detail: 'lag' } });
 
-  const drain = (client) => drainQueue({ config, queueClient: client, writeToken: 'w', intakeRunner: stillPending, state: 'open', now: () => NOW });
+  let attempts = 0;
+  const drain = (client) => drainQueue({ config, queueClient: client, writeToken: 'w', intakeRunner: (argv) => { attempts += 1; return stillPending(argv); }, state: 'open', now: () => NOW });
 
   // no result yet, or many retries in a short time: the number of runs does not matter
-  for (const ages of [[], [3 * HOUR - 1], Array.from({ length: 12 }, (_, index) => index * 60_000)]) {
+  for (const ages of [[], [3 * HOUR - 1], Array.from({ length: 12 }, (_, index) => (index + 5) * 60_000)]) {
     const early = makeClient(ages);
     assert.equal((await drain(early.client)).outcome, 'pending', JSON.stringify(ages));
     assert.ok(!early.calls.some((call) => call.includes('/issues/140 PATCH')), 'still retrying: Issue stays open');
+  }
+  // a fresh PENDING result is not repeated: no intake run, no comment, the Issue stays open
+  const GAP = PENDING_RETRY_GAP_MS;
+  assert.equal(GAP, 5 * 60_000);
+  for (const [ages, tried] of [[[GAP - 1], 0], [[2 * HOUR, 0], 0], [[GAP], 1], [[GAP * 2], 1], [[GAP - 1, 3 * HOUR - 1], 0], [[GAP - 1, 3 * HOUR], 1]]) {
+    attempts = 0;
+    const { client, calls } = makeClient(ages);
+    const summary = await drain(client);
+    assert.equal(attempts, tried, JSON.stringify(ages));
+    if (tried === 0) assert.deepEqual([summary.outcome, summary.entries.map((entry) => entry.status), calls], ['pending', ['pending'], []]);
   }
   // the first result counts, not the newest; one that has no readable date does not switch the limit off
   for (const ages of [[3 * HOUR], [8 * HOUR, 60_000], [undefined]]) {

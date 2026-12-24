@@ -32,7 +32,12 @@ jobs:
   # Outside the write group, so the wait holds nobody up. A replaced waiting job loses nothing: the later one sees the
   # same open control Issues, and a burst of intake runs keeps one runner busy, not many.
   wait:
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped'
+    # Runs of this repository only.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["workflow_dispatch","issues"]'), github.event.workflow_run.event) &&
+      github.event.workflow_run.conclusion != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -43,6 +48,7 @@ jobs:
     outputs:
       open: ${{ steps.look.outputs.open }}
     steps:
+      # The authors are TRUSTED_ACTORS of automation/issue-intake-request.mjs (asserted by workflow-runs.test.mjs).
       - name: Look for open control Issues and give the read-back time
         id: look
         env:
@@ -50,7 +56,8 @@ jobs:
         run: |
           set -euo pipefail
           numbers="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
-            --jq '.[] | select(.pull_request == null and (.title | startswith("[issue-intake] "))) | .number')"
+            --jq '.[] | select(.pull_request == null and (.title | startswith("[issue-intake] "))
+              and (.user.login | IN("syllik", "github-actions[bot]"))) | .number')"
           if [[ -z "$numbers" ]]; then
             echo "No open control Issue; nothing to retry."
             echo "open=false" >> "$GITHUB_OUTPUT"

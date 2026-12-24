@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { workflowTriggers } from './conformance.mjs';
+import { PENDING_RETRY_GAP_MS, TRUSTED_ACTORS } from './issue-intake-request.mjs';
 
 const directory = new URL('../.github/workflows/', import.meta.url);
 const workflows = readdirSync(directory).filter((file) => /\.ya?ml$/.test(file)).map((file) => {
@@ -25,6 +26,14 @@ function block(text, head) {
 const jobs = (text) => [...block(text, /^jobs:$/).matchAll(/^ {2}([\w-]+):$/gm)].map(([, id]) => [id, block(text, new RegExp(`^  ${id}:$`))]);
 /** The workflow names that start this workflow through workflow_run. */
 const startedBy = ({ text }) => [...(block(block(text, /^on:$/) ?? '', /^ {2}workflow_run:$/) ?? '').matchAll(/^ {6}- (.+)$/gm)].map(([, name]) => name).filter((name) => name !== 'completed' && name !== 'master');
+/** The whole condition of a job, on one line. */
+function condition(job) {
+  const inline = /^ {4}if: (?!>-)(.+)$/m.exec(job)?.[1];
+  return inline ?? block(job, /^ {4}if: >-$/).split('\n').map((line) => line.trim()).join(' ').trim();
+}
+const job = (file, id) => Object.fromEntries(jobs(byFile(file).text))[id];
+/** The part of a job (or workflow) below a key, without comments, e.g. its permissions. */
+const under = (text, key) => (block(text, key) ?? '').split('\n').map((line) => line.replace(/ +#.*$/, '').trim()).filter(Boolean);
 /** The shell text of the step with this id. */
 function script(text, id) {
   const step = text.slice(text.indexOf(`        id: ${id}\n`));
@@ -90,10 +99,13 @@ test('a failure of every workflow that runs without a pull request reaches Slack
   assert.deepEqual([...listed, ...Object.keys(NOT_REPORTED)].sort(), needed.map(({ name }) => name).sort());
   assert.equal(new Set(workflows.map(({ name }) => name)).size, workflows.length, 'names are unique');
 
-  const condition = block(failures.text, /^ {4}if: >-$/);
-  const lists = [...condition.matchAll(/contains\(fromJSON\('(\[[^']*\])'\), github\.event\.workflow_run\.(\w+)\)/g)].map(([, list, field]) => [field, JSON.parse(list)]);
-  assert.deepEqual(lists, [['event', REPORTED], ['conclusion', ['failure', 'timed_out', 'startup_failure']]]);
-  assert.match(condition, /head_branch == 'master' &&\n.*head_repository\.full_name == github\.repository &&/);
+  assert.equal(condition(job('master-failures.yml', 'notify')), "github.event.workflow_run.head_branch == 'master'"
+    + ' && github.event.workflow_run.head_repository.full_name == github.repository'
+    + ` && contains(fromJSON('${JSON.stringify(REPORTED)}'), github.event.workflow_run.event)`
+    + ` && contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)`);
+  const trigger = block(block(failures.text, /^on:$/), /^ {2}workflow_run:$/);
+  assert.deepEqual(under(trigger, /^ {4}types:$/), ['- completed']);
+  assert.deepEqual(under(trigger, /^ {4}branches:$/), ['- master']);
 });
 
 test('the failure message holds the workflow name, event, conclusion, commit and links, and a missing webhook is a warning', () => {
@@ -104,6 +116,9 @@ test('the failure message holds the workflow name, event, conclusion, commit and
   const env = block(text, /^ {8}env:$/);
   assert.deepEqual([...env.matchAll(/^ {10}(\w+): /gm)].map(([, name]) => name), ['WORKFLOW', 'EVENT', 'CONCLUSION', 'SHA', 'COMMIT_URL', 'RUN_URL']);
   assert.deepEqual([...new Set([...text.matchAll(/workflow_run\.([\w.]+) \}\}/g)].map(([, field]) => field))].sort(), ['conclusion', 'event', 'head_sha', 'html_url', 'name']);
+  const uses = [...text.matchAll(/^ +(?:- )?uses: (\S+)/gm)].map(([, action]) => action);
+  assert.equal(uses.length, 1);
+  assert.match(uses[0], /^ChipIn-one\/\.github\/automation\/slack-notify-action@[0-9a-f]{40}$/);
   assert.match(text, /webhook-url: \$\{\{ secrets\.SLACK_WEBHOOK_CI \}\}/);
   assert.match(text, /if: steps\.slack\.outputs\.result == 'skipped'\n {8}run: echo "::warning title=/);
 
@@ -143,6 +158,18 @@ test('a job that writes ends a hang as a failure, not as cancelled', () => {
   }
 });
 
+test('a job that sleeps has time to end', () => {
+  const sleeping = workflows.flatMap(({ file, text }) => jobs(text).map(([id, body]) => [`${file} ${id}`, body])).filter(([, body]) => /\bsleep \d/.test(body));
+  assert.deepEqual(sleeping.map(([where]) => where), ['issue-intake-drain-retry.yml wait', 'relationships-reconcile.yml settle']);
+  for (const [where, body] of sleeping) {
+    const seconds = Number(/\bsleep (\d+)$/m.exec(body)[1]);
+    assert.equal(seconds, 600, where);
+    assert.ok(seconds + 120 <= 60 * Number(/^ {4}timeout-minutes: (\d+)/m.exec(body)[1]), where);
+    // the follow-up must not find the last PENDING result still fresh
+    assert.ok(seconds * 1000 > PENDING_RETRY_GAP_MS, where);
+  }
+});
+
 test('workflows that start each other cannot run in a circle', () => {
   const names = new Set(workflows.map(({ name }) => name));
   const next = new Map(workflows.map(({ name }) => [name, workflows.filter((other) => startedBy(other).includes(name)).map((other) => other.name)]));
@@ -163,27 +190,44 @@ test('workflows that start each other cannot run in a circle', () => {
   assert.deepEqual(byFile('relationships-reconcile.yml').triggers, ['schedule', 'workflow_run', 'workflow_dispatch']);
 });
 
-test('the follow-up drain waits once and only for an open control Issue', () => {
-  const { text } = byFile('issue-intake-drain-retry.yml');
-  const [[waitId, wait], [drainId, drain]] = jobs(text);
-  assert.deepEqual([waitId, drainId], ['wait', 'drain']);
-  assert.match(wait, /^ {4}if: github\.event_name == 'workflow_run' && github\.event\.workflow_run\.conclusion != 'skipped'$/m);
+const SOURCE = "github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository"
+  + ` && contains(fromJSON('["workflow_dispatch","issues"]'), github.event.workflow_run.event)`;
+
+test('the follow-up drain waits once and only for an open control Issue of a trusted author', () => {
+  const file = 'issue-intake-drain-retry.yml';
+  const [wait, drain] = [job(file, 'wait'), job(file, 'drain')];
+  assert.equal(jobs(byFile(file).text).length, 2);
+  assert.equal(condition(wait), `${SOURCE} && github.event.workflow_run.conclusion != 'skipped'`);
+  assert.deepEqual(under(wait, /^ {4}permissions:$/), ['issues: read']);
+  assert.deepEqual(under(wait, /^ {4}outputs:$/), ['open: ${{ steps.look.outputs.open }}']);
   assert.match(drain, /^ {4}needs: wait$/m);
-  assert.ok(drain.includes("if: ${{ !cancelled() && (github.event_name != 'workflow_run' || (needs.wait.result == 'success' && needs.wait.outputs.open == 'true')) }}"));
-  const run = (gh) => shell(script(text, 'look'), { gh, sleep: 'echo "sleep $*" >> "$LOG"' }, { GITHUB_REPOSITORY: 'o/r', GH_TOKEN: 't' });
-  const open = run('echo 5; echo 6');
-  assert.deepEqual([open.status, open.output, open.log], [0, 'open=true\n', 'sleep 600\n']);
-  const none = run('true');
-  assert.deepEqual([none.status, none.output, none.log], [0, 'open=false\n', '']);
-  const unreadable = run('exit 1');
+  assert.equal(condition(drain), "${{ !cancelled() && (github.event_name != 'workflow_run' || (needs.wait.result == 'success' && needs.wait.outputs.open == 'true')) }}");
+
+  // the stub answers like `gh api --jq`, with the real jq
+  const gh = '[[ "$*" == *"repos/o/r/issues?state=open&"* ]] || exit 9\njq -r "${@: -1}" <<< "$ISSUES"';
+  const run = (issues, stub = gh) => shell(script(wait, 'look'), { gh: stub, sleep: 'echo "sleep $*" >> "$LOG"' }, { GITHUB_REPOSITORY: 'o/r', GH_TOKEN: 't', ISSUES: JSON.stringify(issues) });
+  const issue = (login, more) => ({ number: 5, title: '[issue-intake] o/r#1', user: login && { login }, ...more });
+  for (const login of TRUSTED_ACTORS) {
+    const open = run([issue(login)]);
+    assert.deepEqual([open.status, open.output, open.log], [0, 'open=true\n', 'sleep 600\n'], `${login} ${open.stderr}`);
+  }
+  // the same list as the drain uses
+  const authors = JSON.parse(`[${/IN\(([^)]*)\)/.exec(wait)[1]}]`);
+  assert.deepEqual(authors.sort(), [...TRUSTED_ACTORS].sort());
+  const [login] = TRUSTED_ACTORS;
+  const none = run([issue('external-user'), issue(null), issue(login, { title: 'issue-intake o/r#1' }), issue(login, { pull_request: {} })]);
+  assert.deepEqual([none.status, none.output, none.log], [0, 'open=false\n', ''], none.stderr);
+  const unreadable = run([], 'exit 1');
   assert.deepEqual([unreadable.status !== 0, unreadable.output], [true, '']);
 });
 
-test('relationships run once after a burst of successful intake runs, with the write rule of the schedule', () => {
-  const { text } = byFile('relationships-reconcile.yml');
-  const [[settleId, settle], [, reconcile]] = jobs(text);
-  assert.equal(settleId, 'settle');
-  assert.match(settle, /^ {4}if: github\.event_name == 'workflow_run' && github\.event\.workflow_run\.conclusion == 'success'$/m);
-  assert.ok(reconcile.includes("if: ${{ !cancelled() && (github.event_name != 'workflow_run' || needs.settle.result == 'success') }}"));
+test('relationships: at most one scan per wait after successful intake runs, with the write rule of the schedule', () => {
+  const file = 'relationships-reconcile.yml';
+  const [settle, reconcile] = [job(file, 'settle'), job(file, 'reconcile')];
+  assert.equal(jobs(byFile(file).text).length, 2);
+  assert.equal(condition(settle), `${SOURCE} && github.event.workflow_run.conclusion == 'success'`);
+  assert.match(settle, /^ {4}permissions: \{\}$/m);
+  assert.match(reconcile, /^ {4}needs: settle$/m);
+  assert.equal(condition(reconcile), "${{ !cancelled() && (github.event_name != 'workflow_run' || needs.settle.result == 'success') }}");
   assert.ok(reconcile.includes("((github.event_name == 'schedule' || github.event_name == 'workflow_run') && vars.RELATIONSHIPS_RECONCILE_APPLY == 'true')"));
 });

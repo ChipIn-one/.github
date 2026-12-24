@@ -7,9 +7,13 @@ name: Master failures
 # `workflows` holds the exact `name:` of each workflow. automation/workflow-runs.test.mjs fails when a workflow with such a
 # trigger is missing from it and has no exception there. This workflow is not in the list, so it never reports itself.
 #
-# Not reported: a run that ends as `cancelled`. GitHub uses that word for a replaced waiting run and also for a job that
-# hits its job timeout, so the long steps of the jobs that write have a step timeout below the job's: that one is a
-# failure. A hang in a workflow without step timeouts (automation tests, KB validation, release) stays unreported.
+# Not reported:
+# - a run that ends as `cancelled`. GitHub uses that word for a replaced waiting run and also for a job that hits its job
+#   timeout, so the script steps of the jobs that write have a step timeout below the job's: that one is a failure. A job
+#   timeout stays silent in the jobs without step timeouts: automation tests, KB validation, release, Native Development
+#   link, finalizer `plan` and `enqueue`, bridge `validate`, drain retry `wait` and relationships `settle`.
+# - a failed Slack post or a missing secret: only a warning on a green run of this workflow.
+# - a failure of this workflow itself.
 #
 # This repository is public, and so are its logs: the message holds the workflow name, event, conclusion, commit and links.
 # No checkout and no token permission; always a GitHub-hosted runner.
