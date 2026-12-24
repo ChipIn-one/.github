@@ -11,24 +11,31 @@
   },
   "qaPolicy": {
     "prefixes": [
-      "src/",
-      "public/"
+      "apps/app/src/",
+      "apps/app/public/",
+      "packages/i18n-content/",
+      "packages/tokens/",
+      "apps/app/cloudflare/"
     ],
     "files": [
-      "index.html",
-      "app.html",
-      "vercel.json",
-      "vite.config.ts",
-      "pwa-assets.config.ts",
-      "scripts/prerender-before-workbox.mjs",
-      "scripts/prerender-public.mjs",
-      "scripts/private-spa-navigation.ts"
+      "apps/app/index.html",
+      "apps/app/wrangler.jsonc",
+      "apps/app/vite.config.ts",
+      "apps/app/pwa.config.ts",
+      "apps/app/pwa-assets.config.ts",
+      "apps/app/scripts/generate-pwa-icons.mjs",
+      "apps/app/scripts/brand-plugin.ts",
+      "apps/app/scripts/private-spa-navigation.ts"
     ],
     "excludePrefixes": [
-      "src/test/"
+      "apps/app/src/test/"
     ],
     "testFilePrefixes": [
-      "src/"
+      "apps/app/src/",
+      "apps/app/public/",
+      "packages/i18n-content/",
+      "packages/tokens/",
+      "apps/app/cloudflare/"
     ]
   }
 }
