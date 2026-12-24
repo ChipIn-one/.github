@@ -17,6 +17,7 @@ permissions:
 concurrency:
   group: kb-docs-validation
   cancel-in-progress: false
+  queue: max   # a waiting run is the check of one pull request or push; the default would cancel it (#397)
 
 jobs:
   validate-kb:

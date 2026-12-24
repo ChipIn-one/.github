@@ -44,6 +44,7 @@ A secret name always means the same channel in every repository. A new kind of m
 | Repository | Workflow | Event | Channel | Secret |
 | --- | --- | --- | --- | --- |
 | `chipin-frontend` | `master-failures.yml`, job `notify` | a workflow in its `workflow_run` list (`Frontend CI` and others) fails, times out or cannot start on `master` | `#ci` | `SLACK_WEBHOOK_CI` |
+| `.github` | `master-failures.yml`, job `notify` ([#397](https://github.com/ChipIn-one/.github/issues/397)) | a workflow in its `workflow_run` list fails on `master`: push, schedule, dispatch, Issue event or a run started by another workflow. Not reported: a `cancelled` run, which is also how GitHub names a job timeout. The script steps of the jobs that write have a shorter step timeout, which is a failure; a job timeout stays silent in automation tests, KB validation, release, Native Development link, finalizer `plan` and `enqueue`, bridge `validate`, drain retry `wait` and relationships `settle`. A failed Slack post or a missing secret is only a warning on a green run, and a failure of `master-failures.yml` itself is not reported | `#ci` | `SLACK_WEBHOOK_CI` |
 | `chipin-frontend` | `prepare-release-qa.yml` | release candidate QA handoff: mentions the assigned QA, or says the owner checks, or says no QA is needed | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-frontend` | `release-qa-result.yml` | a QA result is posted or withdrawn on the QA Issue | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-frontend` | `release-followup.yml`, job `notify` | production release or rollback announcement ([chipin-frontend#484](https://github.com/ChipIn-one/chipin-frontend/issues/484)) | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
@@ -63,7 +64,7 @@ One source is not a workflow: the external health check of the backend, owned by
 - Each repository stores its own webhook secret.
 - `SLACK_WEBHOOK_CI` holds the `#ci` webhook and `SLACK_WEBHOOK_FE_RELEASES` the `#fe-releases` webhook. The same URL is stored in every repository that posts to that channel, always under the same secret name.
 - A webhook URL posts to exactly one channel, so pointing a secret at another channel means storing that channel's webhook URL; the workflows do not change.
-- A missing secret means the step is skipped. It is never a failure.
+- A missing secret means the step is skipped. It is never a failure. In `.github`, `master-failures.yml` then ends with a warning on the run.
 - The URL must come from `secrets.*`, never `vars.*`: variables are not secret and are not masked in logs.
 - The URL is never printed, echoed or written to a summary.
 

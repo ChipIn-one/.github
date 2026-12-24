@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  MAX_PENDING_MS,
+  PENDING_RETRY_GAP_MS,
   TRUSTED_ACTORS,
   buildIntakeArgs,
   drainQueue,
@@ -415,20 +417,25 @@ test('scheduled retry drain exists, is serialized with the writers and scans ope
   assert.doesNotMatch(workflow, /issue-intake\.mjs apply/);
 });
 
-test('a request still pending after MAX_PENDING_RETRIES results is reported BLOCKED and its control Issue closed', async () => {
+test('a request still pending after MAX_PENDING_MS is reported BLOCKED and its control Issue closed', async () => {
   const target = 'ChipIn-one/chipin-frontend#466';
   const queued = { schemaVersion: 1, requestIssue: 140, target, issueType: 'Task', priority: 'P2', severity: 'none' };
   const pendingReceipt = { status: 'pending', blockers: [], request: queued, intake: { applied: [], receipt: null }, pending: { code: 'PROJECT_MEMBERSHIP_READBACK_PENDING', detail: 'lag' } };
-  const comments = (count) => [
+  const NOW = Date.parse('2026-12-24T12:00:00Z');
+  const HOUR = 3_600_000;
+  assert.equal(MAX_PENDING_MS, 3 * HOUR);
+  const ago = (ms) => new Date(NOW - ms).toISOString();
+  // `ages`: one PENDING result per entry, by its age in ms (or a raw created_at)
+  const comments = (ages) => [
     { id: 10, user: { login: 'github-actions[bot]' }, body: renderQueueComment(queued) },
-    ...Array.from({ length: count }, (_, index) => ({ id: 11 + index, user: { login: 'github-actions[bot]' }, body: renderReceiptComment(pendingReceipt, 10) })),
+    ...ages.map((age, index) => ({ id: 11 + index, created_at: typeof age === 'number' ? ago(age) : age, user: { login: 'github-actions[bot]' }, body: renderReceiptComment(pendingReceipt, 10) })),
   ];
-  const makeClient = (count) => {
+  const makeClient = (ages) => {
     const calls = [];
     return { calls, client: {
       listAll: async (path) => {
         if (path.startsWith('/repos/ChipIn-one/.github/issues?')) return [{ number: 140, title: '[issue-intake] ' + target, html_url: 'u', user: OWNER_USER }];
-        if (path.endsWith('/issues/140/comments')) return comments(count);
+        if (path.endsWith('/issues/140/comments')) return comments(ages);
         throw new Error('unexpected ' + path);
       },
       request: async (path, options) => { calls.push(path + ' ' + options.method + ' ' + JSON.stringify(options.body)); return {}; },
@@ -436,20 +443,37 @@ test('a request still pending after MAX_PENDING_RETRIES results is reported BLOC
   };
   const stillPending = async (argv) => ({ issue: argv[2], action: 'pending-readback', blockers: [], receipt: null, applied: [], pending: { code: 'PROJECT_MEMBERSHIP_READBACK_PENDING', detail: 'lag' } });
 
-  const fifth = makeClient(5);
-  const summaryPending = await drainQueue({ config, queueClient: fifth.client, writeToken: 'w', intakeRunner: stillPending, state: 'open' });
-  assert.equal(summaryPending.outcome, 'pending');
-  assert.ok(!fifth.calls.some((call) => call.includes('/issues/140 PATCH')), 'still retrying: Issue stays open');
+  let attempts = 0;
+  const drain = (client) => drainQueue({ config, queueClient: client, writeToken: 'w', intakeRunner: (argv) => { attempts += 1; return stillPending(argv); }, state: 'open', now: () => NOW });
 
-  const sixth = makeClient(6);
-  const summaryBlocked = await drainQueue({ config, queueClient: sixth.client, writeToken: 'w', intakeRunner: stillPending, state: 'open' });
-  assert.equal(summaryBlocked.outcome, 'attention-required');
-  assert.match(summaryBlocked.entries[0].blockers.join(' '), /still pending after 6 retries/);
-  assert.ok(sixth.calls.some((call) => call.includes('/issues/140 PATCH')), 'blocked: Issue is closed');
-  assert.match(sixth.calls.find((call) => call.includes('/comments POST')), /BLOCKED/);
+  // no result yet, or many retries in a short time: the number of runs does not matter
+  for (const ages of [[], [3 * HOUR - 1], Array.from({ length: 12 }, (_, index) => (index + 5) * 60_000)]) {
+    const early = makeClient(ages);
+    assert.equal((await drain(early.client)).outcome, 'pending', JSON.stringify(ages));
+    assert.ok(!early.calls.some((call) => call.includes('/issues/140 PATCH')), 'still retrying: Issue stays open');
+  }
+  // a fresh PENDING result is not repeated: no intake run, no comment, the Issue stays open
+  const GAP = PENDING_RETRY_GAP_MS;
+  assert.equal(GAP, 5 * 60_000);
+  for (const [ages, tried] of [[[GAP - 1], 0], [[2 * HOUR, 0], 0], [[GAP], 1], [[GAP * 2], 1], [[GAP - 1, 3 * HOUR - 1], 0], [[GAP - 1, 3 * HOUR], 1]]) {
+    attempts = 0;
+    const { client, calls } = makeClient(ages);
+    const summary = await drain(client);
+    assert.equal(attempts, tried, JSON.stringify(ages));
+    if (tried === 0) assert.deepEqual([summary.outcome, summary.entries.map((entry) => entry.status), calls], ['pending', ['pending'], []]);
+  }
+  // the first result counts, not the newest; one that has no readable date does not switch the limit off
+  for (const ages of [[3 * HOUR], [8 * HOUR, 60_000], [undefined]]) {
+    const late = makeClient(ages);
+    const summary = await drain(late.client);
+    assert.equal(summary.outcome, 'attention-required', JSON.stringify(ages));
+    assert.match(summary.entries[0].blockers.join(' '), new RegExp(`still pending after ${ages.length} PENDING results over more than 3 hours`));
+    assert.ok(late.calls.some((call) => call.includes('/issues/140 PATCH')), 'blocked: Issue is closed');
+    assert.match(late.calls.find((call) => call.includes('/comments POST')), /BLOCKED/);
+  }
 
   // a run that completes after earlier PENDING results closes the Issue normally
-  const completes = makeClient(2);
+  const completes = makeClient([8 * HOUR, HOUR]);
   const summaryComplete = await drainQueue({ config, queueClient: completes.client, writeToken: 'w', state: 'open',
     intakeRunner: async (argv) => ({ issue: argv[2], action: 'complete', blockers: [], applied: [], receipt: { status: 'INTAKE_COMPLETE', fields: {}, project: { membershipCount: 1, status: 'Backlog' } } }) });
   assert.equal(summaryComplete.outcome, 'complete');

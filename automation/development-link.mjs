@@ -902,7 +902,9 @@ function parseArgs(argv) {
 }
 
 // The job has 5 minutes, and before this process issue-admission-pr.mjs may already lose READ_RETRY_BUDGET_MS (90 s). Up to
-// three clients work here, so each may lose 45 s: 225 s together. A longer rate limit fails the run with its reason.
+// three clients work here, so each may lose 45 s: 225 s together. A client that gives up
+// may lose one request timeout (30 s) more, but that ends the run (only an unreadable cause and the opt-in Status move are
+// reported instead), so the usual worst case is 255 s. A longer rate limit fails the run with its reason.
 const makeJobClient = (token) => new GitHubClient(token, undefined, { budgetMs: 45_000 });
 
 async function main() {

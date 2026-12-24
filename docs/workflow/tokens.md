@@ -37,6 +37,7 @@ Not tokens of the workflow standard; listed so the inventory is complete.
 | `SENTRY_AUTH_TOKEN` | chipin-frontend | `release`, `release-followup` (jobs in environment `release-master`) | syllik |
 | `ANDROID_UPLOAD_KEYSTORE_BASE64`, `ANDROID_UPLOAD_KEYSTORE_PASSWORD`, `ANDROID_UPLOAD_KEY_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS` (optional) | not set | `android-twa-build` (environment `play-release`) | owner to confirm |
 | `SLACK_WEBHOOK_CI` | chipin-frontend | `master-failures` | syllik |
+| `SLACK_WEBHOOK_CI` | `.github` (to be added, [#397](https://github.com/ChipIn-one/.github/issues/397)) | `master-failures` | syllik |
 | `SLACK_WEBHOOK_FE_RELEASES` | chipin-frontend | `prepare-release-qa`, `release-qa-result`, `release-followup` | syllik |
 | `SLACK_WEBHOOK_FE_DEPENDS_BOT` | chipin-frontend (Dependabot secrets) | no workflow | syllik |
 | `SLACK_WEBHOOK_CI` | chipin-backend | `notify-deploy-failure` | olegbal |

@@ -167,6 +167,7 @@ jobs:
     concurrency:
       group: canonical-issue-intake-writes
       cancel-in-progress: false
+      queue: max   # every waiting drain runs; the default keeps one and cancels the others (#397)
     env:
       GITHUB_TOKEN: ${{ github.token }}
       CHIPIN_CANONICAL_WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
@@ -184,6 +185,7 @@ jobs:
           node-version: '24.21.0'
 
       - name: Drain all durable intake requests
+        timeout-minutes: 25   # below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         run: |
           set -euo pipefail
           node automation/issue-intake-request.mjs drain             --config automation/metadata-migration.config.json             --summary-output "$SUMMARY_PATH"

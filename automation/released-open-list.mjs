@@ -216,7 +216,7 @@ const REFUSALS = {
   ],
   "relationship-not-reconciled": [
     "The Dependencies section names a blocking Issue that is not linked as a blocker on GitHub yet.",
-    "Wait for the hourly relationships run; if this stays, fix or remove that line in the Dependencies section.",
+    "Wait for the next relationships run (a few times a day); if this stays, fix or remove that line in the Dependencies section.",
   ],
   "development-branch-pending": [
     "The Development section still has a branch without a pull request.",

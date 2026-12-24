@@ -4,6 +4,8 @@
 # blockers and sub-issues that may live in private repositories (chipin-backend, knowledge base), which the
 # repository GITHUB_TOKEN cannot see, and Project #5 reconciliation (open Issue still showing derived Done)
 # stays on. Runs only from trusted master pushes and the schedule; no branch-selectable dispatch.
+# The push is the trigger that matters; the schedule is the fallback. GitHub starts scheduled runs far less often than
+# written: in December 2026 about three times a day (.github#397).
 name: Integration completion
 
 on:
@@ -16,6 +18,7 @@ on:
 permissions:
   contents: read
 
+# A replaced waiting run loses nothing: every run sweeps all open Issues (#397).
 concurrency:
   group: integration-completion
   cancel-in-progress: false
@@ -35,6 +38,7 @@ jobs:
         with:
           node-version: "24.21.0"
       - name: Reconcile integration completion
+        timeout-minutes: 8   # below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         env:
           CHIPIN_CANONICAL_WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
           CHIPIN_COMPLETION_WRITE: "1"

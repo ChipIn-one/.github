@@ -4,9 +4,23 @@ name: Relationships reconcile
 # Scheduled runs are read-only plans until the repository variable RELATIONSHIPS_RECONCILE_APPLY
 # is set to "true"; a manual dispatch applies only with apply=true. Writes use the separate
 # CHIPIN_ISSUE_WRITE_TOKEN. The workflow never closes Issues and never changes Project Status.
+# When it runs (.github#397):
+# - after a successful intake run (finalizer or connector bridge), so a new Issue does not wait for the schedule: at most
+#   one scan per 10 minutes, which starts 10 minutes or more after the intake run. A finalizer plan without writes counts
+#   as an intake run too, because the event does not show its inputs. The rules for writes are those of a scheduled run.
+#   It starts neither of the two, so one intake run gives at most one run here; there is no trigger on Issue edits,
+#   because this workflow edits Issue bodies itself.
+# - on the schedule, for every other Issue change. GitHub starts scheduled runs far less often than written: in December
+#   2026 about three times a day.
 on:
   schedule:
     - cron: '23 * * * *'
+  workflow_run:
+    workflows:
+      - Issue metadata finalizer
+      - Connector issue intake bridge
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       apply:
@@ -23,16 +37,37 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: chipin-relationships-reconcile
-  cancel-in-progress: false
-
 jobs:
-  reconcile:
+  # At most one scan per 10 minutes, longer than a scan takes, so scans do not pile up: one job waits, one is pending, and
+  # a replaced one loses nothing because every scan covers all repositories.
+  settle:
+    # Runs of this repository only.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["workflow_dispatch","issues"]'), github.event.workflow_run.event) &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions: {}
+    concurrency:
+      group: chipin-relationships-settle
+      cancel-in-progress: false
+    steps:
+      - name: Let a burst of intake runs pass
+        run: sleep 600
+
+  reconcile:
+    needs: settle
+    if: ${{ !cancelled() && (github.event_name != 'workflow_run' || needs.settle.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    concurrency:
+      group: chipin-relationships-reconcile
+      cancel-in-progress: false
+      queue: max   # a waiting dispatch carries its own inputs; the default would cancel it (#397)
     env:
-      APPLY: ${{ (github.event_name == 'workflow_dispatch' && inputs.apply == true) || (github.event_name == 'schedule' && vars.RELATIONSHIPS_RECONCILE_APPLY == 'true') }}
+      APPLY: ${{ (github.event_name == 'workflow_dispatch' && inputs.apply == true) || ((github.event_name == 'schedule' || github.event_name == 'workflow_run') && vars.RELATIONSHIPS_RECONCILE_APPLY == 'true') }}
       TARGET_REPOSITORY: ${{ inputs.repository || '' }}
       RECEIPT_PATH: relationships-receipt.json
     steps:
@@ -48,6 +83,7 @@ jobs:
       - name: Run automation tests
         run: node --test automation/*.test.mjs
       - name: Reconcile native relationships
+        timeout-minutes: 15   # a normal scan takes up to 8 minutes, lost reads up to 5.5 more; below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         env:
           READ_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
           WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}

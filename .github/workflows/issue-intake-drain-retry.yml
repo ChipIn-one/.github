@@ -1,29 +1,80 @@
 name: Issue intake drain retry
 
-# Scheduled retry for intake requests whose Project #5 read-back was still pending after the
+# Retry for intake requests whose Project #5 read-back was still pending after the
 # finalizer or connector-bridge drain (.github#182). A pending request keeps its control Issue
 # open with a PENDING result comment; this drain re-runs the same idempotent canonical reconcile
 # for open control Issues only (nothing is re-added while the Issue already shows the item) and
 # closes the control Issue once the read-back is complete. No new metadata writer is introduced.
 # It also finishes any open control Issue whose first drain never ran (for example a cancelled run).
+# When it runs (.github#397):
+# - once after each finalizer or bridge run: if a control Issue is open, it waits 10 minutes and drains once. It never
+#   starts itself: `workflows` below does not name this workflow, so one intake run gives at most one follow-up.
+# - on the schedule, as the fallback. GitHub starts scheduled runs far less often than written: in December 2026 about
+#   three times a day.
+# A request that is still PENDING 3 hours after its first PENDING result becomes BLOCKED at the next retry.
 # GitHub disables scheduled workflows after 60 days without repository activity; dispatch re-enables it.
 on:
   schedule:
     - cron: "11,41 * * * *"
+  workflow_run:
+    workflows:
+      - Issue metadata finalizer
+      - Connector issue intake bridge
+    types:
+      - completed
   workflow_dispatch: {}
 
 permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: canonical-issue-intake-writes
-  cancel-in-progress: false
-
 jobs:
+  # Outside the write group, so the wait holds nobody up. A replaced waiting job loses nothing: the later one sees the
+  # same open control Issues, and a burst of intake runs keeps one runner busy, not many.
+  wait:
+    # Runs of this repository only.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["workflow_dispatch","issues"]'), github.event.workflow_run.event) &&
+      github.event.workflow_run.conclusion != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: read
+    concurrency:
+      group: issue-intake-drain-retry-wait
+      cancel-in-progress: false
+    outputs:
+      open: ${{ steps.look.outputs.open }}
+    steps:
+      # The authors are TRUSTED_ACTORS of automation/issue-intake-request.mjs (asserted by workflow-runs.test.mjs).
+      - name: Look for open control Issues and give the read-back time
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          numbers="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq '.[] | select(.pull_request == null and (.title | startswith("[issue-intake] "))
+              and (.user.login | IN("syllik", "github-actions[bot]"))) | .number')"
+          if [[ -z "$numbers" ]]; then
+            echo "No open control Issue; nothing to retry."
+            echo "open=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "open=true" >> "$GITHUB_OUTPUT"
+            sleep 600
+          fi
+
   drain:
+    needs: wait
+    if: ${{ !cancelled() && (github.event_name != 'workflow_run' || (needs.wait.result == 'success' && needs.wait.outputs.open == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30   # several lagging requests x up to 4 minutes each
+    concurrency:
+      group: canonical-issue-intake-writes
+      cancel-in-progress: false
+      queue: max   # every waiting drain runs; the default keeps one and cancels the others (#397)
     env:
       GITHUB_TOKEN: ${{ github.token }}
       CHIPIN_CANONICAL_WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
@@ -41,6 +92,7 @@ jobs:
           node-version: '24.21.0'
 
       - name: Drain pending intake requests (open control Issues only)
+        timeout-minutes: 25   # below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         run: |
           set -euo pipefail
           node automation/issue-intake-request.mjs drain --state open --config automation/metadata-migration.config.json --summary-output "$SUMMARY_PATH"

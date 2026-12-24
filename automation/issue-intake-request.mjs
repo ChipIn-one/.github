@@ -21,9 +21,12 @@ const REQUEST_MARKER = 'chipin-issue-intake-request:v1';
 const QUEUE_MARKER = 'chipin-issue-intake-queued:v1';
 const RESULT_MARKER = 'chipin-issue-intake-result:v1';
 const QUEUE_COMMENT_AUTHOR = ACTIONS_BOT;
-// A request whose read-back is still pending after this many PENDING results (about 3 hours with the
-// 30-minute retry drain) is reported BLOCKED so a permanent divergence reaches a human.
-export const MAX_PENDING_RETRIES = 6;
+// A request whose read-back is still pending this long after its first PENDING result is reported BLOCKED, so a permanent
+// divergence reaches a human. Time, not a number of retries: how often a retry runs is up to GitHub (.github#397).
+export const MAX_PENDING_MS = 3 * 60 * 60_000;
+// A queued drain does not repeat a request that another drain left PENDING less than this ago. Shorter than the wait of the
+// follow-up drain (10 minutes, issue-intake-drain-retry.yml), so that one always tries again.
+export const PENDING_RETRY_GAP_MS = 5 * 60_000;
 // Narrower than the known accounts (known-accounts.mjs): only these may request an intake.
 export const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
 // The author of the control Issue as the API returns it.
@@ -211,13 +214,21 @@ export function pendingQueueItems(issue, comments) {
     if (comment?.user?.login !== QUEUE_COMMENT_AUTHOR) continue;
     const result = parseResultComment(comment.body);
     if (result && result.status !== 'pending') resultIds.add(result.queueCommentId);
-    else if (result) pendingResults.set(result.queueCommentId, (pendingResults.get(result.queueCommentId) ?? 0) + 1);
+    else if (result) {
+      const seen = pendingResults.get(result.queueCommentId) ?? { retries: 0, since: Infinity, latest: 0 };
+      // an unreadable date counts as long ago: the limit must hold
+      const at = Date.parse(comment.created_at) || 0;
+      pendingResults.set(result.queueCommentId, { retries: seen.retries + 1, since: Math.min(seen.since, at), latest: Math.max(seen.latest, at) });
+    }
     const request = parseQueueComment(comment.body);
     if (request) queued.push({ id: comment.id, request });
   }
   return queued
     .filter((entry) => !resultIds.has(entry.id) && entry.request.requestIssue === issue?.number)
-    .map((entry) => ({ ...entry, pendingRetries: pendingResults.get(entry.id) ?? 0 }))
+    .map((entry) => {
+      const { retries = 0, since = null, latest = null } = pendingResults.get(entry.id) ?? {};
+      return { ...entry, pendingRetries: retries, pendingSince: since, pendingLatest: latest };
+    })
     .sort((a, b) => a.id - b.id);
 }
 
@@ -466,6 +477,7 @@ export async function drainQueue({
   intakeRunner = runIntake,
   outputPrefix = 'issue-intake-drain',
   state = 'all',
+  now = Date.now,
 }) {
   if (!writeToken) throw new OwnError('CHIPIN_CANONICAL_WRITE_TOKEN is required for canonical queue drain.');
   if (state !== 'all' && state !== 'open') throw new Error('Drain state must be all or open.');
@@ -485,6 +497,11 @@ export async function drainQueue({
 
     for (const queued of pending) {
       const checked = validateQueuedRequest(config, queued.request);
+      const overdue = () => queued.pendingSince !== null && now() - queued.pendingSince >= MAX_PENDING_MS;
+      if (checked.valid && queued.pendingLatest !== null && now() - queued.pendingLatest < PENDING_RETRY_GAP_MS && !overdue()) {
+        summary.entries.push({ requestIssue: issue.number, queueCommentId: queued.id, target: checked.request.target, status: 'pending', blockers: [] });
+        continue;
+      }
       const receipt = {
         schemaVersion: BRIDGE_SCHEMA_VERSION,
         requestSchemaVersion: REQUEST_SCHEMA_VERSION,
@@ -511,8 +528,8 @@ export async function drainQueue({
           receipt.intake = intake;
           receipt.blockers.push(...(intake?.blockers ?? []));
           receipt.status = intakeStatus(intake, checked.request.target, receipt.blockers);
-          if (receipt.status === 'pending' && queued.pendingRetries >= MAX_PENDING_RETRIES) {
-            receipt.blockers.push('Read-back still pending after ' + queued.pendingRetries + ' retries ('
+          if (receipt.status === 'pending' && overdue()) {
+            receipt.blockers.push('Read-back still pending after ' + queued.pendingRetries + ' PENDING results over more than ' + MAX_PENDING_MS / 3_600_000 + ' hours ('
               + (intake.pending?.code ?? 'unknown') + '); the Project #5 read-back (Issue side) never confirmed membership or Status. Check Project #5 by hand, then edit/reopen this request to retry.');
             receipt.status = 'blocked';
           } else if (receipt.status === 'pending') {
@@ -538,7 +555,7 @@ export async function drainQueue({
       });
     }
 
-    // A request with a pending read-back stays open so that the scheduled retry drain (open
+    // A request with a pending read-back stays open so that the retry drain (open
     // control Issues only) finds it again; every other request is closed as before.
     const stillPending = summary.entries.some((entry) => entry.requestIssue === issue.number && entry.status === 'pending');
     if (!stillPending) {
