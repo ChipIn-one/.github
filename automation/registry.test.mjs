@@ -90,6 +90,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     protection: 'ruleset',
     // the five checks of the live master ruleset (.github#390, .github#248)
     requiredChecks: ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks', 'admission'],
+    requireUpToDateBranch: true,
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v', tagProtection: 'ruleset' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'enabled',
@@ -104,7 +105,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     productionEvidence: { environment: 'production-receipt', creator: 'github-actions[bot]', task: 'deploy:image-receipt',
       verifier: 'workflow-run', workflow: '.github/workflows/deploy-production.yml', branch: 'develop', job: 'record-receipt' },
     protection: 'unavailable',
-    requiredChecks: ['Unit and integration tests'],
+    requiredChecks: ['Unit and integration tests'], requireUpToDateBranch: false,
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'enabled',
@@ -113,7 +114,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.deepEqual(getRepositoryProfile(KB), {
     repository: KB, kind: 'docs', visibility: 'private', owner: null,
     branches: { default: 'master', integration: 'master', promotion: null },
-    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['docs-check'],
+    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['docs-check'], requireUpToDateBranch: false,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'off',
       relationships: 'required', completion: 'automatic', milestones: 'off',
@@ -123,7 +124,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     repository: META, kind: 'meta', visibility: 'public', owner: 'syllik',
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset',
-    requiredChecks: ['evaluate-fixtures'],
+    requiredChecks: ['evaluate-fixtures'], requireUpToDateBranch: true,
     release: { strategy: 'semver-by-impact', trigger: 'integration-merge', tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'off',
       relationships: 'required', completion: 'automatic', milestones: 'off',
@@ -132,7 +133,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.deepEqual(getRepositoryProfile(NOTIF), {
     repository: NOTIF, kind: 'docs', visibility: 'private', owner: null,
     branches: { default: 'master', integration: 'master', promotion: null },
-    deploymentProfile: 'none', completion: 'manual', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [],
+    deploymentProfile: 'none', completion: 'manual', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [], requireUpToDateBranch: false,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'off', developmentLink: 'off', prMetadata: 'off',
       relationships: 'off', completion: 'manual', milestones: 'off',
@@ -169,6 +170,18 @@ test('schema rejects unknown keys at every level and missing keys', () => {
   rejects(() => validateRegistry(document([withoutOwner])), 'REGISTRY_SCHEMA');
   rejects(() => validateRegistry(document([])), 'REGISTRY_SCHEMA');
   rejects(() => validateRegistry({ schemaVersion: 1, standardVersion: 'v1', repositories: [] }), 'REGISTRY_SCHEMA');
+});
+
+test('requireUpToDateBranch is an optional boolean, false by default, and true needs an enforced check (.github#400)', () => {
+  const read = overrides => validateRegistry(document([record(overrides)])).repositories[0].requireUpToDateBranch;
+  const enforced = { protection: 'ruleset', requiredChecks: ['ci'] };
+  assert.equal(read({}), false);
+  assert.equal(read(enforced), false);
+  assert.equal(read({ ...enforced, requireUpToDateBranch: false }), false);
+  assert.equal(read({ ...enforced, requireUpToDateBranch: true }), true);
+  for (const value of ['true', 'strict', null, 1]) rejects(() => read({ ...enforced, requireUpToDateBranch: value }), 'REGISTRY_VALUE');
+  rejects(() => read({ ...enforced, requiredChecks: [], requireUpToDateBranch: true }), 'REGISTRY_VALUE');
+  rejects(() => read({ ...enforced, protection: 'unavailable', requireUpToDateBranch: true }), 'REGISTRY_VALUE');
 });
 
 test('schema rejects invalid values', () => {
