@@ -57,6 +57,21 @@ projects:
         integrationBranch: master
         access: read-only
         purpose: Issue admission tooling and the AI workflow canon
+  - id: ChipIn-one/chipin-ios
+    repository: ChipIn-one/chipin-ios
+    group: products/chipin
+    access: managed
+    status: active
+    integrationBranch: master
+    contextDependencies:
+      - repository: ChipIn-one/chipin-knowledge-base
+        integrationBranch: master
+        access: read-only
+        purpose: shared product specification
+      - repository: ChipIn-one/.github
+        integrationBranch: master
+        access: read-only
+        purpose: Issue admission tooling and the AI workflow canon
   - id: ChipIn-one/chipin-knowledge-base
     repository: ChipIn-one/chipin-knowledge-base
     group: products/chipin

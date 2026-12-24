@@ -21,7 +21,7 @@ Fail closed: when a contract heading is missing, repeated or out of order (Probl
 
 ## Native auto-close and the engine
 
-In `.github`, `chipin-knowledge-base` and `chipin-android` the integration branch is the default branch, so GitHub itself closes a linked Issue about 2 s after a linked PR merges into it (KB Issues #28, #32, #33, #35 and #41 were closed this way). That native close checks none of the engine's gates: open blockers, incomplete sub-issues and scope changes are ignored.
+In `.github`, `chipin-knowledge-base`, `chipin-android` and `chipin-ios` the integration branch is the default branch, so GitHub itself closes a linked Issue about 2 s after a linked PR merges into it (KB Issues #28, #32, #33, #35 and #41 were closed this way). That native close checks none of the engine's gates: open blockers, incomplete sub-issues and scope changes are ignored.
 
 - The repository setting **Settings → General → Issues → "Auto-close issues with merged linked pull requests"** must be **disabled** in every `integration-merge` repository, so that the engine, with its fail-closed gates, is the only closer.
 - Disabling it is an owner action tracked in [#179](https://github.com/ChipIn-one/.github/issues/179); no automation changes repository settings.
@@ -38,6 +38,7 @@ In `.github`, `chipin-knowledge-base` and `chipin-android` the integration branc
 | `chipin-knowledge-base` | `integration-merge` | Caller from `templates/caller-completion-integration.yml` (push to `master`, repository token), once adopted | Same as `.github`. Today GitHub's native auto-close closes KB Issues on merge; the engine takes over once the setting is disabled and the caller is adopted. |
 | `chipin-backend` | `deployment-receipt` with the `workflow-run` verifier, `capabilities.completion: automatic` ([backend.md](backend.md), [chipin-backend#184](https://github.com/ChipIn-one/chipin-backend/issues/184)) | Repository caller `.github/workflows/completion.yml`: `workflow_run` of Deploy Production (completed, success), `push` to `develop`, `workflow_dispatch`; PAT `CHIPIN_ISSUE_WRITE_TOKEN`, `awaiting-release: "true"` | Every Development-linked PR merged into `develop` and contained in the newest valid `production-receipt`, proven by its Deploy Production run ([workflow-run verifier](#workflow-run-verifier-backend)). |
 | `chipin-android` | `integration-merge` | Caller from `templates/caller-completion-integration.yml` (push to `master`, repository token), to be added with the first commit ([#428](https://github.com/ChipIn-one/.github/issues/428)); no org sweep covers it. The pin must be the release that contains its registry record or a later one | Same as `.github`. The repository token sees only its own repository: hidden sub-issues in other private repositories keep an Issue open, but hidden blockers are not detected, so an Issue blocked only by them can close (see Token and visibility). |
+| `chipin-ios` | `integration-merge` | The same caller and pin rule as `chipin-android`, to be added with its pull request workflows ([#433](https://github.com/ChipIn-one/.github/issues/433)); no org sweep covers it | Same as `chipin-android`. |
 | `chipin-notifications` | `manual` | Nothing | A human closes the Issue. |
 
 ## Strategies

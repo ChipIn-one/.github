@@ -29,6 +29,7 @@ const repositories = [
   'ChipIn-one/chipin-frontend',
   'ChipIn-one/chipin-backend',
   'ChipIn-one/chipin-android',
+  'ChipIn-one/chipin-ios',
   'ChipIn-one/chipin-knowledge-base',
 ];
 
@@ -93,7 +94,7 @@ function managedBlock() {
   return agents.slice(start, end + endMarker.length);
 }
 
-test('ChipIn workspace contains exactly the five routed repositories', () => {
+test('ChipIn workspace contains exactly the six routed repositories', () => {
   assert.deepEqual(
     workspace().projects.map(({ id }) => id).sort(),
     [...repositories].sort(),
@@ -134,7 +135,7 @@ test('every workspace record is managed; read-only exists only on context depend
   }
 });
 
-test('frontend, backend, android and knowledge base declare the .github admission tooling and canon dependency', () => {
+test('frontend, backend, android, ios and knowledge base declare the .github admission tooling and canon dependency', () => {
   const byId = workspaceById();
   assert.equal(byId.get(META).contextDependencies, undefined, '.github needs no dependency on itself');
 
@@ -148,7 +149,7 @@ test('frontend, backend, android and knowledge base declare the .github admissio
     assert.match(meta.purpose ?? '', /canon/i, `${id} .github dependency purpose must name the canon`);
   }
 
-  for (const id of ['ChipIn-one/chipin-frontend', 'ChipIn-one/chipin-backend', 'ChipIn-one/chipin-android']) {
+  for (const id of ['ChipIn-one/chipin-frontend', 'ChipIn-one/chipin-backend', 'ChipIn-one/chipin-android', 'ChipIn-one/chipin-ios']) {
     assert.ok(byId.get(id).contextDependencies.some(({ repository }) => repository === KB),
       `${id} must keep the knowledge base dependency`);
   }
@@ -398,7 +399,7 @@ test('every relative link and heading anchor in the canon and AGENTS.md resolves
 test('.github context records canon ownership and keeps review policy local', () => {
   const context = readText(contextUrl, '.ai/context.md');
   assert.match(context, /^- This repository owns the shared ChipIn AI workflow canon in `docs\/workflow\/`[^\n]*roles, routing, Issue admission semantics/m);
-  assert.match(context, /^- Repository-specific code\/AI review policy stays local to `chipin-frontend`, `chipin-backend` and `chipin-android`/m);
+  assert.match(context, /^- Repository-specific code\/AI review policy stays local to `chipin-frontend`, `chipin-backend`, `chipin-android` and `chipin-ios`/m);
 });
 
 test('only core.md states admission mode semantics', () => {

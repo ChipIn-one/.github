@@ -62,6 +62,18 @@
         "release": []
       },
       "knowledgeBaseLine": true
+    },
+    "ChipIn-one/chipin-ios": {
+      "project": 5,
+      "ownerPolicy": {
+        "allowIssueOwner": true,
+        "allowAuthorFallback": false
+      },
+      "reviewerPolicy": {
+        "implementation": [],
+        "release": []
+      },
+      "knowledgeBaseLine": true
     }
   }
 }
