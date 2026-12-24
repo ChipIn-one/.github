@@ -68,7 +68,17 @@ Tests: `slack-notify.test.mjs` (injected fetch, no network; includes the action 
 
 ## Daily summary
 
-`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439) as JSON with `text` (the heading) and `blocks` (sections of at most 3,000 characters): per registry repository (without `admission: off`) the open P0 to P2 Issues, work in progress, open pull requests, Issues awaiting release and the pull requests merged in the last 24 hours. It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state. It is all or nothing: a failed or incomplete read, a Status that the registry does not name, or a message that Slack would refuse (more than 50 blocks, or a line over 3,000 characters) ends with exit code 1 and no file. The log holds totals only, among them the open P0 to P2 Issues without a Project Status, which the message leaves out. `.github/workflows/daily-summary.yml` runs it and posts the file; the channel and secret are in [notifications.md](../docs/workflow/notifications.md).
+`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439, look: .github#445) as JSON with `text` (the heading) and `blocks` (sections of at most 3,000 characters, broken between repositories where possible). It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state.
+
+Per registry repository (without `admission: off`), leaving out zeros and repositories without content:
+
+- one line with the title for every P0 (`:alert:`) and at most three P1 (`:gachi-bass:` bug, ✨ feature, 🔧 task and any other type), then `➕ N more P1`. Order: Bug by Severity, Feature, Task, the older first. Only Issues in Todo or Backlog without sub-issues;
+- `:dumaju:` open pull requests, `:rage-face:` those created more than 7 days ago (drafts and Dependabot included): the five oldest, then `+N`;
+- `:idinahuipon:` P2 and `:vsem-pohui:` bugs of Severity Minor, both not started and without sub-issues, 🚧 in progress, `:trol-facel:` awaiting release, `:amaze-gachi:` pull requests merged in the last 24 hours.
+
+Every number is a link. The pull request counts lead to a search in the repository, the others to Project #5 (view 1, "All") with a filter, because search does not know the Status. The lists are live, so they move on after the message, and the list behind `N more P1` holds all P1 that have not started, also the three above it. A title is external text: `titleText` makes it one line of at most 70 characters without markup, and mentions, emoji codes and URLs in it stay plain text.
+
+It is all or nothing: a failed or incomplete read, a Status that the registry does not name, or a message that Slack would refuse (more than 50 blocks, or a line over 3,000 characters) ends with exit code 1 and no file. The log holds totals only, never a title or an Issue number; among them are the open P0 to P2 Issues without a Project Status, which the message leaves out. `.github/workflows/daily-summary.yml` runs it and posts the file; the channel and secret are in [notifications.md](../docs/workflow/notifications.md).
 
 Tests: `daily-summary.test.mjs`.
 
