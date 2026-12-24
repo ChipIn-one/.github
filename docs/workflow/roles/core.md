@@ -23,8 +23,8 @@ This is the only statement of the rule; other files link here. `ChipIn-one/chipi
 ## Never
 
 - Never store secrets, credentials, tokens, environment-file content, or conversation dumps in files, PR bodies, or Issue bodies, including the canon and task artifacts.
-- Never push directly to `master` or `develop`; work reaches an integration branch only through a reviewed PR.
-- Never force-push to `master`, `main` or `develop`, or to any other default or integration branch (`branches.default` / `branches.integration` in [`workflow-registry.yaml`](../../../workflow-registry.yaml)). A task branch may be rebased and pushed with `--force-with-lease`.
+- Never push directly to `master`, `main` or `develop`, or to any other default or integration branch; work reaches an integration branch only through a reviewed PR.
+- Never force-push to `master`, `main` or `develop`, or to any other default or integration branch (`branches.default` / `branches.integration` in [`workflow-registry.yaml`](../../../workflow-registry.yaml)). A task branch may be rebased and pushed with `--force-with-lease=<branch>:<sha>`, where `<sha>` is the remote head you rebased from; without that value the lease protects nothing after a `git fetch`.
 - Never bypass required checks, branch protection, or rulesets.
 
 ## Language on GitHub

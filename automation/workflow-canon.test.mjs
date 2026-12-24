@@ -274,15 +274,15 @@ test('core invariants state the safety rules', () => {
     /Only a human merges\./,
     /Executor does not commit, push, or publish without explicit human authorization/,
     /Never store secrets[^.]*in files, PR bodies, or Issue bodies/,
-    /Never push directly to `master` or `develop`/,
+    /Never push directly to `master`, `main` or `develop`, or to any other default or integration branch/,
     /Never force-push to `master`, `main` or `develop`, or to any other default or integration branch/,
-    /A task branch may be rebased and pushed with `--force-with-lease`\./,
+    /A task branch may be rebased and pushed with `--force-with-lease=<branch>:<sha>`/,
     /Never bypass required checks, branch protection, or rulesets\./,
   ];
   for (const rule of rules) assert.match(core, rule);
   assert.doesNotMatch(core, /Never force-push or bypass/);
   const publisher = readText(publisherUrl, 'publisher.md');
-  assert.match(publisher, /`--force-with-lease` push of that task branch are allowed; never force-push `master`, `main`, `develop` or another default or integration branch \(\[Never\]\(core\.md#never\)\)/);
+  assert.match(publisher, /merge the integration branch into it or rebase it; the rules of the repository or its owner decide which\. A rebased task branch is pushed as \[Never\]\(core\.md#never\) says/);
   assert.doesNotMatch(publisher, /never rewrite published history/);
 });
 

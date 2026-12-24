@@ -6,7 +6,7 @@ Before publication, require explicit human authorization naming the Trusted Publ
 
 For an authorized completed revision:
 
-- Publish one final commit and one push to the assigned task branch. To update the branch later, a rebase and a `--force-with-lease` push of that task branch are allowed; never force-push `master`, `main`, `develop` or another default or integration branch ([Never](core.md#never)).
+- Publish one final commit and one push to the assigned task branch. To update the branch later, merge the integration branch into it or rebase it; the rules of the repository or its owner decide which. A rebased task branch is pushed as [Never](core.md#never) says, and the Reviewer then reads the change with `git range-diff`.
 - Preserve the task's target integration branch and required checks. Do not mutate Issue/Project state, deployment settings, merge settings, or unrelated metadata.
 - Apply [Issue admission](core.md#issue-admission) before publication; never repair metadata or accept a queued/stale receipt.
 - Apply the [language rule](core.md#language-on-github) before posting anything. Check the lines the diff adds and every text you post (commit message, PR or Issue title and body, comment) for Cyrillic:
