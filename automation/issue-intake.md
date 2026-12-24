@@ -4,6 +4,7 @@ This tooling completes or reconciles canonical ChipIn issue metadata for every r
 
 - `ChipIn-one/chipin-frontend` (owner `syllik`)
 - `ChipIn-one/chipin-backend` (owner `olegbal`)
+- `ChipIn-one/chipin-android` (owner `olegbal`)
 - `ChipIn-one/chipin-knowledge-base` (explicit `--owner`)
 - `ChipIn-one/.github` (owner `syllik`)
 

@@ -14,6 +14,7 @@ import {
 
 const FE = 'ChipIn-one/chipin-frontend';
 const BE = 'ChipIn-one/chipin-backend';
+const ANDROID = 'ChipIn-one/chipin-android';
 const KB = 'ChipIn-one/chipin-knowledge-base';
 const META = 'ChipIn-one/.github';
 const NOTIF = 'ChipIn-one/chipin-notifications';
@@ -73,7 +74,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.equal(registry.schemaVersion, 1);
   assert.equal(registry.standardVersion, 'v1');
   assert.deepEqual(registry.project, { number: 5, statuses: ['Backlog', 'Todo', 'In Progress', 'Awaiting release', 'Done'] });
-  assert.deepEqual(registry.repositories.map(profile => profile.repository), [FE, BE, KB, META, NOTIF]);
+  assert.deepEqual(registry.repositories.map(profile => profile.repository), [FE, BE, ANDROID, KB, META, NOTIF]);
 
   // .github#216: canonical master, deployment-receipt with production evidence, deploy tags;
   // .github#217: engine on, run only by the org sweep (no FE completion caller, owner decision 2026-10-22)
@@ -109,6 +110,16 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'enabled',
+      dependabot: 'required', agentRouting: 'required' },
+  });
+  // .github#428: registered before its first code, so no enforced check, no deployment and no release yet
+  assert.deepEqual(getRepositoryProfile(ANDROID), {
+    repository: ANDROID, kind: 'code', visibility: 'private', owner: 'olegbal',
+    branches: { default: 'master', integration: 'master', promotion: null },
+    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [], requireUpToDateBranch: false,
+    release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
+    capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'required',
+      relationships: 'required', completion: 'automatic', milestones: 'off',
       dependabot: 'required', agentRouting: 'required' },
   });
   assert.deepEqual(getRepositoryProfile(KB), {
@@ -359,11 +370,11 @@ test('loadRegistry reports an unreadable file as a registry error', () => {
 });
 
 test('listRepositories filters by kind and capability', () => {
-  assert.deepEqual(listRepositories({ kinds: ['code', 'docs'], capability: 'developmentLink' }), [FE, BE, KB]);
-  assert.deepEqual(listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' }), [FE, BE, KB, META]);
+  assert.deepEqual(listRepositories({ kinds: ['code', 'docs'], capability: 'developmentLink' }), [FE, BE, ANDROID, KB]);
+  assert.deepEqual(listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' }), [FE, BE, ANDROID, KB, META]);
   assert.deepEqual(listRepositories({ capability: 'milestones', values: ['enabled'] }), [FE, BE]);
-  assert.deepEqual(listRepositories({ capability: 'prMetadata' }), [FE, BE]);
-  assert.deepEqual(listRepositories({ capability: 'admission', values: ['advisory'] }), [BE, KB, META]);
+  assert.deepEqual(listRepositories({ capability: 'prMetadata' }), [FE, BE, ANDROID]);
+  assert.deepEqual(listRepositories({ capability: 'admission', values: ['advisory'] }), [BE, ANDROID, KB, META]);
   assert.deepEqual(listRepositories({ kinds: ['meta'] }), [META]);
   rejects(() => listRepositories({ capability: 'nope' }), 'REGISTRY_VALUE');
 });
@@ -371,15 +382,15 @@ test('listRepositories filters by kind and capability', () => {
 test('admission and intake scope is the registry: every repository with admission on, owner from its record', async () => {
   const taskRepositories = listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' });
   assert.deepEqual([...SUPPORTED_REPOSITORIES], taskRepositories);
-  assert.deepEqual(taskRepositories, [FE, BE, KB, META], 'chipin-notifications is registered with every task capability off; .github PRs are linked since #179');
-  assert.deepEqual(listRepositories({ capability: 'admission' }), [FE, BE, KB, META]);
-  assert.deepEqual(admissionRepositories(), [FE, BE, KB, META]);
-  for (const repository of [FE, BE, KB, META]) assert.equal(isSupportedIntakeRepository(repository), true);
+  assert.deepEqual(taskRepositories, [FE, BE, ANDROID, KB, META], 'chipin-notifications is registered with every task capability off; .github PRs are linked since #179');
+  assert.deepEqual(listRepositories({ capability: 'admission' }), [FE, BE, ANDROID, KB, META]);
+  assert.deepEqual(admissionRepositories(), [FE, BE, ANDROID, KB, META]);
+  for (const repository of [FE, BE, ANDROID, KB, META]) assert.equal(isSupportedIntakeRepository(repository), true);
   assert.equal(isSupportedIntakeRepository(NOTIF), false, 'admission off');
   assert.equal(isSupportedIntakeRepository('ChipIn-one/Chipin-Frontend'), false, 'exact spelling only (GitHub would resolve the mis-cased name)');
   assert.equal(isSupportedIntakeRepository('ChipIn-one/slack-rofls'), false, 'unregistered');
 
-  for (const repository of [FE, BE, KB, META]) {
+  for (const repository of [FE, BE, ANDROID, KB, META]) {
     const { owner } = getRepositoryProfile(repository);
     assert.equal(requiredOwner(repository, owner === null ? 'syllik' : null), owner ?? 'syllik');
   }
@@ -393,11 +404,11 @@ test('admission and intake scope is the registry: every repository with admissio
 });
 
 test('consumers resolve the same behavior from the registry as the old literals', () => {
-  assert.deepEqual([...SUPPORTED_REPOSITORIES].sort(), [META, BE, FE, KB]);
+  assert.deepEqual([...SUPPORTED_REPOSITORIES].sort(), [META, ANDROID, BE, FE, KB]);
   assert.equal(integrationBranch(FE), 'master');
   assert.equal(integrationBranch(BE), 'develop');
   assert.equal(integrationBranch(KB), 'master');
-  for (const repository of [FE, BE, KB, META]) {
+  for (const repository of [FE, BE, ANDROID, KB, META]) {
     assert.equal(readTaskIdentityMarker(`Task identity: ${repository}#12`).repository, repository);
   }
   assert.throws(() => readTaskIdentityMarker(`Task identity: ${NOTIF}#12`), /./);
@@ -409,7 +420,7 @@ test('CLI validates the real registry and fails closed on a broken file', async 
   const stdout = { write: text => out.push(text) };
   const stderr = { write: text => err.push(text) };
   assert.equal(main(['--validate'], stdout, stderr), 0);
-  assert.match(out.join(''), /^REGISTRY OK: 5 repositories, standard v1/);
+  assert.match(out.join(''), /^REGISTRY OK: 6 repositories, standard v1/);
 
   const dir = await mkdtemp(join(tmpdir(), 'registry-test-'));
   const broken = join(dir, 'broken.yaml');

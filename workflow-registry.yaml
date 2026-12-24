@@ -72,6 +72,17 @@ repositories:
       trigger: production-deploy
       tagPrefix: v                      # production SHA for conformance: productionEvidence above (#254)
     capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: enabled, dependabot: required, agentRouting: required }
+  - repository: ChipIn-one/chipin-android
+    kind: code                          # native Android client (Kotlin); registered before its first code (#428)
+    visibility: private
+    owner: olegbal
+    branches: { default: master, integration: master }
+    deploymentProfile: none
+    completion: integration-merge       # the Issue closes after its linked PR merged into master; needs the repository caller (docs/workflow/completion.md)
+    protection: unavailable             # no ruleset and no required check yet: both come after the first code (#428)
+    requiredChecks: []
+    release: { strategy: none }         # no release yet
+    capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/chipin-knowledge-base
     kind: docs
     visibility: private

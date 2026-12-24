@@ -50,6 +50,18 @@
         "release": []
       },
       "knowledgeBaseLine": true
+    },
+    "ChipIn-one/chipin-android": {
+      "project": 5,
+      "ownerPolicy": {
+        "allowIssueOwner": true,
+        "allowAuthorFallback": false
+      },
+      "reviewerPolicy": {
+        "implementation": [],
+        "release": []
+      },
+      "knowledgeBaseLine": true
     }
   }
 }
