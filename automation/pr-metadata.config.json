@@ -37,5 +37,19 @@
       "packages/tokens/",
       "apps/app/cloudflare/"
     ]
+  },
+  "repositories": {
+    "ChipIn-one/chipin-backend": {
+      "project": 5,
+      "ownerPolicy": {
+        "allowIssueOwner": true,
+        "allowAuthorFallback": false
+      },
+      "reviewerPolicy": {
+        "implementation": [],
+        "release": []
+      },
+      "knowledgeBaseLine": true
+    }
   }
 }

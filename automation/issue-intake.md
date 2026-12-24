@@ -138,7 +138,7 @@ The short procedure for an agent that creates a ChipIn Issue from a local sessio
 
    Until then report `PENDING_INTAKE: <blockers>`, never "created".
 
-6. **Implementation PR body.** One line `Task identity: ChipIn-one/<repo>#<n>` (exactly one). Do not add a closing keyword such as `Closes #<n>`: it never counts as the link, and it makes the native Development link read-back fail (#125). The frontend PR metadata check also requires `## Summary`, `## Tests`, `## Version impact` and `## Dependencies` and, for a UI-affecting PR, QA steps ([pr-metadata.md](pr-metadata.md)); other repositories follow their own PR checks (`.github` needs `## Version impact`, [release](../docs/workflow/release.md)).
+6. **Implementation PR body.** One line `Task identity: ChipIn-one/<repo>#<n>` (exactly one). Do not add a closing keyword such as `Closes #<n>`: it never counts as the link, and it makes the native Development link read-back fail (#125). The PR metadata check also requires `## Summary`, `## Tests`, `## Version impact` and `## Dependencies` and, for a UI-affecting frontend PR, QA steps ([pr-metadata.md](pr-metadata.md)). It covers repositories with `prMetadata: required`: it runs in the frontend, and the backend caller does not exist yet. Other repositories follow their own PR checks (`.github` needs `## Version impact`, [release](../docs/workflow/release.md)).
 
 ## API / agent create path
 

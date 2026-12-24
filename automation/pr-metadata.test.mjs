@@ -315,6 +315,12 @@ test("#214 master: failing frontend-ci or a non-frontend-ci workflow blocks",asy
   assert.equal((await requiredShaCIGreen(masterClient({path:".github/workflows/main-ci.yml"}),masterPR)).ok,false);
 });
 
+test("#248 a workflow run of another repository cannot authorize review",async()=>{
+  const client=masterClient(),request=client.request;
+  client.request=async url=>url.endsWith("/actions/runs/300")?{...await request(url),repository:{full_name:"ChipIn-one/chipin-backend"}}:request(url);
+  assert.deepEqual((await requiredShaCIGreen(client,masterPR)).blockers,["frontend-ci: stale, untrusted or wrong-PR workflow run"]);
+});
+
 test("#214 master: classic-protection shape is still read (same strictness)",async()=>{
   const result=await requiredShaCIGreen(masterClient({branch:classicBranch("master","frontend-ci"),rules:otherRules}),masterPR);
   assert.equal(result.ok,true);
@@ -678,38 +684,46 @@ test("#278 githubFetch adds a request timeout only when no signal is given and r
 // The implementation path with the real reconcileDevelopmentLink under retry.
 const REVISION="1".repeat(64);
 const implBody="Task identity: "+repo+"#5\nKnowledge base: not needed — test-only\n## Summary\nx\n## Tests\nx\n## Version impact\nnone\n## Dependencies\nnone";
-function implementationRun({failFirstMutation=false,mutationError=null,body=implBody}={}){
-  const P="/repos/"+repo;
+function implementationRun({failFirstMutation=false,mutationError=null,body=implBody,target=repo,base="master",
+    prAssignees=["syllik"],issueAssignees=["syllik"],files=[]}={}){
+  const P="/repos/"+target;
   const pr={number:30,node_id:"PR_30",state:"open",body,user:{login:"syllik"},
-    head:{ref:"feat/issue-5-x",sha:RUN_SHA,repo:{full_name:repo}},base:{ref:"master",sha:"d".repeat(40),repo:{full_name:repo}},
+    head:{ref:"feat/issue-5-x",sha:RUN_SHA,repo:{full_name:target}},base:{ref:base,sha:"d".repeat(40),repo:{full_name:target}},
     requested_reviewers:[],requested_teams:[]};
-  const state={linked:false,mutations:0};const labels=[];
-  const prNode={id:"PR_30",number:30,url:"https://github.com/"+repo+"/pull/30",repository:{nameWithOwner:repo},body};
-  const client={state,
-    async graphql(query){
+  const state={linked:false,mutations:0};const labels=[],assignees=prAssignees.map(login=>({login}));
+  const prNode={id:"PR_30",number:30,url:"https://github.com/"+target+"/pull/30",repository:{nameWithOwner:target},body};
+  const client={state,queries:[],writes:[],
+    async graphql(query,variables){
+      client.queries.push({query,variables});
       if (query.includes("mutation AddNativeDevelopmentLink")) {
         state.mutations++;
         if (mutationError) throw mutationError;
         state.linked=true;
         if (failFirstMutation && state.mutations===1) throw new Error("GraphQL -> 502: Bad Gateway");
-        return {addCloseIssueReferences:{issue:{id:"ISSUE_5",number:5,url:"u",repository:{nameWithOwner:repo}}}};
+        return {addCloseIssueReferences:{issue:{id:"ISSUE_5",number:5,url:"u",repository:{nameWithOwner:target}}}};
       }
       const links=state.linked?[prNode]:[];
-      if (query.includes("query PRNativeIdentity")) return {repository:{nameWithOwner:repo,pullRequest:{number:30,
+      if (query.includes("query PRNativeIdentity")) return {repository:{nameWithOwner:target,pullRequest:{number:30,
         closingIssuesReferences:{totalCount:links.length,pageInfo:{hasNextPage:false,endCursor:null},
-          nodes:state.linked?[{id:"ISSUE_5",number:5,repository:{nameWithOwner:repo}}]:[]}}}};
-      if (query.includes("query DevelopmentLinkPullRequest")) return {repository:{nameWithOwner:repo,pullRequest:prNode}};
-      if (query.includes("query DevelopmentLinkTarget")) return {repository:{nameWithOwner:repo,
-        taskIssue:{id:"ISSUE_5",number:5,url:"u",repository:{nameWithOwner:repo},
+          nodes:state.linked?[{id:"ISSUE_5",number:5,repository:{nameWithOwner:target}}]:[]}}}};
+      if (query.includes("query DevelopmentLinkPullRequest")) return {repository:{nameWithOwner:target,pullRequest:prNode}};
+      if (query.includes("query DevelopmentLinkTarget")) return {repository:{nameWithOwner:target,
+        taskIssue:{id:"ISSUE_5",number:5,url:"u",repository:{nameWithOwner:target},
           closedByPullRequestsReferences:{totalCount:links.length,pageInfo:{hasNextPage:false,endCursor:null},nodes:links}},
         implementationPr:prNode}};
       throw new Error("unexpected graphql "+query.slice(0,60));
     },
-    async listAll(){return [...labels];},
+    async listAll(path){
+      if(path===P+"/pulls/30/files")return files;
+      if(path===P+"/issues/30/labels")return [...labels];
+      throw new Error("unexpected list "+path);},
     async request(path,opts={}){
+      if(opts.method)client.writes.push(opts.method+" "+path);
       if(path===P+"/pulls/30")return pr;
-      if(path===P+"/issues/5")return {number:5,state:"open",state_reason:null,assignees:[{login:"syllik"}]};
-      if(path===P+"/issues/30")return {number:30,assignees:[{login:"syllik"}]};
+      if(path===P+"/issues/5")return {number:5,state:"open",state_reason:null,assignees:issueAssignees.map(login=>({login}))};
+      if(path===P+"/issues/30")return {number:30,assignees:[...assignees]};
+      if(issueAssignees.some(login=>path===P+"/assignees/"+login))return null;
+      if(path===P+"/issues/30/assignees"&&opts.method==="POST"){for(const login of opts.body.assignees)assignees.push({login});return {};}
       if(path===P+"/labels/pr%3Aimplementation")return {name:"pr:implementation"};
       if(path===P+"/issues/30/labels"&&opts.method==="POST"){if(!labels.length)labels.push({name:"pr:implementation"});return labels;}
       throw new Error("unexpected REST request "+path);
@@ -1105,4 +1119,264 @@ test("#393 when the fresh read fails, the original error stays and the run is re
   const {opts}=runOpts(client,admitOk,{branches:undefined,eventName:"workflow_run"});
   assertRed(await runReconcile(client,feOnlyPolicy,463,RUN_SHA,opts),/^PR METADATA BLOCKED: PR: not open \(after 1 attempt/u);
   assert.equal(reads,2);
+});
+
+// .github#248: the same reconciler for every registry repository with prMetadata: required.
+import {repositoryContext,repositoryPolicy,verifyRelease} from "./pr-metadata.mjs";
+import {listRepositories,loadRegistry} from "./registry.mjs";
+import {spawnSync} from "node:child_process";
+import {readFileSync} from "node:fs";
+import {fileURLToPath} from "node:url";
+const BE="ChipIn-one/chipin-backend";
+const beContext=repositoryContext(BE);
+const bePolicy=repositoryPolicy(shippedConfig,BE);
+const beBody=implBody.replaceAll(repo,BE);
+const beReceipt=()=>({...liveReceipt(),issue:BE+"#5"});
+function backendRun(options={},policy=bePolicy) {
+  const client=implementationRun({target:BE,base:"develop",body:beBody,prAssignees:[],issueAssignees:["other-human","olegbal"],...options});
+  const seen={admit:[],read:[]};
+  const {opts}=runOpts(client,async args=>{seen.admit.push(args);return {status:"INTAKE_COMPLETE",receipts:[beReceipt()]};},
+    {branches:undefined,readAdmission:async args=>{seen.read.push(args);return {blockers:[],receipt:beReceipt()};}});
+  return {client,seen,run:()=>runReconcile(client,policy,30,RUN_SHA,opts)};
+}
+test("#248 the whole reconcile works for chipin-backend: base develop, owner olegbal, no reviewer, no QA blocker",async()=>{
+  // a path the frontend QA policy would count: the backend has no QA policy, so the files are not even read
+  const {client,seen,run}=backendRun({files:[{filename:"apps/app/src/App.tsx"}]});
+  const listed=[],listAll=client.listAll;
+  client.listAll=async path=>{listed.push(path);return listAll(path);};
+  const result=await run();
+  assert.equal(result.outcome,"ok",result.error?.message??result.receipt?.blockers.join("; "));
+  assert.equal(result.receipt.kind,"implementation");
+  assert.equal(result.receipt.taskIdentity,BE+"#5");
+  assert.deepEqual(result.receipt.developmentLink,{status:"linked",issue:BE+"#5"});
+  assert.deepEqual(result.receipt.project,{status:"issues-only",number:loadRegistry().project.number});
+  assert.deepEqual(client.writes,["POST /repos/"+BE+"/issues/30/labels","POST /repos/"+BE+"/issues/30/assignees"]);
+  assert.deepEqual((await client.request("/repos/"+BE+"/issues/30")).assignees,[{login:"olegbal"}]);
+  assert.ok(listed.length>0 && !listed.some(path=>path.endsWith("/files")),listed.join(" "));
+  assert.deepEqual(seen.admit.map(x=>x.repository),[BE,BE]);
+  assert.deepEqual(seen.read.map(x=>[x.repository,x.selectedOwner]),[[BE,"olegbal"]]);
+});
+test("#248 owner and repository name reach GraphQL as variables only",async()=>{
+  const backend=backendRun();
+  assert.equal((await backend.run()).outcome,"ok");
+  const frontend=implementationRun();
+  assert.equal((await runReconcile(frontend,feOnlyPolicy,30,RUN_SHA,limitOpts(frontend).opts)).outcome,"ok");
+  for (const [client,name] of [[backend.client,"chipin-backend"],[frontend,"chipin-frontend"]]) {
+    const native=client.queries.filter(x=>x.query.includes("query PRNativeIdentity"));
+    assert.equal(native.length,2);
+    for (const {query,variables} of native) {
+      assert.deepEqual(variables,{owner:"ChipIn-one",name,number:30,after:null});
+      assert.match(query,/repository\(owner:\$owner,name:\$name\)/u);
+    }
+    for (const {query} of client.queries) assert.doesNotMatch(query,/ChipIn-one|chipin-(?:front|back)end/u);
+  }
+});
+test("#248 the Knowledge base line is required in the backend and goes away with knowledgeBaseLine: false",async()=>{
+  const body=beBody.replace(/Knowledge base:.*\n/u,"");
+  const required=await backendRun({body}).run();
+  assert.equal(shippedConfig.repositories[BE].knowledgeBaseLine,true);
+  assert.equal(required.outcome,"blocked");
+  assert.deepEqual(required.receipt.blockers.map(x=>x.split(";")[0]),["BODY: missing Knowledge base: line on its own"]);
+  const config=structuredClone(shippedConfig);
+  config.repositories[BE].knowledgeBaseLine=false;
+  const off=await backendRun({body},repositoryPolicy(config,BE)).run();
+  assert.equal(off.outcome,"ok",off.error?.message);
+  assert.deepEqual(off.receipt.blockers,[]);
+  // the switch belongs to one repository
+  assert.notEqual(repositoryPolicy(config,repo).knowledgeBaseLine,false);
+});
+test("#248 a PR or identity of another repository is refused both ways, without a write",async()=>{
+  const at=(full,base)=>({base:{ref:base,repo:{full_name:full}},head:{ref:"feat/x",repo:{full_name:full}}});
+  assert.equal(classifyPR(at(BE,"develop"),undefined,beContext),"implementation");
+  assert.throws(()=>classifyPR(at(repo,"develop"),undefined,beContext),/^Error: SCOPE: same-repo backend PR only$/u);
+  assert.throws(()=>classifyPR(at(BE,"master")),/^Error: SCOPE: same-repo frontend PR only$/u);
+  assert.throws(()=>classifyPR({...at(BE,"develop"),base:at(repo,"develop").base},undefined,beContext),/^Error: SCOPE:/u,"foreign base, own head");
+  assert.throws(()=>classifyPR(at(BE,"master"),undefined,beContext),/^Error: ROUTE: only implementation→develop$/u);
+  assert.equal(implementationIdentity("Task identity: "+BE+"#7",beContext).canonical,BE+"#7");
+  assert.throws(()=>implementationIdentity("Task identity: "+repo+"#7",beContext),/^Error: IDENTITY: exactly one canonical backend Task identity line required$/u);
+  assert.throws(()=>implementationIdentity("Task identity: "+BE+"#7"),/^Error: IDENTITY: exactly one canonical frontend Task identity line required$/u);
+  const backend=backendRun({body:implBody});
+  const crossed=await backend.run();
+  assert.match(crossed.error.message,/^IDENTITY:/u);
+  assert.deepEqual(backend.client.writes,[]);assert.equal(backend.client.state.mutations,0);
+  const frontend=implementationRun({body:beBody});
+  const back=await runReconcile(frontend,feOnlyPolicy,30,RUN_SHA,limitOpts(frontend).opts);
+  assert.match(back.error.message,/^IDENTITY:/u);
+  assert.deepEqual(frontend.writes,[]);assert.equal(frontend.state.mutations,0);
+  // a native link to an Issue of another repository
+  const foreign={async graphql(){return {repository:{nameWithOwner:BE,pullRequest:{number:10,closingIssuesReferences:{totalCount:1,
+    pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"I",number:5,repository:{nameWithOwner:repo}}]}}}};}};
+  await assert.rejects(assertSingleNativeIssue(foreign,10,5,false,beContext),/NATIVE_IDENTITY: unreadable/u);
+  await assert.rejects(assertSingleNativeIssue(foreign,10,5),/NATIVE_IDENTITY: PR linked-Issue read is unavailable/u);
+});
+test("#248 release references and the closed or superseded read stay in the given repository",async()=>{
+  const list=full=>"Included implementation PRs: "+full+"#1\nIncluded Issues: "+full+"#5";
+  assert.deepEqual(releaseReferences(list(BE),beContext),{prs:[1],issues:[5]});
+  assert.throws(()=>releaseReferences(list(repo),beContext),/RELEASE: invalid/u);
+  assert.throws(()=>releaseReferences(list(BE)),/RELEASE: invalid/u);
+  const seen=[];
+  const client={async request(path){seen.push(path);return {number:1,state:"closed",merged_at:"x",base:{ref:"develop"},body:"Task identity: "+BE+"#5"};},
+    async graphql(query,variables){seen.push(variables.owner+"/"+variables.name);return {repository:{nameWithOwner:BE,pullRequest:{number:1,
+      closingIssuesReferences:{totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"I",number:5,repository:{nameWithOwner:BE}}]}}}};}};
+  await verifyRelease(client,{prs:[1],issues:[5]},undefined,beContext);
+  assert.equal((await overtakenRun(client,1,RUN_SHA,beContext)).outcome,"closed");
+  assert.deepEqual(seen,["/repos/"+BE+"/pulls/1",BE,"/repos/"+BE+"/pulls/1"]);
+});
+test("#248 the backend's closed and release runs read only the backend",async()=>{
+  const reads=[];
+  const closed={async request(path){reads.push(path);
+    if(path==="/repos/"+BE+"/pulls/30")return {number:30,state:"closed",merged:true,user:{login:"human"},head:{ref:"feat/x",sha:RUN_SHA}};
+    throw new Error("unexpected "+path);}};
+  const quiet={sleep:async()=>{},log:()=>{},eventName:"workflow_run"};
+  assert.equal((await runReconcile(closed,bePolicy,30,RUN_SHA,quiet)).outcome,"closed");
+  assert.equal((await runReconcile(closed,bePolicy,30,RUN_SHA,{...quiet,reconcile:async()=>({number:30,blockers:["x"]})})).outcome,"closed");
+  assert.equal(reads.length,3);
+  // a layout with a promotion branch, which the live backend record does not have
+  const layout={default:"main",integration:"develop",promotion:"main"},P="/repos/"+BE,labels=[];
+  const pr={number:20,node_id:"PR_20",state:"open",body:goodBody.replaceAll(repo,BE),user:{login:"human"},requested_reviewers:[],
+    head:{ref:"develop",sha:RUN_SHA,repo:{full_name:BE}},base:{ref:"main",repo:{full_name:BE}}};
+  const client={
+    async graphql(query,{owner,name}){assert.equal(owner+"/"+name,BE);return {repository:{nameWithOwner:BE,pullRequest:{number:10,
+      closingIssuesReferences:{totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"ISSUE_5",number:5,repository:{nameWithOwner:BE}}]}}}};},
+    async listAll(path){assert.equal(path,P+"/issues/20/labels");return [...labels];},
+    async request(path,opts={}){
+      if(path===P+"/pulls/20")return pr;
+      if(path===P+"/pulls/10")return {number:10,merged_at:"x",base:{ref:"develop"},body:"Task identity: "+BE+"#5"};
+      if(path===P+"/issues/20")return {number:20,assignees:[{login:"human"}]};
+      if(path===P+"/labels/pr%3Arelease")return {name:"pr:release"};
+      if(path===P+"/issues/20/labels"&&opts.method==="POST"){labels.push({name:"pr:release"});return labels;}
+      throw new Error("unexpected "+path);
+    }};
+  const release=await reconcilePR(client,bePolicy,20,RUN_SHA,{admissionClient:client,admissionConfig:{},branches:layout,admit:admitOk});
+  assert.equal(release.kind,"release");assert.deepEqual(release.blockers,[]);
+});
+// A registry with one more repository whose name has a regular-expression character.
+const dotted="ChipIn-one/chip.in";
+const customRegistry=(record={})=>({project:{number:5},repositories:[{repository:dotted,owner:"syllik",
+  branches:{default:"master",integration:"master",promotion:null},capabilities:{prMetadata:"required"},...record}]});
+test("#248 a repository name is literal text in every pattern",async()=>{
+  const context=repositoryContext(dotted,customRegistry());
+  assert.equal(context.taskRef.test(dotted+"#1"),true);
+  assert.equal(context.taskRef.test("ChipIn-one/chipXin#1"),false);
+  assert.equal(context.jobUrl.test("https://github.com/"+dotted+"/actions/runs/3/job/2"),true);
+  assert.equal(context.jobUrl.test("https://github.com/ChipIn-one/chipXin/actions/runs/3/job/2"),false);
+  assert.equal(context.jobUrl.test("https://github.com/"+repo+"/actions/runs/3/job/2"),false);
+});
+test("#248 a repository without trusted CI workflows never gets a review request",async()=>{
+  await assert.rejects(requiredShaCIGreen({async request(path){throw new Error("must not read "+path);}},
+    {...masterPR,base:{ref:"develop",sha:CI_BASE}},beContext),/^Error: REVIEW_CI: no trusted CI workflows for ChipIn-one\/chipin-backend$/u);
+  const config=structuredClone(shippedConfig);
+  config.repositories[BE].reviewerPolicy.implementation=["reviewer"];
+  const {client,run}=backendRun({},repositoryPolicy(config,BE));
+  const result=await run();
+  assert.equal(result.outcome,"blocked");
+  assert.deepEqual(result.receipt.blockers,["REVIEW_CI: no trusted CI workflows for "+BE]);
+  assert.ok(!client.writes.some(x=>x.endsWith("/requested_reviewers")));
+});
+test("#248 the repository must be registered with prMetadata: required",()=>{
+  for (const name of [undefined,null,"",42,"chipin-backend","ChipIn-one/","ChipIn-one/a/b","other/chipin-backend",BE+"\n",BE+"\"){x}"])
+    assert.throws(()=>repositoryContext(name),/^Error: CONFIG: repository is missing or malformed/u,String(name));
+  for (const name of ["ChipIn-one/unknown","ChipIn-one/chipin-Backend","ChipIn-one/.."])
+    assert.throws(()=>repositoryContext(name),/^Error: CONFIG: .* is not in workflow-registry\.yaml$/u,name);
+  for (const name of ["ChipIn-one/chipin-knowledge-base","ChipIn-one/.github"])
+    assert.throws(()=>repositoryContext(name),/^Error: CONFIG: prMetadata is off for /u,name);
+  assert.throws(()=>repositoryContext(dotted,customRegistry({owner:null})),/^Error: CONFIG: .* has no owner/u);
+});
+test("#248 every registry repository with prMetadata: required has a valid policy, and no other has one",()=>{
+  const required=listRepositories({capability:"prMetadata"});
+  assert.deepEqual([shippedConfig.repository,...Object.keys(shippedConfig.repositories)],required);
+  for (const name of required) {
+    const policy=repositoryPolicy(shippedConfig,name),profile=loadRegistry().repositories.find(x=>x.repository===name);
+    assert.equal(policy.repository,name);
+    assert.equal(policy.ownerPolicy.implementationOwner,profile.owner);
+    assert.equal(policy.ownerPolicy.releaseOwner,profile.owner);
+  }
+  assert.equal(bePolicy.ownerPolicy.implementationOwner,"olegbal");
+  assert.deepEqual(bePolicy.reviewerPolicy,{implementation:[],release:[]});
+  assert.equal(bePolicy.qaPolicy,undefined);
+  assert.throws(()=>repositoryPolicy({...shippedConfig,repositories:{}},BE),/^Error: CONFIG: no PR metadata policy for ChipIn-one\/chipin-backend/u);
+  assert.throws(()=>repositoryPolicy(shippedConfig,dotted,customRegistry()),/^Error: CONFIG: no PR metadata policy/u);
+});
+test("#248 an unknown or wrongly typed policy field is a CONFIG error",()=>{
+  const broken=[
+    x=>{x.extra=1;}, x=>{x.repository=BE;}, x=>{x.project=6;}, x=>{x.project="5";}, x=>{delete x.project;},
+    x=>{x.knowledgeBaseLine="false";}, x=>{x.knowledgeBaseLine=null;}, x=>{x.knowledgebaseLine=false;},
+    x=>{delete x.ownerPolicy;}, x=>{x.ownerPolicy.allowIssueOwner=false;}, x=>{x.ownerPolicy.allowAuthorFallback="no";},
+    x=>{x.ownerPolicy.implementationOwner="syllik";}, x=>{x.reviewerPolicy=[];}, x=>{delete x.reviewerPolicy.release;},
+    x=>{x.reviewerPolicy.implementation="olegbal";}, x=>{x.reviewerPolicy.implementation=[1];}, x=>{x.reviewerPolicy.qa=[];},
+    x=>{x.qaPolicy=null;}, x=>{x.qaPolicy={prefixes:["src/"]};}, x=>{x.qaPolicy={...qa,extra:[]};},
+  ];
+  for (const change of broken) {
+    const config=structuredClone(shippedConfig);
+    change(config.repositories[BE]);
+    assert.throws(()=>repositoryPolicy(config,BE),/^Error: CONFIG: /u,String(change));
+  }
+  for (const [change,name] of [[x=>{x.extra=1;},repo],[x=>{x.knowledgeBaseLine=0;},repo],[x=>{x.repositories[BE]=null;},BE],
+    [x=>{x.repositories=[];},BE],[x=>{x.repositories[repo]=x.repositories[BE];},repo]]) {
+    const config=structuredClone(shippedConfig);
+    change(config);
+    assert.throws(()=>repositoryPolicy(config,name),/^Error: CONFIG: /u,String(change));
+  }
+  assert.throws(()=>repositoryPolicy(null,repo),/^Error: CONFIG: /u);
+});
+test("#248 reconcilePR rejects a wrongly typed Knowledge base switch and a repository off the list before any read",async()=>{
+  let reads=0;
+  const client={async request(){reads++;}};
+  await assert.rejects(reconcilePR(client,{...bePolicy,knowledgeBaseLine:"false"},30,RUN_SHA),/^Error: CONFIG: knowledgeBaseLine/u);
+  await assert.rejects(reconcilePR(client,{...bePolicy,repository:"ChipIn-one/.github"},30,RUN_SHA),/^Error: CONFIG: prMetadata is off/u);
+  assert.equal(reads,0);
+});
+test("#248 the frontend policy and context are what they were",()=>{
+  const {repositories,...top}=shippedConfig;
+  assert.deepEqual(Object.keys(top),["repository","project","ownerPolicy","reviewerPolicy","qaPolicy"]);
+  assert.deepEqual(repositoryPolicy(shippedConfig,repo),{...top,ownerPolicy:{...top.ownerPolicy,implementationOwner:"syllik",releaseOwner:"syllik"}});
+  const context=repositoryContext(repo);
+  assert.equal(context.root,"/repos/ChipIn-one/chipin-frontend");
+  assert.equal(context.repositoryOwner,"syllik");
+  assert.equal(context.branches.integration,"master");
+});
+test("#248 the action passes its repository input by environment and defaults to the calling repository",()=>{
+  const action=readFileSync(new URL("./pr-metadata-action/action.yml",import.meta.url),"utf8");
+  const input=/^  repository:\n((?:    .*\n)+)/mu.exec(action)?.[1]??"";
+  assert.match(input,/^    required: false$/mu);
+  assert.match(input,/^    default: \$\{\{ github\.repository \}\}$/mu);
+  assert.match(action,/^        CHIPIN_PR_REPOSITORY: \$\{\{ inputs\.repository \}\}$/mu);
+  assert.doesNotMatch(/^      run: .*$/mu.exec(action)[0],/\$\{\{/u);
+  assert.doesNotMatch(action,/FE-only|FE-local|Frontend/u);
+});
+test("#248 the CLI fails with a CONFIG error for a missing or unsupported repository",()=>{
+  const script=fileURLToPath(new URL("./pr-metadata.mjs",import.meta.url));
+  for (const [name,message] of [[null,"repository is missing or malformed"],["","repository is missing or malformed"],
+    ["ChipIn-one/unknown","ChipIn-one/unknown is not in workflow-registry.yaml"],
+    ["ChipIn-one/.github","prMetadata is off for ChipIn-one/.github"]]) {
+    // no token and no PR number: the run must end before it needs them
+    const run=spawnSync(process.execPath,[script],{encoding:"utf8",env:{PATH:process.env.PATH,...(name===null?{}:{CHIPIN_PR_REPOSITORY:name})}});
+    assert.equal(run.status,1,String(name));
+    assert.ok(run.stderr.startsWith("PR METADATA BLOCKED: CONFIG: "+message),run.stderr);
+  }
+});
+// The real CLI with a fetch that logs each request to stderr and answers every one with the given PR.
+const cliScript=fileURLToPath(new URL("./pr-metadata.mjs",import.meta.url));
+function runCli(env,answer) {
+  const preload="globalThis.fetch=async url=>{console.error('REQUEST '+url);return new Response("+JSON.stringify(JSON.stringify(answer))+");};";
+  return spawnSync(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(preload),cliScript],{encoding:"utf8",
+    env:{PATH:process.env.PATH,CHIPIN_PR_NUMBER:"30",CHIPIN_PR_SHA:RUN_SHA,CHIPIN_PR_METADATA_TOKEN:"test",
+      CHIPIN_ADMISSION_READ_TOKEN:"test",GITHUB_EVENT_NAME:"pull_request",...env}});
+}
+test("#248 the CLI refuses a repository other than the calling one before any request",()=>{
+  const open={...dependencyPR({login:"human",ref:"feat/x",sha:NEW_SHA}),number:30};
+  const answers={closed:{...open,state:"closed",merged:true},dependabot:{...dependencyPR(),number:30},open};
+  const mismatch="PR METADATA BLOCKED: CONFIG: repository "+repo+" is not the calling repository ";
+  for (const [kind,answer] of Object.entries(answers)) {
+    for (const [caller,shown] of [[{GITHUB_REPOSITORY:BE},BE],[{GITHUB_REPOSITORY:""},"(GITHUB_REPOSITORY is missing)"],[{},"(GITHUB_REPOSITORY is missing)"]]) {
+      const run=runCli({CHIPIN_PR_REPOSITORY:repo,...caller},answer);
+      assert.equal(run.status,1,kind+": "+run.stdout+run.stderr);
+      assert.equal(run.stderr,mismatch+shown+"\n",kind);
+      assert.equal(run.stdout,"",kind);
+    }
+    // the same answer for the calling repository itself is read and ends green, so the refusals above are the check's
+    const own=runCli({CHIPIN_PR_REPOSITORY:repo,GITHUB_REPOSITORY:repo},answer);
+    assert.equal(own.status,0,kind+": "+own.stderr);
+    assert.match(own.stderr,/^REQUEST https:\/\/api\.github\.com\/repos\/ChipIn-one\/chipin-frontend\/pulls\/30\n/u);
+  }
 });

@@ -40,9 +40,10 @@ repositories:
       - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)
     protection: ruleset                # ruleset | protection | unavailable (Free + private)
-    # all checks of the master ruleset; only the conformance audit reads this list. design-approval exists on PR heads
-    # only, so nothing may wait for it on a master commit (.github#390)
-    requiredChecks: [frontend-ci, design-approval, semgrep, zizmor-gitleaks]
+    # all checks of the master ruleset; only the conformance audit reads this list. design-approval and admission
+    # give a verdict on PR heads only (no result or skipped on master), so nothing may wait for them on a master commit
+    # (.github#390, .github#248)
+    requiredChecks: [frontend-ci, design-approval, semgrep, zizmor-gitleaks, admission]
     # tag + GitHub Release after every successful production deploy; the tags arrive with #171/#172
     release: { strategy: deploy-tag, trigger: production-deploy, tagPrefix: v, tagProtection: ruleset }   # v* tags cannot be moved or deleted
     capabilities:
