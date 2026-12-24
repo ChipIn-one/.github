@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { MAX_TEXT_LENGTH, buildMessage, main, readSummary, summaryRepositories } from './daily-summary.mjs';
+import { MAX_BLOCKS, MAX_BLOCK_LENGTH, buildMessage, main, readSummary, summaryRepositories } from './daily-summary.mjs';
 import { loadRegistry } from './registry.mjs';
 
 const NOW = Date.parse('2026-12-25T03:07:00Z');
@@ -19,8 +19,10 @@ const hoursAgo = hours => new Date(NOW - hours * 3_600_000).toISOString();
 const issue = (number, more = {}) => ({ number, type: 'Task', priority: 'P0', severity: null, status: 'Todo', epic: false, ...more });
 const repo = (repository, more = {}) => ({ repository, issues: [], openPullRequests: [], merged: 0, ...more });
 const numbers = line => [...line.matchAll(/\|#(\d+)>/g)].map(([, number]) => Number(number));
+/** The text of every block of the message. */
+const texts = summary => buildMessage(summary, NOW).blocks.map(({ text }) => text.text);
 /** The lines of one repository below its heading. */
-const linesOf = issues => buildMessage([repo(FE, { issues })], NOW).split('\n').slice(3);
+const linesOf = issues => texts([repo(FE, { issues })]).join('\n\n').split('\n').slice(3);
 const labels = lines => lines.map(line => /^\*(.+?):\*/.exec(line)[1]);
 
 // GraphQL nodes as GitHub returns them; a value of another field kind is an empty object.
@@ -51,8 +53,8 @@ function fakeClient(data) {
 }
 const read = data => readSummary({ client: fakeClient(data), registry, now: NOW });
 
-test('one block per repository in registry order, each number a link, empty lines and blocks left out', () => {
-  const text = buildMessage([
+test('one section per repository in registry order, each number a link, empty lines and repositories left out', () => {
+  const message = buildMessage([
     repo(FE, {
       issues: [issue(1, { type: 'Bug', severity: 'Major' }), issue(2, { priority: 'P1' }), issue(3, { priority: 'P2' }), issue(4, { status: 'In Progress' }), issue(5, { status: 'Awaiting release' }), issue(6, { priority: 'P3' })],
       openPullRequests: [8, 7], merged: 3,
@@ -62,9 +64,9 @@ test('one block per repository in registry order, each number a link, empty line
     repo('ChipIn-one/.github', { openPullRequests: [10] }),
   ], NOW);
   const url = 'https://github.com/ChipIn-one/chipin-frontend';
-  assert.equal(text, [
+  const sections = [[
     ':spiral_calendar_pad: *Open work, 25 December*',
-    '',
+  ], [
     '*Frontend*',
     `*P0 Bug (1):* <${url}/issues/1|#1>`,
     `*P1 Task (1):* <${url}/issues/2|#2>`,
@@ -73,15 +75,19 @@ test('one block per repository in registry order, each number a link, empty line
     `*Open PRs (2):* <${url}/pull/7|#7> <${url}/pull/8|#8>`,
     `*Awaiting release (1):* <${url}/issues/5|#5>`,
     '*Merged 24h:* 3',
-    '',
+  ], [
     '*Knowledge base*',
     '*Merged 24h:* 1',
-    '',
+  ], [
     '*.github*',
     '*Open PRs (1):* <https://github.com/ChipIn-one/.github/pull/10|#10>',
-  ].join('\n'));
-  assert.equal(buildMessage([repo(FE)], NOW), ':spiral_calendar_pad: *Open work, 25 December*\n\nNo open work.');
-  assert.match(buildMessage([], Date.parse('2026-12-24T17:00:00Z')), /25 December/, 'the date is the one in +07');
+  ]];
+  assert.deepEqual(message, {
+    text: 'Open work, 25 December',
+    blocks: sections.map(lines => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text: lines.join('\n') } })),
+  });
+  assert.deepEqual(texts([repo(FE)]), [':spiral_calendar_pad: *Open work, 25 December*', 'No open work.']);
+  assert.match(buildMessage([], Date.parse('2026-12-24T17:00:00Z')).text, /25 December/, 'the date is the one in +07');
 });
 
 test('P0 and P1 have one line per type, P2 one line for all types', () => {
@@ -109,7 +115,7 @@ test('limits: 10 numbers, 5 for P2, then +N more', () => {
     assert.equal(numbers(over).length, limit);
     assert.match(over, new RegExp(`\\(${limit + 2}\\):.* \\+2 more$`));
   }
-  const text = buildMessage([repo(FE, { openPullRequests: many(13).map(i => i.number) })], NOW);
+  const [, text] = texts([repo(FE, { openPullRequests: many(13).map(i => i.number) })]);
   assert.match(text, /\*Open PRs \(13\):\*.* \+3 more$/);
 });
 
@@ -122,20 +128,42 @@ test('P0 to P2 hold only Todo and Backlog without parents; the status lines hold
 });
 
 test('external values are escaped and an unknown repository keeps its name', () => {
-  const text = buildMessage([repo('ChipIn-one/new-repo', { issues: [issue(1, { type: '<!channel> & *x*' })] })], NOW);
-  assert.match(text, /\n\*new-repo\*\n\*P0 &lt;!channel&gt; &amp; x \(1\):\* </);
+  const [, text] = texts([repo('ChipIn-one/new-repo', { issues: [issue(1, { type: '<!channel> & *x*' })] })]);
+  assert.match(text, /^\*new-repo\*\n\*P0 &lt;!channel&gt; &amp; x \(1\):\* </);
 });
 
-test('a busy board fits into one Slack message; a longer text is refused', () => {
-  // every line of every repository is full, for all three types
-  const issues = ['P0', 'P1', 'P2'].flatMap(priority => ['Bug', 'Feature', 'Task'].map(type => ({ priority, type })))
-    .concat({ status: 'In Progress' }, { status: 'Awaiting release' }).flatMap((more, at) => Array.from({ length: 12 }, (_, i) => issue(1000 + at * 12 + i, more)));
-  const openPullRequests = Array.from({ length: 12 }, (_, i) => 2000 + i);
-  const full = summaryRepositories(registry).map(repository => repo(repository, { issues, openPullRequests, merged: 99 }));
-  const busy = buildMessage(full, NOW);
-  assert.ok(busy.length < MAX_TEXT_LENGTH, String(busy.length));
-  assert.equal(MAX_TEXT_LENGTH, 40_000);
-  assert.throws(() => buildMessage([...full, ...full], NOW), { name: 'OwnError', message: /longer than Slack accepts/ });
+test('a long repository continues in the next section: no line lost, moved or cut', () => {
+  const types = Array.from({ length: 12 }, (_, i) => `Type ${String(i).padStart(2, '0')}`);
+  const issues = types.flatMap((type, at) => Array.from({ length: 10 }, (_, i) => issue(1000 + at * 10 + i, { type })));
+  const [, ...sections] = texts([repo(FE, { issues }), repo(KB, { merged: 1 })]);
+  assert.equal(sections.pop(), '*Knowledge base*\n*Merged 24h:* 1', 'the next repository starts its own section');
+  assert.ok(sections.length > 1);
+  for (const section of sections) assert.ok(section.length <= MAX_BLOCK_LENGTH, String(section.length));
+  const [title, ...lines] = sections.join('\n').split('\n');
+  assert.equal(title, '*Frontend*');
+  assert.deepEqual(labels(lines), types.map(type => `P0 ${type} (10)`));
+  assert.deepEqual(lines.flatMap(numbers), issues.map(({ number }) => number));
+  // a section is closed only when the next line does not fit
+  sections.slice(1).forEach((section, at) => assert.ok(sections[at].length + 1 + section.split('\n')[0].length > MAX_BLOCK_LENGTH));
+});
+
+test('a section and a line hold exactly 3,000 characters; a longer line is refused', () => {
+  assert.equal(MAX_BLOCK_LENGTH, 3_000);
+  const typed = length => [repo(FE, { issues: [issue(1, { type: 'x'.repeat(length) })] })];
+  const rest = texts(typed(1))[1].length - 1; // the section without the type name
+  assert.deepEqual(texts(typed(3_000 - rest)).slice(1).map(text => text.length), [3_000]);
+  const title = '*Frontend*'.length;
+  assert.deepEqual(texts(typed(3_000 - rest + 1)).slice(1).map(text => text.length), [title, 3_000 - title], 'one character more moves the line');
+  const longest = 3_000 - (rest - title - 1);
+  assert.deepEqual(texts(typed(longest)).slice(1).map(text => text.length), [title, 3_000]);
+  assert.throws(() => texts(typed(longest + 1)), { name: 'OwnError', message: 'a line of the message is longer than Slack accepts (3001 characters)' });
+});
+
+test('a message has at most 50 blocks', () => {
+  assert.equal(MAX_BLOCKS, 50);
+  const many = count => Array.from({ length: count }, (_, i) => repo(`ChipIn-one/r${i}`, { merged: 1 }));
+  assert.equal(texts(many(49)).length, 50);
+  assert.throws(() => texts(many(50)), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
 });
 
 test('repositories come from the registry, without the archived one', () => {
@@ -210,11 +238,14 @@ test('the log holds totals only, and a failure writes no message and shows no an
   const data = { [FE]: { OpenIssues: [page([node(4711)])], OpenPullRequests: [page([{ number: 4712 }])] } };
   const good = await runMain(data);
   assert.equal(good.code, 0);
-  assert.equal(good.log, 'Daily summary built: 6 repositories, 1 open Issues, 1 open pull requests\n');
+  assert.equal(good.log, 'Daily summary built: 6 repositories, 1 open Issues, 1 open pull requests, 0 open P0 to P2 Issues without a Project Status\n');
   assert.equal(good.written.length, 1);
-  const [file, text, options] = good.written[0];
+  const [file, content, options] = good.written[0];
   assert.deepEqual([file, options], ['/tmp/x', { mode: 0o600 }]);
-  assert.match(text, /\|#4711>/);
+  const message = JSON.parse(content);
+  assert.deepEqual(Object.keys(message), ['text', 'blocks']);
+  assert.equal(message.text, 'Open work, 25 December');
+  assert.match(message.blocks[1].text.text, /\|#4711>/);
 
   const failures = [new Error('GraphQL -> 502: secret title #4713'), [page([null, node(4713)])], [page([node(4713, { status: 'secret title' })])]];
   for (const answer of failures) {
@@ -224,6 +255,17 @@ test('the log holds totals only, and a failure writes no message and shows no an
     assert.match(bad.log, /^DAILY SUMMARY BLOCKED: .+\n$/);
     assert.doesNotMatch(bad.log, /47\d\d|secret title|chipin-backend/);
   }
+});
+
+test('the log counts the open P0 to P2 Issues without a Project Status, and the message does not show them', async () => {
+  const without = (number, more) => node(number, { status: null, ...more });
+  const { code, log, written } = await runMain({
+    [FE]: { OpenIssues: [page([node(1), without(4711), without(4712, { priority: 'P1' }), without(4713, { priority: 'P3' }), without(4714, { priority: null })])] },
+    [BE]: { OpenIssues: [page([without(4715, { priority: 'P2', project: null })])] },
+  });
+  assert.equal(code, 0);
+  assert.equal(log, 'Daily summary built: 6 repositories, 6 open Issues, 0 open pull requests, 3 open P0 to P2 Issues without a Project Status\n');
+  assert.doesNotMatch(written[0][1], /47\d\d/);
 });
 
 const workflow = readFileSync(new URL('../.github/workflows/daily-summary.yml', import.meta.url), 'utf8');
@@ -244,7 +286,7 @@ test('workflow: the message leaves the build step only as a file, and each secre
   // the runner prints `with:` and `env:` values; outputs, summary and artifacts are public
   const code = workflow.replace(/^ *#.*$/gm, '');
   assert.doesNotMatch(code, /slack-notify-action|GITHUB_STEP_SUMMARY|upload-artifact|steps\.|outputs|set -x|continue-on-error/);
-  assert.doesNotMatch(code, /SLACK_TEXT: /);
+  assert.doesNotMatch(code, /SLACK_(?:TEXT|BLOCKS): /);
   const limit = Number(/^ {4}timeout-minutes: (\d+)/m.exec(workflow)[1]);
   const steps = [...workflow.matchAll(/^ {8}timeout-minutes: (\d+)/gm)].map(([, minutes]) => Number(minutes));
   assert.equal(steps.length, 2);
@@ -254,7 +296,9 @@ test('workflow: the message leaves the build step only as a file, and each secre
 test('workflow: a missing webhook is a warning, a failed post is a failed run, and the message is never printed', () => {
   const temp = mkdtempSync(join(tmpdir(), 'chipin-439-'));
   try {
-    writeFileSync(join(temp, 'daily-summary.txt'), 'private #4711\n<https://x|#1> `id` $HOME');
+    const file = join(temp, 'daily-summary.json');
+    const message = { text: 'Open "work" \'4711\'', blocks: [{ type: 'section', text: { type: 'mrkdwn', text: 'private "#4711" it\'s\n<https://x|#1> `id` $HOME \\n' } }] };
+    writeFileSync(file, JSON.stringify(message));
     // the real CLI with a stub for fetch: it stores the request and answers with $STATUS
     writeFileSync(join(temp, 'fetch.mjs'), `import { writeFileSync } from 'node:fs';
 globalThis.fetch = async (url, { body }) => { writeFileSync(process.env.SENT, body); return { status: Number(process.env.STATUS), text: async () => 'answer' }; };`);
@@ -271,13 +315,21 @@ globalThis.fetch = async (url, { body }) => { writeFileSync(process.env.SENT, bo
     assert.match(missing.stdout, /^::warning title=Daily summary not posted::.*SLACK_WEBHOOK_TODAY/m);
     const good = run(hook);
     assert.equal(good.status, 0, good.stderr);
-    assert.deepEqual(JSON.parse(readFileSync(join(temp, 'sent-200'), 'utf8')), { text: 'private #4711\n<https://x|#1> `id` $HOME' });
+    assert.deepEqual(JSON.parse(readFileSync(join(temp, 'sent-200'), 'utf8')), message);
     assert.doesNotMatch(good.stdout, /::(?:warning|error)/);
     const bad = run(hook, 500);
     assert.equal(bad.status, 1);
     assert.match(bad.stdout, /^::error title=/m);
     assert.equal(run('https://example.com/x').status, 1);
-    rmSync(join(temp, 'daily-summary.txt'));
-    assert.notEqual(run(hook).status, 0, 'no message file');
+    // run() checks that the content is not printed
+    rmSync(join(temp, 'sent-200'));
+    for (const content of ['private #4711', '{"text":"private #4711","blocks":[{', '"private #4711"', '{"text":"private #4711"}', '{"text":"private #4711","blocks":[]}', '{"blocks":["private #4711"]}', '', null]) {
+      if (content === null) rmSync(file);
+      else writeFileSync(file, content);
+      const unreadable = run(hook);
+      assert.equal(unreadable.status, 1, String(content));
+      assert.match(unreadable.stdout, /^::error title=Daily summary not posted::The message file cannot be read\.$/m);
+      assert.equal(existsSync(join(temp, 'sent-200')), false);
+    }
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });

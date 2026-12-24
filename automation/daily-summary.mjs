@@ -2,8 +2,9 @@
 //
 //   GITHUB_TOKEN=... node automation/daily-summary.mjs --output <file>
 //
-// Reads GitHub only and writes the message to a file; .github/workflows/daily-summary.yml posts it. The script keeps no
-// state between runs. It is all or nothing: a failed or incomplete read ends with exit code 1 and no file.
+// Reads GitHub only and writes the message (JSON with `text` and `blocks`) to a file; .github/workflows/daily-summary.yml
+// posts it. The script keeps no state between runs. It is all or nothing: a failed or incomplete read ends with exit
+// code 1 and no file.
 // The run is public and most repositories are private, so the log holds totals only, never the message, an Issue number
 // or an API answer.
 import { writeFile } from 'node:fs/promises';
@@ -30,8 +31,10 @@ const WAITING = ['Todo', 'Backlog'];
 const MAX_PER_LINE = 10;
 const MAX_P2 = 5;
 const DAY_MS = 86_400_000;
-/** Slack cuts a longer `text`. A cut message would look complete, so the build fails instead and #ci reports the run. */
-export const MAX_TEXT_LENGTH = 40_000;
+const SUMMARY_PRIORITIES = ['P0', 'P1', 'P2'];
+/** Slack refuses a longer section text and a message with more blocks, so the build fails first with a clear reason. */
+export const MAX_BLOCK_LENGTH = 3_000;
+export const MAX_BLOCKS = 50;
 
 const heading = repository => HEADINGS[repository] ?? repository.split('/')[1];
 
@@ -147,7 +150,8 @@ function line(label, numbers, repository, { limit = MAX_PER_LINE, path = 'issues
   return [`*${escapeMrkdwn(label)} (${numbers.length}):* ${shown.join(' ')}`];
 }
 
-function repositoryBlock({ repository, issues, openPullRequests, merged }) {
+/** The lines of one repository with its heading, or nothing. */
+function repositoryLines({ repository, issues, openPullRequests, merged }) {
   const issueLine = (label, rows, options) => line(label, [...rows].sort(byUrgency).map(({ number }) => number), repository, options);
   const waiting = priority => issues.filter(issue => issue.priority === priority && WAITING.includes(issue.status) && !issue.epic);
   const typeLines = priority => {
@@ -164,16 +168,31 @@ function repositoryBlock({ repository, issues, openPullRequests, merged }) {
     ...issueLine('Awaiting release', withStatus('Awaiting release')),
     ...(merged > 0 ? [`*Merged 24h:* ${merged}`] : []),
   ];
-  return lines.length ? [[`*${escapeMrkdwn(heading(repository))}*`, ...lines].join('\n')] : [];
+  return lines.length ? [`*${escapeMrkdwn(heading(repository))}*`, ...lines] : [];
 }
 
-/** The Slack mrkdwn text for the result of readSummary. */
+/** Joins lines to section texts within the limit; a line is never split. */
+function sectionTexts(lines) {
+  const texts = [];
+  for (const next of lines) {
+    if (next.length > MAX_BLOCK_LENGTH) throw new OwnError(`a line of the message is longer than Slack accepts (${next.length} characters)`);
+    const joined = texts.length ? `${texts.at(-1)}\n${next}` : next;
+    if (texts.length && joined.length <= MAX_BLOCK_LENGTH) texts[texts.length - 1] = joined;
+    else texts.push(next);
+  }
+  return texts;
+}
+
+/** The Slack message for the result of readSummary: `blocks` is the message, `text` the short text of a notification. */
 export function buildMessage(summary, now = Date.now()) {
   const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', timeZone: 'Asia/Ho_Chi_Minh' }).format(now); // +07
-  const blocks = summary.flatMap(repositoryBlock);
-  const text = [`:spiral_calendar_pad: *Open work, ${date}*`, ...(blocks.length ? blocks : ['No open work.'])].join('\n\n');
-  if (text.length >= MAX_TEXT_LENGTH) throw new OwnError(`the message is longer than Slack accepts (${text.length} characters)`);
-  return text;
+  const title = `Open work, ${date}`;
+  const sections = summary.flatMap(entry => sectionTexts(repositoryLines(entry)));
+  const blocks = [`:spiral_calendar_pad: *${title}*`, ...(sections.length ? sections : ['No open work.'])]
+    // expand: Slack shows the whole section and does not fold it behind "see more"
+    .map(text => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text } }));
+  if (blocks.length > MAX_BLOCKS) throw new OwnError(`the message has more blocks than Slack accepts (${blocks.length})`);
+  return { text: title, blocks };
 }
 
 /** Returns the exit code. */
@@ -182,9 +201,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, { cl
     if (argv.length !== 2 || argv[0] !== '--output' || !argv[1]) throw new OwnError('usage: daily-summary.mjs --output <file>');
     if (!client && !env.GITHUB_TOKEN) throw new OwnError('GITHUB_TOKEN is not set');
     const summary = await readSummary({ client: client ?? new GitHubClient(env.GITHUB_TOKEN), now });
-    await write(argv[1], buildMessage(summary, now), { mode: 0o600 });
+    await write(argv[1], JSON.stringify(buildMessage(summary, now)), { mode: 0o600 });
     const total = key => summary.reduce((sum, entry) => sum + entry[key].length, 0);
-    stdout.write(`Daily summary built: ${summary.length} repositories, ${total('issues')} open Issues, ${total('openPullRequests')} open pull requests\n`);
+    // the message leaves these out, so the log is the only place that shows them
+    const noStatus = summary.flatMap(entry => entry.issues).filter(({ priority, status }) => SUMMARY_PRIORITIES.includes(priority) && !status).length;
+    stdout.write(`Daily summary built: ${summary.length} repositories, ${total('issues')} open Issues, ${total('openPullRequests')} open pull requests, ${noStatus} open P0 to P2 Issues without a Project Status\n`);
     return 0;
   } catch (error) {
     stderr.write(`DAILY SUMMARY BLOCKED: ${visibleErrorText(error, SHARED, { env })}\n`);
