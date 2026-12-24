@@ -78,7 +78,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   // .github#216: canonical master, deployment-receipt with production evidence, deploy tags;
   // .github#217: engine on, run only by the org sweep (no FE completion caller, owner decision 2026-10-22)
   assert.deepEqual(getRepositoryProfile(FE), {
-    repository: FE, kind: 'code', visibility: 'public', owner: 'syllik',
+    repository: FE, kind: 'code', visibility: 'private', owner: 'syllik',
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'production', completion: 'deployment-receipt', completionRunner: 'org-sweep',
     // .github#337: per-environment evidence, the Workers app receipt of release-after-promote.yml (chipin-frontend#1215

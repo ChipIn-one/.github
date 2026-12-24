@@ -27,7 +27,7 @@ project:
 repositories:
   - repository: ChipIn-one/chipin-frontend
     kind: code                 # code | docs | meta
-    visibility: public
+    visibility: private
     owner: syllik              # required native assignee; null is allowed for docs (chosen at intake)
     branches: { default: master, integration: master }   # canonical master, no promotion branch (chipin-frontend#497)
     deploymentProfile: production      # none | staging | production
@@ -39,7 +39,7 @@ repositories:
     productionEvidence:
       - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)
-    protection: ruleset                # ruleset | protection | unavailable (Free + private)
+    protection: ruleset                # ruleset | protection | unavailable
     # all checks of the master ruleset; only the conformance audit reads this list. design-approval and admission
     # give a verdict on PR heads only (no result or skipped on master), so nothing may wait for them on a master commit
     # (.github#390, .github#248)
