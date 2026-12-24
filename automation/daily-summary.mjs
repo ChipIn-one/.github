@@ -1,4 +1,4 @@
-// Daily summary of the open work of every active repository for Slack #day-summary (.github#439, look: #445).
+// Daily summary of the open work of every active repository for Slack #day-summary (.github#439, look: #445, #448).
 //
 //   GITHUB_TOKEN=... node automation/daily-summary.mjs --output <file>
 //
@@ -34,8 +34,9 @@ const MAX_TITLE = 70;
 const DAY_MS = 86_400_000;
 const STUCK_MS = 7 * DAY_MS;
 const SUMMARY_PRIORITIES = ['P0', 'P1', 'P2'];
-/** Slack refuses a longer section text and a message with more blocks, so the build fails first with a clear reason. */
+/** Slack refuses a longer section or header text and a message with more blocks, so the build fails first with a clear reason. */
 export const MAX_BLOCK_LENGTH = 3_000;
+export const MAX_HEADER_LENGTH = 150;
 export const MAX_BLOCKS = 50;
 
 const shortName = repository => repository.split('/')[1];
@@ -175,7 +176,7 @@ const NOT_STARTED = `status:${WAITING.join(',')} no:sub-issues-progress`;
 /** GitHub dates have whole seconds, so `>=` and `<` give the same result for the next whole second. */
 const timestamp = time => new Date(Math.ceil(time / 1_000) * 1_000).toISOString().replace('.000Z', 'Z');
 
-/** The lines of one repository with its heading, or nothing. */
+/** The lines of one repository, or nothing. */
 function repositoryLines({ repository, issues, openPullRequests, merged }, now) {
   const reference = (number, path = 'issues') => link(`https://github.com/${repository}/${path}/${number}`, `#${number}`);
   const count = (emoji, rows, text, url) => (rows > 0 ? [`${emoji} ${link(url, `${rows} ${text}`)}`] : []);
@@ -204,38 +205,50 @@ function repositoryLines({ repository, issues, openPullRequests, merged }, now) 
     ...count(':amaze-gachi:', merged, 'merged', searchUrl(repository, `is:pr is:merged merged:>=${timestamp(now - DAY_MS)}`)),
     ...filtered(':vsem-pohui:', minor, minor.length === 1 ? 'minor bug' : 'minor bugs', `type:Bug severity:Minor ${NOT_STARTED}`),
   ];
-  const lines = [
+  return [
     ...priority('P0').map(issue => titled(':alert:', issue)),
     ...p1.slice(0, MAX_P1).map(issue => titled(P1_EMOJI[issue.type] ?? '🔧', issue)),
     ...filtered('➕', p1.slice(MAX_P1), 'more P1', `priority:P1 ${NOT_STARTED}`),
     ...[pullRequests, counts].filter(parts => parts.length).map(parts => parts.join(' · ')),
   ];
-  const emoji = HEADINGS[repository]?.[1];
-  return lines.length ? [`${emoji ? `${emoji} ` : ''}*${escapeMrkdwn(heading(repository))}*`, ...lines] : [];
 }
 
-/**
- * Joins groups of lines to section texts within the limit, with an empty line between groups. A group that does not fit
- * moves to the next section; only one that is longer than a section continues in another. A line is never split.
- */
-function sectionTexts(groups) {
+// Slack trims ordinary whitespace at the end of a section; a line with a zero-width space stays and adds room above the divider
+const BLANK_LINE = '\n\u200B';
+
+/** Joins the lines of one repository to section texts within the limit. A line is never split. */
+function sectionTexts(lines) {
   const texts = [];
-  const append = (text, separator) => {
-    const joined = texts.length ? `${texts.at(-1)}${separator}${text}` : text;
+  for (const line of lines) {
+    if (line.length > MAX_BLOCK_LENGTH) throw new OwnError(`a line of the message is longer than Slack accepts (${line.length} characters)`);
+    const joined = texts.length ? `${texts.at(-1)}\n${line}` : line;
     if (texts.length && joined.length <= MAX_BLOCK_LENGTH) texts[texts.length - 1] = joined;
-    else texts.push(text);
-  };
-  for (const lines of groups) {
-    const long = lines.find(line => line.length > MAX_BLOCK_LENGTH);
-    if (long) throw new OwnError(`a line of the message is longer than Slack accepts (${long.length} characters)`);
-    const whole = lines.join('\n');
-    if (whole.length <= MAX_BLOCK_LENGTH) append(whole, '\n\n');
-    else {
-      texts.push(lines[0]);
-      for (const next of lines.slice(1)) append(next, '\n');
-    }
+    else texts.push(line);
   }
   return texts;
+}
+
+function headerBlock(text) {
+  if (text.length > MAX_HEADER_LENGTH) throw new OwnError(`a header of the message is longer than Slack accepts (${text.length} characters)`);
+  return { type: 'header', text: { type: 'plain_text', text, emoji: true } };
+}
+// expand: Slack shows the whole section and does not fold it behind "see more"
+const sectionBlock = text => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text } });
+
+/** A divider, the name and the lines of one repository. A blank line that does not fit is dropped: it must not be a section of its own. */
+function repositoryBlocks({ repository, lines }, last) {
+  const texts = sectionTexts(lines);
+  if (!last && texts.at(-1).length + BLANK_LINE.length <= MAX_BLOCK_LENGTH) texts[texts.length - 1] += BLANK_LINE;
+  const emoji = HEADINGS[repository]?.[1];
+  return [{ type: 'divider' }, headerBlock(`${emoji ? `${emoji} ` : ''}${heading(repository)}`), ...texts.map(sectionBlock)];
+}
+
+/** When the read started. Slack shows it in the time zone of the reader; the text after `|` is the fallback. */
+function snapshotTime(now) {
+  const format = options => new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'Asia/Ho_Chi_Minh' }).format(now); // +07
+  const date = format({ day: 'numeric', month: 'long', year: 'numeric' });
+  const time = format({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return `<!date^${Math.floor(now / 1_000)}^As of {date} at {time}|As of ${date}, ${time} (+07)>`;
 }
 
 /** The Slack message for the result of readSummary: `blocks` is the message, `text` the short text of a notification. */
@@ -244,10 +257,12 @@ export function buildMessage(summary, now = Date.now()) {
   const title = `Open work, ${date}`;
   const order = Object.keys(HEADINGS);
   const sorted = summary.toSorted((a, b) => rank(order, a.repository) - rank(order, b.repository) || (shortName(a.repository) < shortName(b.repository) ? -1 : 1));
-  const groups = sorted.map(entry => repositoryLines(entry, now)).filter(lines => lines.length);
-  const blocks = sectionTexts([[`🗓️ *${title}*`], ...(groups.length ? groups : [['No open work.']])])
-    // expand: Slack shows the whole section and does not fold it behind "see more"
-    .map(text => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text } }));
+  const shown = sorted.map(entry => ({ repository: entry.repository, lines: repositoryLines(entry, now) })).filter(({ lines }) => lines.length);
+  const blocks = [
+    headerBlock(`🗓️ ${title}`),
+    sectionBlock(snapshotTime(now)),
+    ...(shown.length ? shown.flatMap((entry, at) => repositoryBlocks(entry, at === shown.length - 1)) : [sectionBlock('No open work.')]),
+  ];
   if (blocks.length > MAX_BLOCKS) throw new OwnError(`the message has more blocks than Slack accepts (${blocks.length})`);
   return { text: title, blocks };
 }

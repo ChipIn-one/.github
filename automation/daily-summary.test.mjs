@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { MAX_BLOCKS, MAX_BLOCK_LENGTH, buildMessage, main, readSummary, summaryRepositories } from './daily-summary.mjs';
+import { MAX_BLOCKS, MAX_BLOCK_LENGTH, MAX_HEADER_LENGTH, buildMessage, main, readSummary, summaryRepositories } from './daily-summary.mjs';
 import { loadRegistry } from './registry.mjs';
 
 const NOW = Date.parse('2026-12-25T03:07:00Z');
@@ -21,10 +21,17 @@ const issue = (number, more = {}) => ({ number, title: `Title ${number}`, create
 const pr = (number, days) => ({ number, createdAt: NOW - days * DAY });
 const repo = (repository, more = {}) => ({ repository, issues: [], openPullRequests: [], merged: 0, ...more });
 const numbers = line => [...line.matchAll(/\|#(\d+)>/g)].map(([, number]) => Number(number));
-/** The text of every block of the message. */
-const texts = summary => buildMessage(summary, NOW).blocks.map(({ text }) => text.text);
-/** The lines of one repository below its heading. */
-const linesOf = issues => texts([repo(FE, { issues })]).join('\n').split('\n').slice(3);
+/** The repositories of the message: the header text and the section texts of each. */
+const parts = summary => {
+  const found = [];
+  for (const { type, text } of buildMessage(summary, NOW).blocks.slice(2)) { // after the title and the time
+    if (type === 'header') found.push({ name: text.text, sections: [] });
+    if (type === 'section') found.at(-1).sections.push(text.text);
+  }
+  return found;
+};
+/** The lines of one repository below its header. */
+const linesOf = issues => parts([repo(FE, { issues })])[0].sections.join('\n').split('\n');
 /** What the reader sees: a link is its text. */
 const plain = text => text.replace(/<[^|>]*\|([^>]*)>/g, '$1');
 
@@ -57,7 +64,12 @@ function fakeClient(data) {
 }
 const read = data => readSummary({ client: fakeClient(data), registry, now: NOW });
 
-const HEADING = '🗓️ *Open work, 25 December*';
+const BLANK = '\n\u200B'; // the blank line that ends every repository but the last
+const DIVIDER = { type: 'divider' };
+const header = text => ({ type: 'header', text: { type: 'plain_text', text, emoji: true } });
+const section = (...lines) => ({ type: 'section', expand: true, text: { type: 'mrkdwn', text: lines.join('\n') } });
+const TITLE = header('🗓️ Open work, 25 December');
+const AS_OF = section('<!date^1798168020^As of {date} at {time}|As of 25 December 2026, 10:07 (+07)>');
 const PROJECT = 'https://github.com/orgs/ChipIn-one/projects/5/views/1?filterQuery=';
 const project = (repository, filter, text) => `<${PROJECT}${encodeURIComponent(`repo:${repository} is:issue is:open ${filter}`)}|${text}>`;
 const pulls = (repository, query, text) => `<https://github.com/${repository}/pulls?q=${encodeURIComponent(query)}|${text}>`;
@@ -80,10 +92,7 @@ test('the exact message: titled lines, the other P1, pull requests and counts, e
   const url = `https://github.com/${BE}`;
   const old = 'is:pr is:open created:<2026-12-18T03:07:00Z';
   const merged = 'is:pr is:merged merged:>=2026-12-24T03:07:00Z';
-  assert.deepEqual(message, { text: 'Open work, 25 December', blocks: [{ type: 'section', expand: true, text: { type: 'mrkdwn', text: [
-    HEADING,
-    '',
-    '⚙️ *Backend*',
+  assert.deepEqual(message, { text: 'Open work, 25 December', blocks: [TITLE, AS_OF, DIVIDER, header('⚙️ Backend'), section(
     `:alert: <${url}/issues/301|#301> Title 301`,
     `:gachi-bass: <${url}/issues/356|#356> Title 356`,
     `:gachi-bass: <${url}/issues/357|#357> Title 357`,
@@ -97,19 +106,23 @@ test('the exact message: titled lines, the other P1, pull requests and counts, e
       `:amaze-gachi: ${pulls(BE, merged, '28 merged')}`,
       `:vsem-pohui: ${project(BE, `type:Bug severity:Minor ${WAITING}`, '2 minor bugs')}`,
     ].join(' · '),
-    '',
-    '📚 *Knowledge base*',
-    `:amaze-gachi: ${pulls(KB, merged, '1 merged')}`,
-  ].join('\n') } }] });
-  assert.deepEqual(texts([repo(FE)]), [`${HEADING}\n\nNo open work.`]);
+    '\u200B',
+  ), DIVIDER, header('📚 Knowledge base'), section(`:amaze-gachi: ${pulls(KB, merged, '1 merged')}`)] });
+  assert.deepEqual(buildMessage([repo(FE)], NOW).blocks, [TITLE, AS_OF, section('No open work.')]);
   assert.match(buildMessage([], Date.parse('2026-12-24T17:00:00Z')).text, /25 December/, 'the date is the one in +07');
 });
 
+test('the time under the title: whole seconds, and a fallback in +07 with a 24-hour clock', () => {
+  const asOf = time => buildMessage([], Date.parse(time)).blocks[1].text.text;
+  assert.equal(asOf('2026-12-24T16:59:59.999Z'), '<!date^1798131599^As of {date} at {time}|As of 24 December 2026, 23:59 (+07)>');
+  assert.equal(asOf('2026-12-24T17:00:00Z'), '<!date^1798131600^As of {date} at {time}|As of 25 December 2026, 00:00 (+07)>');
+  assert.equal(asOf('2026-12-31T18:05:00Z'), '<!date^1798740300^As of {date} at {time}|As of 1 January 2027, 01:05 (+07)>');
+});
+
 test('repositories: the order and emoji of the message, then any other by its short name', () => {
-  const order = ['ChipIn-one/z-new', 'ChipIn-one/a&new', ...summaryRepositories(registry)];
-  const [text] = texts(order.map(repository => repo(repository, { merged: 1 })));
-  assert.deepEqual(plain(text).split('\n\n').slice(1).map(part => part.split('\n')[0]),
-    ['🎨 *Frontend*', '⚙️ *Backend*', '🍏 *iOS*', '🤖 *Android*', '📚 *Knowledge base*', '🛠️ *.github*', '*a&amp;new*', '*z-new*']);
+  const order = ['ChipIn-one/z-new', 'ChipIn-one/a-new', ...summaryRepositories(registry)];
+  assert.deepEqual(parts(order.map(repository => repo(repository, { merged: 1 }))).map(({ name }) => name),
+    ['🎨 Frontend', '⚙️ Backend', '🍏 iOS', '🤖 Android', '📚 Knowledge base', '🛠️ .github', 'a-new', 'z-new']);
 });
 
 test('order: Bug by severity, Feature, Task, any other type; the older first', () => {
@@ -143,7 +156,7 @@ test('titles, P2 and minor bugs hold only Todo and Backlog without parents; the 
 });
 
 test('pull requests: singular, older than exactly 7 days, oldest first, five numbers then a linked rest', () => {
-  const line = openPullRequests => texts([repo(FE, { openPullRequests })])[0].split('\n')[3];
+  const line = openPullRequests => parts([repo(FE, { openPullRequests })])[0].sections[0];
   assert.equal(plain(line([pr(1, 7)])), ':dumaju: 1 PR', 'exactly 7 days is not older');
   assert.equal(plain(line([{ number: 1, createdAt: NOW - 7 * DAY - 1 }])), ':dumaju: 1 PR · :rage-face: 1 stuck over a week: #1');
   const many = count => Array.from({ length: count }, (_, i) => pr(i + 1, 10 + i));
@@ -156,7 +169,7 @@ test('pull requests: singular, older than exactly 7 days, oldest first, five num
 test('links: queries are encoded, whole seconds, and the Project is the one of the registry', () => {
   assert.ok(PROJECT.includes(`/ChipIn-one/projects/${registry.project.number}/`));
   const issues = [issue(1), issue(2, { priority: 'P2' }), ...[3, 4, 5, 6].map(n => issue(n, { priority: 'P1' })), issue(7, { status: 'In Progress' }), issue(8, { status: 'Awaiting release' }), issue(9, { type: 'Bug', severity: 'Minor' })];
-  const text = buildMessage([repo(FE, { issues, merged: 2, openPullRequests: [pr(1, 9)] })], NOW + 1).blocks[0].text.text;
+  const text = buildMessage([repo(FE, { issues, merged: 2, openPullRequests: [pr(1, 9)] })], NOW + 1).blocks.toSpliced(1, 1).map(block => block.text?.text).join('\n');
   const links = [...text.matchAll(/<([^>]*)>/g)].map(([, link]) => link.split('|'));
   assert.equal(links.length, 14);
   for (const link of links) {
@@ -203,53 +216,67 @@ test('a title is one short line without markup, mentions, emoji codes or links',
   assert.equal(titleOf('&'.repeat(80)), `${'&amp;'.repeat(69)}…`);
 });
 
-/** A repository whose heading and lines have exactly `length` characters. */
+/** A repository whose lines have exactly `length` characters, line breaks included. */
 const LINE = ':alert: <https://github.com/ChipIn-one/r00/issues/1000|#1000> '.length + 1; // with its line break
 function sized(name, length) {
-  const rest = length - `*${name}*`.length;
+  const rest = length + 1; // the last line has no line break
   const count = Math.ceil(rest / (LINE + 70));
   const titles = rest - count * LINE;
   return repo(`ChipIn-one/${name}`, { issues: Array.from({ length: count }, (_, i) => issue(1000 + i, { title: 'x'.repeat(Math.floor((titles + i) / count)) })) });
 }
-const headings = text => [...text.matchAll(/^\*(r\d\d)\*$/gm)].map(([, name]) => name);
+const lengths = summary => parts(summary).map(({ sections }) => sections.map(text => text.length));
 
-test('sections break between repositories and only where the limit needs it', () => {
-  const sections = texts(['r01', 'r02', 'r03', 'r04', 'r05'].map(name => sized(name, 1_400)));
-  assert.deepEqual(sections.map(headings), [['r01', 'r02'], ['r03', 'r04'], ['r05']]);
-  assert.deepEqual(sections.map(text => text.length), [HEADING.length + 2 + 1_400 + 2 + 1_400, 2_802, 1_400]);
+test('two repositories never share a section, and a blank line ends every one but the last', () => {
+  const found = parts([sized('r01', 100), sized('r02', 200), sized('r03', 300)]);
+  assert.deepEqual(found.map(({ name }) => name), ['r01', 'r02', 'r03']);
+  assert.deepEqual(found.map(({ sections }) => sections.map(text => text.length)), [[100 + BLANK.length], [200 + BLANK.length], [300]]);
+  assert.deepEqual(found.map(({ sections }) => sections.at(-1).endsWith(BLANK)), [true, true, false]);
 });
 
 test('a section holds exactly 3,000 characters; a longer repository continues in the next one, and no line is lost, moved or cut', () => {
   assert.equal(MAX_BLOCK_LENGTH, 3_000);
-  const room = 3_000 - HEADING.length - 2;
-  const lengths = summary => texts(summary).map(text => text.length);
-  assert.deepEqual(lengths([sized('r01', room)]), [3_000]);
-  assert.deepEqual(lengths([sized('r01', room + 1)]), [HEADING.length, room + 1]);
-  assert.deepEqual(lengths([sized('r01', 3_000)]), [HEADING.length, 3_000]);
-  const [title, ...sections] = texts([sized('r01', 3_001)]);
-  assert.equal(title, HEADING);
-  assert.equal(sections.length, 2);
+  assert.deepEqual(lengths([sized('r01', 3_000)]), [[3_000]]);
+  assert.equal(lengths([sized('r01', 3_001)])[0].length, 2);
 
   const big = sized('r01', 8_000);
-  const [, ...parts] = texts([big, sized('r02', 300)]);
-  for (const part of parts) assert.ok(part.length <= MAX_BLOCK_LENGTH, String(part.length));
-  parts.slice(1).forEach((part, at) => assert.ok(parts[at].length + 1 + part.split('\n')[0].length > MAX_BLOCK_LENGTH));
-  assert.deepEqual(parts.join('\n').split('\n\n')[0].split('\n').slice(1).flatMap(numbers), big.issues.map(({ number }) => number));
-  assert.deepEqual(headings(parts.at(-1)), ['r02'], 'the next repository follows after an empty line');
+  const [{ sections }, next] = parts([big, sized('r02', 300)]);
+  for (const text of sections) assert.ok(text.length <= MAX_BLOCK_LENGTH, String(text.length));
+  sections.slice(1).forEach((text, at) => assert.ok(sections[at].length + 1 + text.split('\n')[0].length > MAX_BLOCK_LENGTH));
+  assert.equal(sections.join('\n'), `${big.issues.map(({ number, title }) => `:alert: <https://github.com/ChipIn-one/r01/issues/${number}|#${number}> ${title}`).join('\n')}${BLANK}`);
+  assert.deepEqual([next.name, next.sections.length], ['r02', 1]);
+});
+
+test('the blank line counts in the limit and is dropped when it does not fit', () => {
+  const last = sized('r02', 100);
+  assert.deepEqual(lengths([sized('r01', 2_998), last]), [[3_000], [100]]);
+  for (const length of [2_999, 3_000]) {
+    const [{ sections }] = parts([sized('r01', length), last]);
+    assert.deepEqual(sections.map(text => text.length), [length]);
+    assert.doesNotMatch(sections[0], /\u200B/);
+  }
 });
 
 test('a line holds at most 3,000 characters', () => {
-  const named = length => [repo(`ChipIn-one/${'x'.repeat(length)}`, { issues: [issue(1000, { title: 'x' })] })];
-  const longest = 3_000 - LINE + 'r00'.length;
-  assert.deepEqual(texts(named(longest)).map(text => text.length), [HEADING.length, longest + 2, 3_000]);
-  assert.throws(() => texts(named(longest + 1)), { name: 'OwnError', message: 'a line of the message is longer than Slack accepts (3001 characters)' });
+  // a long owner makes a long link and leaves the header short
+  const owned = length => [repo(`${'x'.repeat(length)}/r00`, { issues: [issue(1000, { title: 'x' })] })];
+  const longest = 3_000 - LINE + 'ChipIn-one'.length;
+  assert.deepEqual(lengths(owned(longest)), [[3_000]]);
+  assert.throws(() => lengths(owned(longest + 1)), { name: 'OwnError', message: 'a line of the message is longer than Slack accepts (3001 characters)' });
+});
+
+test('a header holds at most 150 characters', () => {
+  assert.equal(MAX_HEADER_LENGTH, 150);
+  const named = length => [repo(`ChipIn-one/${'x'.repeat(length)}`, { merged: 1 })];
+  assert.equal(parts(named(150))[0].name.length, 150);
+  assert.throws(() => parts(named(151)), { name: 'OwnError', message: 'a header of the message is longer than Slack accepts (151 characters)' });
 });
 
 test('a message has at most 50 blocks', () => {
   assert.equal(MAX_BLOCKS, 50);
-  const many = count => Array.from({ length: count }, (_, i) => sized(`r${String(i).padStart(2, '0')}`, 2_990));
-  assert.equal(texts(many(49)).length, 50);
-  assert.throws(() => texts(many(50)), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
+  // the title and the time, then a divider, a header and one section per repository, and one more for each of the `long` ones
+  const many = long => Array.from({ length: 16 }, (_, i) => sized(`r${String(i).padStart(2, '0')}`, i < long ? 3_001 : 100));
+  assert.equal(buildMessage(many(0), NOW).blocks.length, 50);
+  assert.throws(() => buildMessage(many(1), NOW), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
 });
 
 test('repositories come from the registry, without one that has admission off', () => {
@@ -336,7 +363,7 @@ test('the log holds totals only, and a failure writes no message and shows no an
   const message = JSON.parse(content);
   assert.deepEqual(Object.keys(message), ['text', 'blocks']);
   assert.equal(message.text, 'Open work, 25 December');
-  assert.match(message.blocks[0].text.text, /\|#4711> Title 4711$/m);
+  assert.match(message.blocks.at(-1).text.text, /\|#4711> Title 4711$/m);
 
   const secret = more => [page([{ ...node(4713, { title: 'secret title' }), ...more }])];
   const failures = [
