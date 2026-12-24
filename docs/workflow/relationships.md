@@ -50,6 +50,7 @@ Flags are repeatable: `--blocked-by`, `--blocks`, `--relates-to`, `--parent`. `i
 `automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (`schedule` hourly and `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
 
 - reads open Issues of registry repositories whose `relationships` capability is not `off`, parses the declarations and compares them with the native state;
+- acts only on Issues whose author is a known account (a registry `owner` or `github-actions[bot]`): any other open Issue is skipped and counted in `summary.skipped`, and no new edge is written to it from another Issue;
 - **only adds** missing edges. Native edges without a declaration are kept and appended to `## Dependencies` as lines (read-back → text, never the other way). The body is re-read right before the edit and left alone (`STALE_TEXT`, retried next run) if a human changed it meanwhile. After edges were added, the other endpoints are mirrored in the same run (`mirror` in the receipt) so an immediate rerun writes nothing;
 - never removes or reverses an edge. A cycle, self-reference, unreachable target or ambiguous declaration ends in `BLOCKED` with a receipt artifact and exactly one upserted comment on the Issue;
 - is idempotent: a rerun without changes performs 0 writes.
@@ -57,14 +58,14 @@ Flags are repeatable: `--blocked-by`, `--blocks`, `--relates-to`, `--parent`. `i
 Mirror lines written after an Issue's PR merged do not block its completion: the completion scope rule compares only `## Problem`, `## Outcome` and `## Acceptance`, so no edit of `## Dependencies` is a scope change ([#350](https://github.com/ChipIn-one/.github/issues/350), [completion.md](completion.md#scope-contract)). Only for a body whose contract headings are missing, repeated or out of order the older rule applies: a revision that differs only in well-formed declaration lines of `## Dependencies` is ignored ([#223](https://github.com/ChipIn-one/.github/issues/223)), while a mirror that has to create the `## Dependencies` section, or a human edit that also changes other text, counts as a scope change. Like the parser, the completion rule takes a `## Dependencies` heading inside a code fence as the section heading (the section locator does not track fences before the heading); only lines inside fences *within* the section are skipped.
 
 Validations per Issue (any failure → status `BLOCKED`, **no** edge of that Issue is written): malformed, duplicate or multi-target declaration, several `Parent:` lines, several `## Dependencies` sections,
-self-reference, target outside the registry (or `relationships: off`), target missing or not visible, closed target for `blocked by`/`blocks`, dependency cycle (including a reversal of an existing edge and
+self-reference, target outside the registry (or `relationships: off`), target missing or not visible, target of an author who is not a known account (a native edge added by hand is kept and mirrored), closed target for `blocked by`/`blocks`, dependency cycle (including a reversal of an existing edge and
 two contradictory declarations of the same Issue), a second parent (never re-parented), more than 50 native edges of one kind (cannot be verified). Every write is read back; a missing edge after the
 write is `READBACK_MISMATCH` (status `FAILED`).
 
 ### Receipt
 
 `--output` (the workflow uploads it as `relationships-receipt-<run>`) is JSON with `contract: chipin-relationships/v1`, `mode` (`plan`/`apply`), `generatedAt`, `standardVersion`, `repositories`,
-`summary` (`examined`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
+`summary` (`examined`, `skipped`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
 `issue`, `status` (`CLEAN`, `PLANNED`, `APPLIED`, `BLOCKED`, `FAILED`, `UNREADABLE`), `declared`, `add` (edge keys such as `blocked_by|<blocked>|<blocker>`), `added`, `textLines`, `textAppended`, `textSkipped`, `blockers`.
 `outcome` is `OK`, `ATTENTION` (only declaration-level `BLOCKED`) or `FAILED` (operational failure: unreadable repository, write or read-back failure). The process exits non-zero only for `FAILED`, so an
 Issue with a bad declaration does not turn every 30-minute run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same

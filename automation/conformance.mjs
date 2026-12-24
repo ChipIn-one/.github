@@ -8,6 +8,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitHubClient, projectReadBudget, readProjectItemsPage } from './github-metadata.mjs';
+import { isKnownAccount } from './known-accounts.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
 import { ReleaseBlocked, githubStore, planRelease, sortedVersionTags } from './release.mjs';
 import {
@@ -817,7 +818,7 @@ export class GitHubConformanceStore {
   constructor(client, config, registry = loadRegistry()) { this.client = client; this.config = config; this.registry = registry; this.project = null; }
   async listDriftIssues() {
     const rows = await this.client.listAll(`/repos/${SHARED}/issues?state=open&sort=created&direction=asc`);
-    return rows.filter(i => !i.pull_request && parseMarker(i.body)).map(i => ({ number: i.number, state: i.state, body: i.body, nodeId: i.node_id }));
+    return rows.filter(i => !i.pull_request && isKnownAccount(i.user, this.registry) && parseMarker(i.body)).map(i => ({ number: i.number, state: i.state, body: i.body, nodeId: i.node_id }));
   }
   async projectMeta() {
     if (!this.project) {

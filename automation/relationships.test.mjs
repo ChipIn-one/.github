@@ -21,9 +21,9 @@ const OUT = 'ChipIn-one/chipin-notifications'; // not in the registry
 class MemoryStore {
   constructor() { this.issues = new Map(); this.blockedBy = new Set(); this.relates = new Set(); this.parents = new Map();
     this.comments = new Map(); this.calls = []; this.dropWrites = false; this.failAdd = null; this.nextId = 1; this.mutateBodyOnRead = null; }
-  add(ref, { state = 'open', body = '' } = {}) {
+  add(ref, { state = 'open', body = '', author = { __typename: 'User', login: 'syllik' } } = {}) {
     const { repository, number } = parseIssueRef(ref);
-    this.issues.set(ref, { id: `N${this.nextId++}`, ref, repository, number, state, body });
+    this.issues.set(ref, { id: `N${this.nextId++}`, ref, repository, number, state, body, author });
     return ref;
   }
   view(ref) {
@@ -632,7 +632,7 @@ test('GitHubNativeStore retries transient failures only', async () => {
 test('GitHubNativeStore comments: one marker comment is updated in place', async () => {
   const requests = [];
   const client = {
-    listAll: async () => [{ id: 11, body: `${COMMENT_MARKER}\nold` }],
+    listAll: async () => [{ id: 11, user: { login: 'syllik', type: 'User' }, body: `${COMMENT_MARKER}\nold` }],
     request: async (path, options) => { requests.push([path, options?.method]); return {}; },
   };
   const store = new GitHubNativeStore(client);
@@ -691,4 +691,119 @@ test('stripDeclarationLines drops exactly the well-formed declarations of ## Dep
   const mirrored = appendDeclarations(base, ['Relates to: ChipIn-one/.github#221', 'Blocks: ChipIn-one/.github#222']);
   assert.notEqual(mirrored, base);
   assert.equal(stripDeclarationLines(mirrored), stripDeclarationLines(base));
+});
+
+// --- Issue authors ---------------------------------------------------------------------------------
+// Every author the reconciler skips: another person, another app, a deleted account.
+const UNKNOWN_AUTHORS = [
+  { __typename: 'User', login: 'external-user' }, { __typename: 'User', login: 'github-actions' },
+  { __typename: 'Bot', login: 'syllik' }, { __typename: 'Bot', login: 'other-app' }, null,
+];
+
+test('reconcile: an open Issue of an unknown author is skipped and only counted', async () => {
+  for (const author of UNKNOWN_AUTHORS) {
+    for (const mode of ['plan', 'apply']) {
+      const s = new MemoryStore();
+      s.add(`${META}#1`, { author, body: deps(`Blocks: ${KB}#2`, `Parent: ${KB}#3`, 'Blocked by: unique-text') });
+      s.add(`${KB}#2`); s.add(`${KB}#3`);
+      s.comments.set(`${META}#1`, 'old');
+      const receipt = await reconcile({ store: s, mode });
+      assert.equal(s.writes().length, 0);
+      assert.equal(find(receipt, `${META}#1`), undefined);
+      assert.doesNotMatch(JSON.stringify(receipt), /unique-text|external-user/);
+      assert.equal(receipt.summary.skipped, 1);
+      assert.equal(receipt.summary.examined, 2);
+      assert.equal(receipt.outcome, 'OK');
+    }
+  }
+});
+
+test('reconcile: Issues of every known author are examined as before', async () => {
+  for (const author of [{ __typename: 'User', login: 'syllik' }, { __typename: 'User', login: 'olegbal' }, { __typename: 'Bot', login: 'github-actions' }]) {
+    const s = new MemoryStore();
+    s.add(`${FE}#1`, { author, body: deps(`Blocked by: ${BE}#2`) }); s.add(`${BE}#2`, { author });
+    const receipt = await reconcile({ store: s, mode: 'apply' });
+    assert.ok(s.blockedBy.has(`${FE}#1>${BE}#2`));
+    assert.match(s.issues.get(`${BE}#2`).body, /Blocks: ChipIn-one\/chipin-frontend#1/);
+    assert.equal(receipt.summary.skipped, 0);
+  }
+});
+
+test('reconcile: a declaration that targets an Issue of an unknown author writes no edge of any kind', async () => {
+  for (const author of UNKNOWN_AUTHORS) {
+    for (const label of ['Blocked by', 'Blocks', 'Relates to', 'Parent']) {
+      const s = new MemoryStore();
+      s.add(`${FE}#1`, { body: deps(`${label}: ${META}#2`, `Relates to: ${BE}#3`) });
+      s.add(`${META}#2`, { author, body: 'x' }); s.add(`${BE}#3`);
+      const receipt = await reconcile({ store: s, mode: 'apply', notify: false });
+      assert.equal(find(receipt, `${FE}#1`).status, 'BLOCKED');
+      assert.match(find(receipt, `${FE}#1`).blockers.join('\n'), /The author of target ChipIn-one\/\.github#2 is not a known account/);
+      assert.equal(s.writes().length, 0);
+    }
+  }
+});
+
+test('reconcile: an existing native edge to an Issue of an unknown author stays; only the known side is mirrored', async () => {
+  const s = new MemoryStore();
+  s.add(`${FE}#1`, { body: 'x' }); s.add(`${META}#2`, { author: UNKNOWN_AUTHORS[0], body: 'y' }); s.add(`${BE}#3`, { body: deps(`Relates to: ${FE}#1`) });
+  s.blockedBy.add(`${FE}#1>${META}#2`);
+  const receipt = await reconcile({ store: s, mode: 'apply', notify: false });
+  assert.equal(receipt.outcome, 'OK');
+  assert.match(s.issues.get(`${FE}#1`).body, /Blocked by: ChipIn-one\/\.github#2/);
+  assert.equal(s.issues.get(`${META}#2`).body, 'y', 'neither the main pass nor the mirror pass edits it');
+  const again = await reconcile({ store: s, mode: 'apply', notify: false });
+  assert.equal(find(again, `${FE}#1`).status, 'CLEAN');
+});
+
+test('declare: neither an Issue of an unknown author nor such a target is written', async () => {
+  const s = new MemoryStore();
+  s.add(`${FE}#1`, { body: 'x' }); s.add(`${BE}#3`);
+  s.add(`${META}#2`, { author: UNKNOWN_AUTHORS[0], body: deps(`Blocks: ${KB}#4`) }); s.add(`${KB}#4`);
+  const self = await declare({ store: s, issue: `${META}#2`, additions: [{ kind: 'relates_to', target: `${BE}#3` }], apply: true });
+  assert.match(self.blockers[0], /The author of ChipIn-one\/\.github#2 is not a known account/);
+  const target = await declare({ store: s, issue: `${FE}#1`, additions: [{ kind: 'relates_to', target: `${META}#2` }], apply: true });
+  assert.match(target.blockers[0], /not a known account/);
+  assert.equal(s.writes().length, 0);
+});
+
+test('GitHubNativeStore: reads ask for the author with its kind and the reconciler uses it', async () => {
+  const node = (number, author, body = '') => ({ id: `ID${number}`, number, state: 'OPEN', body, updatedAt: 't', author, repository: { nameWithOwner: META } });
+  const queries = [];
+  const client = { graphql: async (query, variables) => {
+    queries.push(query);
+    if (!/RelList/.test(query)) return { repository: { issue: node(variables.number, { __typename: 'User', login: 'syllik' }) } };
+    return { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [
+      node(1, { __typename: 'Bot', login: 'github-actions' }), node(2, { __typename: 'User', login: 'olegbal' }),
+      node(3, { __typename: 'User', login: 'github-actions' }, deps('Blocked by: nope')), node(4, null, deps('Blocked by: nope')),
+    ] } } };
+  } };
+  const store = new GitHubNativeStore(client);
+  const receipt = await reconcile({ store, mode: 'plan', repositories: [META] });
+  assert.deepEqual(receipt.issues.map(e => [e.issue, e.status]), [[`${META}#1`, 'CLEAN'], [`${META}#2`, 'CLEAN']]);
+  assert.equal(receipt.summary.skipped, 2);
+  await store.fetchIssue(`${META}#5`);
+  for (const query of queries) assert.match(query, /author \{ __typename login \}/);
+});
+
+test('GitHubNativeStore comments: the marker counts only in a comment of a known account', async () => {
+  const requests = [];
+  const client = {
+    listAll: async () => [{ id: 11, user: { login: 'external-user', type: 'User' }, body: COMMENT_MARKER }, { id: 12, user: null, body: COMMENT_MARKER }],
+    request: async (path, options) => { requests.push([path, options.method]); return {}; },
+  };
+  const store = new GitHubNativeStore(client);
+  assert.equal(await store.hasComment(`${FE}#1`), false);
+  assert.equal(await store.upsertComment(`${FE}#1`, `${COMMENT_MARKER}\nnew`), 'created');
+  assert.deepEqual(requests, [[`/repos/${FE}/issues/1/comments`, 'POST']]);
+});
+
+test('renderComment: quoted text is one inert line per blocker', () => {
+  const { errors } = parseDeclarations('## Dependencies\nBlocked by: `x` @olegbal <!-- chipin-issue-intake-queued:v1 {} --> [a](b)\n');
+  const comment = renderComment(`${FE}#1`, [...errors, 'line\n\n## Heading\n- item']);
+  assert.equal(comment.split('<!--').length, 2, 'only its own marker');
+  assert.equal(comment.split('-->').length, 2);
+  const quoted = comment.split('\n').filter(line => line.startsWith('- '));
+  assert.equal(quoted.length, 2);
+  for (const line of quoted) assert.match(line, /^- `[^`]+`$/);
+  assert.doesNotMatch(comment, /^## Heading/m);
 });
