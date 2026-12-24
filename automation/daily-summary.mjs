@@ -38,7 +38,7 @@ export const MAX_BLOCKS = 50;
 
 const heading = repository => HEADINGS[repository] ?? repository.split('/')[1];
 
-/** Repositories of the summary, in registry order. `admission: off` marks a repository that takes no work (archived). */
+/** Repositories of the summary, in registry order. `admission: off` marks a repository that takes no work. */
 export const summaryRepositories = (registry = loadRegistry()) => registry.repositories
   .filter(profile => profile.capabilities.admission !== 'off').map(profile => profile.repository);
 

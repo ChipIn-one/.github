@@ -7,7 +7,7 @@ import {
   checkPins, checkProjectPullRequests, checkClosedBeforeProduction, closedBeforeProductionCandidates, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, checkProtection, checkReleaseTagProtection, checkRouting, checkVisibility, extractPins, extractRoutingBlock, loadContextPaths, main, parseMarker, renderIssue,
   checkProductionRelease, completionSweepCovers, publicReport, readProductionReleaseFacts, readReleaseFacts, releaseBranchOf, renderSummary, sortTags, touchesCapability, upsertIssues, workflowTriggers,
 } from './conformance.mjs';
-import { getRepositoryProfile, loadRegistry, validateRegistry } from './registry.mjs';
+import { REGISTRY_PATH, getRepositoryProfile, loadRegistry, validateRegistry } from './registry.mjs';
 import { ReleaseBlocked } from './release.mjs';
 
 const FE = 'ChipIn-one/chipin-frontend';
@@ -16,10 +16,24 @@ const ANDROID = 'ChipIn-one/chipin-android';
 const IOS = 'ChipIn-one/chipin-ios';
 const KB = 'ChipIn-one/chipin-knowledge-base';
 const META = 'ChipIn-one/.github';
-const NOTIF = 'ChipIn-one/chipin-notifications';
+// a registered repository with every capability off (no live record has this): the live file plus one fixture record
+const OFF = 'ChipIn-one/example-off';
+const WITH_OFF = loadRegistry({ text: `${readFileSync(REGISTRY_PATH, 'utf8')}
+  - repository: ${OFF}
+    kind: docs
+    visibility: private
+    owner: null
+    branches: { default: master, integration: master }
+    deploymentProfile: none
+    completion: manual
+    protection: unavailable
+    requiredChecks: []
+    release: { strategy: none }
+    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, milestones: off, dependabot: off, agentRouting: off }
+` });
 const V1 = 'a'.repeat(40);
 const V11 = 'b'.repeat(40);
-const profile = name => getRepositoryProfile(name);
+const profile = name => getRepositoryProfile(name, name === OFF ? WITH_OFF : undefined);
 const uses = (name, sha, comment = '') => `        uses: ChipIn-one/.github/automation/${name}@${sha}${comment ? ` # ${comment}` : ''}`;
 const releaseUses = (sha, comment = '') => `    uses: ChipIn-one/.github/.github/workflows/release.yml@${sha}${comment ? ` # ${comment}` : ''}`;
 const workflow = (...lines) => ({ path: '.github/workflows/x.yml', text: lines.join('\n') });
@@ -232,7 +246,7 @@ test('completionRunner org-sweep: no repository caller, but a scheduled org swee
   const jobLevel = variant(stepEnv, '').text.replace('    runs-on: ubuntu-latest', `    env:\n${envBlock.split('\n').slice(1).map(l => l.replace(/^ {10}/, '      ')).join('\n')}    runs-on: ubuntu-latest`);
   assert.ok(covers({ ...ORG_SWEEP, text: jobLevel }), 'job-level env');
   // every repository with the default runner (or the engine off) is not checked here
-  for (const name of [BE, KB, META, NOTIF]) assert.deepEqual(checkCompletionSweep(profile(name), []), [], name);
+  for (const name of [BE, KB, META, OFF]) assert.deepEqual(checkCompletionSweep(profile(name), []), [], name);
   assert.deepEqual(checkCompletionSweep(receiptProfile(), []), []);
 });
 
@@ -323,7 +337,7 @@ test('routing block and .ai/context.md', () => {
   assert.deepEqual(checks(checkRouting(profile(BE), 'plain', null, CANON, CTX)), ['ROUTING_BLOCK_MISSING', 'AI_CONTEXT_MISSING']);
   assert.deepEqual(checks(checkRouting(profile(BE), null, 'x', CANON, CTX)), ['ROUTING_BLOCK_MISSING']);
   assert.deepEqual(checkRouting(profile(FE), `# FE\n\n${ROUTING}\nlocal rules\n`, '# ctx', CANON, CTX), []);
-  assert.deepEqual(checkRouting(profile(NOTIF), null, null, CANON, CTX), [], 'agentRouting: off');
+  assert.deepEqual(checkRouting(profile(OFF), null, null, CANON, CTX), [], 'agentRouting: off');
 });
 
 test('contextPath is optional: AI_CONTEXT_MISSING only when the record declares it (.github#252)', () => {
@@ -445,7 +459,7 @@ test('protection: unavailable is a note, stale registry is drift, checks must be
   const na = { state: 'unavailable' };
   assert.deepEqual(checkProtection(profile(BE), na, na).map(f => [f.check, f.severity]), [['PROTECTION_UNAVAILABLE', 'note']]);
   assert.deepEqual(checks(checkProtection(profile(BE), { state: 'ok', rules: [], requiredChecks: [] }, na)), ['PROTECTION_REGISTRY_STALE']);
-  assert.deepEqual(checks(checkProtection(profile(NOTIF), na, { state: 'unprotected' })), ['PROTECTION_REGISTRY_STALE']);
+  assert.deepEqual(checks(checkProtection(profile(OFF), na, { state: 'unprotected' })), ['PROTECTION_REGISTRY_STALE']);
   const meta = { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'], upToDate: true };
   assert.deepEqual(checkProtection(profile(META), meta, { state: 'unprotected' }), []);
   assert.deepEqual(checks(checkProtection(profile(META), { ...meta, requiredChecks: [] }, { state: 'unprotected' })), ['REQUIRED_CHECKS_MISSING']);
@@ -553,7 +567,7 @@ test('release tags: a missing or incomplete tag ruleset is drift, an unreadable 
   }
   assert.deepEqual(checkReleaseTagProtection(profile(FE), { state: 'unavailable' }).map(f => [f.check, f.severity]), [['RELEASE_TAGS_UNPROTECTED', 'drift']]);
   assert.deepEqual(checkReleaseTagProtection(profile(FE), { state: 'unreadable' }).map(f => [f.check, f.severity]), [['RELEASE_TAGS_UNVERIFIABLE', 'note']]);
-  for (const name of [BE, KB, META, NOTIF]) assert.deepEqual(checkReleaseTagProtection(profile(name), null), [], `${name} does not ask for it`);
+  for (const name of [BE, KB, META, OFF]) assert.deepEqual(checkReleaseTagProtection(profile(name), null), [], `${name} does not ask for it`);
 });
 
 test('audit: the tag ruleset is read for the frontend only and its absence makes the record DRIFT (.github#390)', async () => {
@@ -626,7 +640,7 @@ function fakeSource(over = {}) {
     [BE]: [workflow(uses('issue-admission-action', 'f'.repeat(40)), uses('development-link-action', 'f'.repeat(40)), uses('create-milestone-action', 'f'.repeat(40)))],
     [KB]: [workflow(uses('development-link-action', 'f'.repeat(40)))],
     [META]: [ORG_SWEEP, { path: '.github/workflows/release-on-master.yml', text: `on:\n  push:\n    branches: [master]\n${releaseUses(V1, 'v1.0.0')}` }],
-    [NOTIF]: [],
+    [OFF]: [],
     [ANDROID]: [],
     [IOS]: [],
   };
@@ -654,7 +668,7 @@ function fakeSource(over = {}) {
     productionContainment: async () => { throw new Error('production evidence must not be read without a candidate'); },
     mergedPullRequests: async () => [{ number: 5, mergedAt: new Date().toISOString(), headSha: 'h' }],
     checkRuns: async () => [{ name: 'Unit and integration tests', conclusion: 'success' }],
-    orgRepositories: async () => [{ fullName: FE, archived: false }, { fullName: 'ChipIn-one/chipin-backend-python', archived: false }, { fullName: NOTIF, archived: false }, { fullName: 'ChipIn-one/old', archived: true }],
+    orgRepositories: async () => [{ fullName: FE, archived: false }, { fullName: 'ChipIn-one/chipin-backend-python', archived: false }, { fullName: 'ChipIn-one/chipin-notifications', archived: true }],
     ...over,
   };
 }
@@ -668,7 +682,7 @@ test('audit: the canon routing block is read once from .github on its integratio
   const stale = await audit({ source: fakeSource({ repoFile: async (repo, path, ref) => (repo === FE && path === 'AGENTS.md' ? ROUTING.replace('stop.', 'halt.') : base.repoFile(repo, path, ref)) }), repositories: [FE] });
   assert.equal(stale.repositories[0].status, 'DRIFT');
   assert.deepEqual(checks(stale.repositories[0].findings), ['ROUTING_BLOCK_STALE']);
-  const audited = await audit({ source: fakeSource({ repoFile: async () => { throw new Error('unused'); } }), repositories: [NOTIF] });
+  const audited = await audit({ source: fakeSource({ repoFile: async () => { throw new Error('unused'); } }), registry: WITH_OFF, repositories: [OFF] });
   assert.equal(audited.repositories[0].status, 'CONFORMANT', 'no routing record audited: the canon is not read');
 });
 
@@ -682,22 +696,22 @@ test('audit: a canon read with no routing block is a note on every routing recor
 test('audit: a failed canon read makes routing records UNREADABLE and never closes their drift Issues', async () => {
   const base = fakeSource();
   const staleFe = (repo, path, ref) => (repo === FE && path === 'AGENTS.md' ? ROUTING.replace('stop.', 'halt.') : base.repoFile(repo, path, ref));
-  const drift = await audit({ source: fakeSource({ repoFile: async (...a) => staleFe(...a) }), repositories: [FE, NOTIF] });
+  const drift = await audit({ source: fakeSource({ repoFile: async (...a) => staleFe(...a) }), registry: WITH_OFF, repositories: [FE, OFF] });
   assert.deepEqual(checks(drift.repositories[0].findings), ['ROUTING_BLOCK_STALE']);
   const store = new FakeStore();
-  await upsertIssues({ report: drift, store, apply: true });
+  await upsertIssues({ report: drift, store, registry: WITH_OFF, apply: true });
   assert.equal(store.issues.length, 1);
   let first = true;
   const failing = await audit({ source: fakeSource({ repoFile: async (repo, path, ref) => {
     if (repo === META && path === 'AGENTS.md' && first) { first = false; throw new Error('GET x -> 502'); }
     return staleFe(repo, path, ref);
-  } }), repositories: [FE, NOTIF] });
+  } }), registry: WITH_OFF, repositories: [FE, OFF] });
   const fe = failing.repositories.find(r => r.repository === FE);
   assert.equal(fe.status, 'UNREADABLE');
   assert.deepEqual(fe.findings, []);
   assert.match(fe.error, /routing canon unreadable: GET x -> 502/);
-  assert.equal(failing.repositories.find(r => r.repository === NOTIF).status, 'CONFORMANT', 'agentRouting: off is not affected');
-  const result = await upsertIssues({ report: failing, store, apply: true });
+  assert.equal(failing.repositories.find(r => r.repository === OFF).status, 'CONFORMANT', 'agentRouting: off is not affected');
+  const result = await upsertIssues({ report: failing, store, registry: WITH_OFF, apply: true });
   assert.equal(result.actions.find(a => a.repository === FE).action, 'skipped-unreadable');
   assert.equal(store.issues[0].state, 'open');
 });
@@ -716,13 +730,19 @@ test('audit: .github and FE conform; BE, KB, Android and iOS (both without workf
   assert.ok(checks(by(BE).findings).includes('RELEASE_CALLER_MISSING'), 'deploy-tag without a release caller');
   assert.ok(checks(by(BE).notes).includes('RELEASE_NO_TAGS'));
   assert.deepEqual(by(KB).notes.map(n => n.check).filter(c => c.startsWith('RELEASE_')), ['RELEASE_UNVERSIONED']);
-  assert.ok(by(NOTIF).notes.some(n => n.check === 'RELEASE_UNVERSIONED'), 'none is a note, never drift');
   assert.equal(by(KB).status, 'DRIFT');
   assert.ok(checks(by(KB).findings).includes('DEPENDABOT_MISSING'));
-  assert.deepEqual(report.unregistered, ['ChipIn-one/chipin-backend-python']);
-  assert.deepEqual(report.summary, { repositories: 7, conformant: 3, drift: 4, unreadable: 0, unregistered: 1 });
-  assert.equal(by(NOTIF).status, 'CONFORMANT', 'every capability is off, protection is unavailable on the plan');
+  assert.deepEqual(report.unregistered, ['ChipIn-one/chipin-backend-python'], 'an archived repository is not listed (.github#442)');
+  assert.deepEqual(report.summary, { repositories: 6, conformant: 2, drift: 4, unreadable: 0, unregistered: 1 });
   assert.match(renderSummary(report), /UNREGISTERED \(no action\)\n- ChipIn-one\/chipin-backend-python/);
+});
+
+test('audit: a record with every capability off conforms, with notes only', async () => {
+  const report = await audit({ source: fakeSource(), registry: WITH_OFF });
+  const off = report.repositories.find(r => r.repository === OFF);
+  assert.equal(off.status, 'CONFORMANT', 'every capability is off, protection is unavailable on the plan');
+  assert.ok(off.notes.some(n => n.check === 'RELEASE_UNVERSIONED'), 'none is a note, never drift');
+  assert.deepEqual(report.summary, { repositories: 7, conformant: 3, drift: 4, unreadable: 0, unregistered: 1 });
 });
 
 test('audit: org-sweep record conforms only while the org sweep runs it; the shared read follows the audited records', async () => {
@@ -754,7 +774,7 @@ test('audit: any read failure makes the repository UNREADABLE with no findings',
   assert.deepEqual(report.repositories[0].findings, []);
   assert.match(report.repositories[0].error, /403/);
   const shared = await audit({ source: fakeSource({ tags: async () => { throw new Error('boom'); } }) });
-  assert.equal(shared.summary.unreadable, 7);
+  assert.equal(shared.summary.unreadable, 6);
 });
 
 // --- release flow (.github#174) ---------------------------------------------------------------------------
@@ -768,7 +788,7 @@ const callerFiles = [pushCaller, deployCaller];
 const caller = extractPins(callerFiles);
 
 test('release: none is reported as intentionally unversioned, never drift, and reads nothing', async () => {
-  for (const name of [KB, NOTIF]) {
+  for (const name of [KB, OFF]) {
     const result = checkRelease(profile(name), [], releaseFacts([]));
     assert.deepEqual(result.map(f => [f.check, f.severity]), [['RELEASE_UNVERSIONED', 'note']]);
   }
@@ -1148,7 +1168,7 @@ test('drift Issue: marker, shape, owner fallback for KB, no duplicates on rerun,
   assert.match(store.issues[0].body, /^Conformance: ChipIn-one\/chipin-backend\n\n## Problem/);
   assert.match(store.issues[0].body, /## Acceptance\n\n- \[ \] /);
   const again = await upsertIssues({ report, store, apply: true });
-  assert.deepEqual(again.actions.map(a => a.action), Array(7).fill('unchanged'));
+  assert.deepEqual(again.actions.map(a => a.action), Array(6).fill('unchanged'));
   assert.equal(store.issues.length, 4);
   const later = { ...report, repositories: report.repositories.map(r => ({ ...r, checkedAt: 'later' })) };
   assert.equal((await upsertIssues({ report: later, store, apply: true })).actions.every(a => a.action === 'unchanged'), true, 'a new audit time alone does not rewrite the Issue');
@@ -1286,7 +1306,7 @@ test('CLI: audit writes per-repository artifacts; upsert apply needs activation'
   const saved = process.exitCode;
   const report = await main(['audit', '--dir', 'out', '--output', 'report.json', '--summary', 's.md'], {}, { source: fakeSource(), writeFile });
   assert.equal(report.summary.drift, 4);
-  assert.deepEqual([...written.keys()].sort(), ['out/conformance-chipin-android.json', 'out/conformance-chipin-backend.json', 'out/conformance-chipin-frontend.json', 'out/conformance-chipin-ios.json', 'out/conformance-chipin-knowledge-base.json', 'out/conformance-chipin-notifications.json', 'out/conformance-dot-github.json', 'report.json', 's.md']);
+  assert.deepEqual([...written.keys()].sort(), ['out/conformance-chipin-android.json', 'out/conformance-chipin-backend.json', 'out/conformance-chipin-frontend.json', 'out/conformance-chipin-ios.json', 'out/conformance-chipin-knowledge-base.json', 'out/conformance-dot-github.json', 'report.json', 's.md']);
   await assert.rejects(main(['upsert', '--apply', '--report', 'report.json'], {}, { store: new FakeStore(), readFile: async () => written.get('report.json') }), /requires --activate/);
   const store = new FakeStore();
   const result = await main(['upsert', '--apply', '--activate', 'conformance-v1', '--report', 'report.json', '--output', 'u.json'], { CHIPIN_CONFORMANCE_WRITE: '1' }, { store, readFile: async () => written.get('report.json'), writeFile });
@@ -1325,7 +1345,7 @@ test('audit: a repository without commits is DRIFT, not a crash, and the next re
 });
 
 test('the real registry yields a profile for each audited repository', () => {
-  assert.equal(loadRegistry().repositories.length, 7);
+  assert.equal(loadRegistry().repositories.length, 6);
 });
 
 test('source: a Project that grew while it was read is read again; a short read still fails', async () => {

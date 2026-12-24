@@ -119,15 +119,3 @@ repositories:
     requireUpToDateBranch: true
     release: { strategy: semver-by-impact, trigger: integration-merge, tagPrefix: v }  # tag + GitHub Release after a merge that changes automation, workflows or the registry
     capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
-  - repository: ChipIn-one/chipin-notifications
-    kind: docs
-    visibility: private
-    owner: null
-    branches: { default: master, integration: master }
-    deploymentProfile: none
-    completion: manual
-    protection: unavailable
-    requiredChecks: []
-    release: { strategy: none }                                                        # design documents: no versions, no releases
-    # Registered for the release policy only; every other capability is off until the owner opts in.
-    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, milestones: off, dependabot: off, agentRouting: off }

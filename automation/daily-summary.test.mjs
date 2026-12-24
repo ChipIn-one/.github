@@ -166,8 +166,10 @@ test('a message has at most 50 blocks', () => {
   assert.throws(() => texts(many(50)), { name: 'OwnError', message: 'the message has more blocks than Slack accepts (51)' });
 });
 
-test('repositories come from the registry, without the archived one', () => {
+test('repositories come from the registry, without one that has admission off', () => {
   assert.deepEqual(summaryRepositories(registry), [FE, BE, 'ChipIn-one/chipin-android', 'ChipIn-one/chipin-ios', KB, 'ChipIn-one/.github']);
+  const off = { repository: 'ChipIn-one/example-off', capabilities: { admission: 'off' } };
+  assert.deepEqual(summaryRepositories({ repositories: [...registry.repositories, off] }), summaryRepositories(registry));
 });
 
 test('reads every page and only the fields of Project #5', async () => {
