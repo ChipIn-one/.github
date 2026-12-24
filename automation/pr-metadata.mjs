@@ -6,6 +6,7 @@ import { preflightPr } from "./issue-admission-pr.mjs";
 import { readAdmission, assertFreshReceipt } from "./issue-admission.mjs";
 import { reconcileDevelopmentLink, readTaskIdentityMarker, REFERENCE_LIMIT_SKIPPED } from "./development-link.mjs";
 import { getRepositoryProfile, loadRegistry } from "./registry.mjs";
+import { resolvePullImpact, VERSION_IMPACTS } from "./release.mjs";
 
 const CATEGORIES = { implementation: "pr:implementation", release: "pr:release" };
 const PR_NATIVE_QUERY = 'query PRNativeIdentity($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number closingIssuesReferences(first:100,after:$after,userLinkedOnly:true){totalCount pageInfo{hasNextPage endCursor} nodes{id number repository{nameWithOwner}}}}}}';
@@ -112,10 +113,24 @@ export function releaseReferences(body, ctx=frontendContext()) {
   }
   return { prs:field("Included implementation PRs"), issues:field("Included Issues") };
 }
-export function bodyGaps(body) {
-  return ["Summary","Tests","Version impact","Dependencies"].filter(
+const HEADINGS = ["Summary","Tests","Version impact","Dependencies"];
+export function bodyGaps(body, headings=HEADINGS) {
+  return headings.filter(
     key=>!new RegExp("^## "+key+"\\s*$","miu").test(String(body??""))
   ).map(key=>"BODY: missing ## "+key+" (preserve human edits; add manually)");
+}
+// .github#416: the release engine reads the version impact of every implementation PR and stops on a bad one,
+// so its own reader decides here too, a missing heading included. The quoted PR text is cut from the reason:
+// blockers go to run logs.
+export function versionImpactGap(pr) {
+  const {impact, raw, reason} = resolvePullImpact({body: pr?.body, author: pr?.user?.login, headRef: pr?.head?.ref});
+  if (impact !== null) return null;
+  return "BODY: invalid ## Version impact: " + reason.replace(": " + JSON.stringify(raw), () => "")
+    + "; start the first line under the heading with one of: " + VERSION_IMPACTS.join(", ");
+}
+export function implementationBodyGaps(pr) {
+  const gap = versionImpactGap(pr);
+  return [...bodyGaps(pr?.body, HEADINGS.filter(key => key !== "Version impact")), ...(gap ? [gap] : [])];
 }
 // chipin-frontend#635 / .github#268: the release QA Issue takes its steps from merged PR bodies, so an
 // implementation PR that changes what a tester sees must carry QA steps. The UI-affecting path policy
@@ -470,7 +485,8 @@ export async function reconcilePR(client,policy,number,expectedSha,{admissionCli
     client:admissionClient,config:admissionConfig,repository:ctx.repository,
     number:n,expectedHeadSha:expectedSha
   });
-  const blockers=bodyGaps(pr.body);
+  // A release PR is never counted for the version itself, so only its headings are checked.
+  const blockers=kind==="implementation" ? implementationBodyGaps(pr) : bodyGaps(pr.body);
   let issue=null,taskIdentity=null,developmentLink=null;
   if (kind==="implementation") {
     const identity=implementationIdentity(pr.body,ctx);
