@@ -14,8 +14,8 @@
 # Latency (.github#228): within minutes of a release when chipin-frontend's release-followup.yml sends the Workers app
 # receipt after a successful release-after-promote.yml run as repository_dispatch `frontend-production-deployed`
 # (chipin-frontend#559, .github#337); otherwise on the
-# next push to master here or the next schedule run, which GitHub throttles (observed every ~5-6 hours, not the hourly
-# cadence the cron asks for). Conformance checks that this workflow keeps covering the repository
+# next push to master here or the next schedule run, which GitHub starts far less often than the
+# hourly cron asks for (in December 2026 about three times a day, .github#397). Conformance checks that this workflow keeps covering the repository
 # (COMPLETION_SWEEP_MISSING). Emergency switch-off: set `capabilities.completion: manual` AND drop `completionRunner`
 # in the frontend record (validation rejects org-sweep with manual); CHIPIN_COMPLETION_SKIP_MANUAL=1 then makes this run
 # a green no-op (harmless while the record is automatic). Rollback to the dev/main record needs no change here.
@@ -38,6 +38,7 @@ on:
 permissions:
   contents: read
 
+# A replaced waiting run loses nothing: every run sweeps all open Issues and never reads the dispatch payload (#397).
 concurrency:
   group: frontend-production-completion
   cancel-in-progress: false
@@ -58,6 +59,7 @@ jobs:
         with:
           node-version: "24.21.0"
       - name: Reconcile frontend production completion
+        timeout-minutes: 18   # below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         env:
           CHIPIN_CANONICAL_WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
           CHIPIN_COMPLETION_WRITE: "1"

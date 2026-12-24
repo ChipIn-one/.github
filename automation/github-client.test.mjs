@@ -4,6 +4,7 @@ import test from "node:test";
 import { readOpenFrontendIssues } from "./frontend-production-completion.mjs";
 import { readInProgressOptIn } from "./development-link.mjs";
 import { GitHubClient, READ_GAVE_UP, READ_RETRY_BUDGET_MS, REQUEST_TIMEOUT_MS, isGraphqlRead, readProjectSnapshot } from "./github-metadata.mjs";
+import { main as conformance } from "./conformance.mjs";
 import { main as relationships } from "./relationships.mjs";
 import { OwnError, WITHHELD, visibleErrorText } from "./public-output.mjs";
 
@@ -213,6 +214,11 @@ test("the budgets of the scripts: 45 s for each development-link client, 5 minut
   const env = { GITHUB_TOKEN: "t" };
   const scan = await caught(relationships(["declare", "--issue", "ChipIn-one/.github#1", "--blocked-by", "ChipIn-one/.github#2"], env));
   assert.match(scan.message, /past the retry budget of 300 s/);
+  // the audit reports an unreadable repository instead of throwing, so its client is seen through the report
+  let report;
+  await conformance(["audit", "--repository", "ChipIn-one/.github", "--output", "r"], env, { writeFile: async (_, text) => { report = text; } })
+    .catch((error) => { report = error.message; }).finally(() => { process.exitCode = undefined; });
+  assert.match(report, /past the retry budget of 300 s/);
 });
 
 test("every attempt of every request has its own timeout signal", async () => {

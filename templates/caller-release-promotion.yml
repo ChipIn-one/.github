@@ -11,7 +11,10 @@ on:
 permissions:
   contents: write               # tags and GitHub Releases in this repository (the called workflow inherits this)
 concurrency:
-  group: release-${{ github.repository }}   # one release run at a time; a later push waits, never cancels
+  # One release run at a time. GitHub keeps one waiting run: a newer push replaces it, and its pull requests are released
+  # by the newer run, which counts everything merged since the previous tag. Not `queue: max`: GitHub does not guarantee the
+  # order, and a run for an older commit after a newer tag would block (.github#397).
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 jobs:
   release:

@@ -47,7 +47,7 @@ Flags are repeatable: `--blocked-by`, `--blocks`, `--relates-to`, `--parent`. `i
 
 ## Reconciler
 
-`automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (`schedule` hourly and `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
+`automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (after each successful intake run, on a schedule and by `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
 
 - reads open Issues of registry repositories whose `relationships` capability is not `off`, parses the declarations and compares them with the native state;
 - acts only on Issues whose author is a known account (a registry `owner` or `github-actions[bot]`): any other open Issue is skipped and counted in `summary.skipped`, and no new edge is written to it from another Issue;
@@ -68,7 +68,7 @@ write is `READBACK_MISMATCH` (status `FAILED`).
 `summary` (`examined`, `skipped`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
 `issue`, `status` (`CLEAN`, `PLANNED`, `APPLIED`, `BLOCKED`, `FAILED`, `UNREADABLE`), `declared`, `add` (edge keys such as `blocked_by|<blocked>|<blocker>`), `added`, `textLines`, `textAppended`, `textSkipped`, `blockers`.
 `outcome` is `OK`, `ATTENTION` (only declaration-level `BLOCKED`) or `FAILED` (operational failure: unreadable repository, write or read-back failure). The process exits non-zero only for `FAILED`, so an
-Issue with a bad declaration does not turn every 30-minute run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same
+Issue with a bad declaration does not turn every run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same
 comment is updated to "Resolved". Issues that were never blocked get no comment.
 
 **Public output.** In a run of a public repository the receipt and the warnings hold counts per status for private repositories (`privateRepositories`, `privateMirror`), and no details of a public Issue whose entry refers to a private one or carries an error text.
@@ -76,7 +76,7 @@ comment is updated to "Resolved". Issues that were never blocked get no comment.
 
 ### Rollout
 
-`relationships-reconcile.yml` runs `*/30` and on `workflow_dispatch`. Scheduled runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only
+`relationships-reconcile.yml` runs a few minutes after each successful run of the issue metadata finalizer or the connector bridge, on a schedule and on `workflow_dispatch`. The cron says hourly, but GitHub starts scheduled runs far less often than written: in December 2026 about three times a day ([#397](https://github.com/ChipIn-one/.github/issues/397)). So a `## Dependencies` line edited by hand can wait most of a day; to have it sooner, dispatch the workflow. Scheduled and intake-started runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only
 with `apply=true`. Writes use `CHIPIN_ISSUE_WRITE_TOKEN` and need `--activate relationships-v1` plus `CHIPIN_RELATIONSHIPS_WRITE=1`. The live acceptance in #152 confirmed that the token writes
 cross-repository edges; setting the variable is the owner's decision in [#188](https://github.com/ChipIn-one/.github/issues/188). A 403 ends as a `FAILED` receipt with the diagnostic and is never worked around.
 

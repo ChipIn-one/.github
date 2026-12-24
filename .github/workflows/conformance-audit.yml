@@ -28,6 +28,7 @@ permissions:
 concurrency:
   group: chipin-conformance-audit
   cancel-in-progress: false
+  queue: max   # a waiting dispatch carries its own inputs; the default would cancel it (#397)
 
 jobs:
   audit:
@@ -50,6 +51,7 @@ jobs:
         run: node --test automation/*.test.mjs
       - name: Audit registry repositories (read-only)
         id: audit
+        timeout-minutes: 13   # both step timeouts together stay below the job: a hang is a failure, not `cancelled` (#397)
         env:
           GITHUB_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
         run: |
@@ -67,6 +69,7 @@ jobs:
           if [[ -f conformance-summary.md ]]; then cat conformance-summary.md >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Upsert drift Issues
         if: ${{ !cancelled() && hashFiles('conformance-report.json') != '' }}
+        timeout-minutes: 5
         env:
           READ_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
           WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}

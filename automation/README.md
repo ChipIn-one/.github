@@ -211,7 +211,8 @@ All scripts that create a `GitHubClient` (`github-metadata.mjs`) share its handl
 - **Budget:** failed attempts and waits of one client may take 90 s together (`READ_RETRY_BUDGET_MS`). It never refills,
   however long the client lives. A wait that does not fit is not started: the read fails at once and the error names the
   wait. The scans of all repositories (`conformance.mjs`, `relationships.mjs`) have 5 minutes; each of the up to three
-  clients of `development-link.mjs` has 45 s, because its job ends after 5 minutes.
+  clients of `development-link.mjs` has 45 s, because its job ends after 5 minutes. A client that gives up may lose one
+  timeout (30 s) more.
 - **Writes** (every other method, mutations, any GraphQL document that is not clearly a query) are sent once. A lost answer
   does not mean a lost write. After a rate limit the write did not run, but the checks the caller made before it are stale
   after the wait. Only a caller that reads the state again repeats a write: `relationships.mjs` (once, for an edge that the

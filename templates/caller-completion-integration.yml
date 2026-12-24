@@ -12,7 +12,9 @@ permissions:
   issues: write                 # close completed Issues in this repository
   pull-requests: read
 concurrency:
-  group: completion-${{ github.repository }}   # one completion run at a time; a later push waits, never cancels
+  # one run at a time, a running sweep is never cancelled; a newer waiting run replaces an older one, which is harmless
+  # because every run sweeps all open Issues
+  group: completion-${{ github.repository }}
   cancel-in-progress: false
 jobs:
   completion:
