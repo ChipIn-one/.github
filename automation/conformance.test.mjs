@@ -4,7 +4,7 @@ import test from 'node:test';
 
 import {
   GitHubConformanceSource, GitHubConformanceStore, RELEASE_TAGS_CHECKED, audit, checkCallers, checkRelease, checkCompletionCaller, checkCompletionSweep, checkDependabot, checkIntake, checkMergedPastRed,
-  checkPins, checkProjectPullRequests, checkClosedBeforeProduction, closedBeforeProductionCandidates, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, checkProtection, checkReleaseTagProtection, checkRouting, extractPins, extractRoutingBlock, loadContextPaths, main, parseMarker, renderIssue,
+  checkPins, checkProjectPullRequests, checkClosedBeforeProduction, closedBeforeProductionCandidates, CLOSED_SCAN_MAX_PAGES, CLOSED_SCAN_PAGE_SIZE, checkProtection, checkReleaseTagProtection, checkRouting, checkVisibility, extractPins, extractRoutingBlock, loadContextPaths, main, parseMarker, renderIssue,
   checkProductionRelease, completionSweepCovers, publicReport, readProductionReleaseFacts, readReleaseFacts, releaseBranchOf, renderSummary, sortTags, touchesCapability, upsertIssues, workflowTriggers,
 } from './conformance.mjs';
 import { getRepositoryProfile, loadRegistry, validateRegistry } from './registry.mjs';
@@ -444,13 +444,13 @@ test('protection: unavailable is a note, stale registry is drift, checks must be
   assert.deepEqual(checkProtection(profile(BE), na, na).map(f => [f.check, f.severity]), [['PROTECTION_UNAVAILABLE', 'note']]);
   assert.deepEqual(checks(checkProtection(profile(BE), { state: 'ok', rules: [], requiredChecks: [] }, na)), ['PROTECTION_REGISTRY_STALE']);
   assert.deepEqual(checks(checkProtection(profile(NOTIF), na, { state: 'unprotected' })), ['PROTECTION_REGISTRY_STALE']);
-  const meta = { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'] };
+  const meta = { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'], upToDate: true };
   assert.deepEqual(checkProtection(profile(META), meta, { state: 'unprotected' }), []);
   assert.deepEqual(checks(checkProtection(profile(META), { ...meta, requiredChecks: [] }, { state: 'unprotected' })), ['REQUIRED_CHECKS_MISSING']);
-  assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: ['required_status_checks'], requiredChecks: ['evaluate-fixtures'] }, { state: 'unprotected' })), ['RULESET_NO_PULL_REQUEST']);
-  const fe = checkProtection(profile(FE), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'ok', requiredChecks: FE_CHECKS });
+  assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: ['required_status_checks'], requiredChecks: ['evaluate-fixtures'], upToDate: true }, { state: 'unprotected' })), ['RULESET_NO_PULL_REQUEST']);
+  const fe = checkProtection(profile(FE), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'ok', requiredChecks: FE_CHECKS, upToDate: true });
   assert.deepEqual(fe.map(f => [f.check, f.severity]), [['PROTECTION_MECHANISM', 'note']], 'classic protection satisfies the required check');
-  assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'unprotected' }).filter(f => f.severity === 'drift')), ['REQUIRED_CHECKS_MISSING']);
+  assert.deepEqual(checks(checkProtection(profile(META), { state: 'ok', rules: [], requiredChecks: [] }, { state: 'unprotected' }).filter(f => f.severity === 'drift')), ['REQUIRED_CHECKS_MISSING', 'BRANCH_UP_TO_DATE_MISMATCH']);
   assert.deepEqual(checkProtection(profile(META), { state: 'unreadable' }, { state: 'unreadable' }).map(f => f.check), ['PROTECTION_UNVERIFIABLE']);
   assert.deepEqual(checkProtection(profile(META), na, na).map(f => f.check), ['PROTECTION_MISSING']);
 });
@@ -461,11 +461,11 @@ test('protection: an unreadable mechanism turns missing required checks into a n
   assert.deepEqual(fe.map(f => [f.check, f.severity]), [['PROTECTION_UNVERIFIABLE', 'note']]);
   assert.match(fe[0].message, /classic branch protection/);
   assert.deepEqual(checkProtection(profile(FE), { state: 'unreadable' }, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['PROTECTION_UNVERIFIABLE']);
-  assert.deepEqual(checkProtection(profile(FE), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'PROTECTION_MECHANISM'], 'both readable and still missing: real drift');
+  assert.deepEqual(checkProtection(profile(FE), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'BRANCH_UP_TO_DATE_MISMATCH', 'PROTECTION_MECHANISM'], 'both readable and still missing: real drift');
 });
 
 test('protection: every required check of the frontend and KB rulesets must be enforced (.github#390, .github#399)', () => {
-  const live = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks'], requiredChecks: FE_CHECKS };
+  const live = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks'], requiredChecks: FE_CHECKS, upToDate: true };
   assert.deepEqual(checkProtection(profile(FE), live, { state: 'unreadable' }), []);
   const fewer = checkProtection(profile(FE), { ...live, requiredChecks: ['frontend-ci', 'semgrep'] }, { state: 'unprotected' });
   assert.deepEqual(checks(fewer), ['REQUIRED_CHECKS_MISSING']);
@@ -473,6 +473,62 @@ test('protection: every required check of the frontend and KB rulesets must be e
   const kb = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request', 'required_status_checks'], requiredChecks: ['docs-check'] };
   assert.deepEqual(checkProtection(profile(KB), kb, { state: 'unprotected' }), []);
   assert.deepEqual(checks(checkProtection(profile(KB), { ...kb, requiredChecks: [] }, { state: 'unprotected' })), ['REQUIRED_CHECKS_MISSING']);
+});
+
+test('protection: an enforced check that is not in the registry is drift; a private repository shows only the count (.github#400)', () => {
+  const open = { state: 'unprotected' };
+  const meta = { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures', 'new-check'], upToDate: true };
+  const extra = checkProtection(profile(META), meta, open);
+  assert.deepEqual(extra.map(f => [f.check, f.severity]), [['REQUIRED_CHECKS_UNREGISTERED', 'drift']]);
+  assert.match(extra[0].message, /enforced on master but not in requiredChecks: new-check\.$/);
+  // the finding is written to an Issue of this public repository
+  const fe = checkProtection(profile(FE), { ...meta, requiredChecks: [...FE_CHECKS, 'hidden-one'] }, { state: 'ok', requiredChecks: ['hidden-one', 'hidden-two'], upToDate: false });
+  assert.deepEqual(checks(fe), ['REQUIRED_CHECKS_UNREGISTERED']);
+  assert.match(fe[0].message, /not in requiredChecks: 2 \(/);
+  assert.doesNotMatch(JSON.stringify(fe), /hidden-/);
+  const both = checkProtection(profile(META), { ...meta, requiredChecks: ['renamed'] }, open);
+  assert.deepEqual(checks(both), ['REQUIRED_CHECKS_MISSING', 'REQUIRED_CHECKS_UNREGISTERED']);
+  // what is enforced for sure is reported even when the other mechanism is unreadable
+  assert.deepEqual(checks(checkProtection(profile(META), { ...meta, requiredChecks: ['renamed'] }, { state: 'unreadable' })), ['REQUIRED_CHECKS_UNREGISTERED', 'PROTECTION_UNVERIFIABLE']);
+});
+
+test('protection: the up-to-date rule is compared with requireUpToDateBranch in both directions (.github#400)', () => {
+  const open = { state: 'unprotected' };
+  const live = (requiredChecks, upToDate) => ({ state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks, upToDate });
+  const off = checkProtection(profile(FE), live(FE_CHECKS, false), open);
+  assert.deepEqual(off.map(f => [f.check, f.severity]), [['BRANCH_UP_TO_DATE_MISMATCH', 'drift']]);
+  assert.match(off[0].message, /^Registry says requireUpToDateBranch: true but master does not require/);
+  const on = checkProtection(profile(KB), live(['docs-check'], true), open);
+  assert.deepEqual(on.map(f => [f.check, f.severity]), [['BRANCH_UP_TO_DATE_MISMATCH', 'drift']]);
+  assert.match(on[0].message, /^Registry says requireUpToDateBranch: false but master requires/);
+  assert.deepEqual(checkProtection(profile(KB), live(['docs-check'], false), open), []);
+  assert.deepEqual(checkProtection(profile(FE), live(FE_CHECKS, false), { state: 'ok', requiredChecks: ['frontend-ci'], upToDate: true }), [], 'either mechanism is enough');
+  const hidden = checkProtection(profile(FE), live(FE_CHECKS, false), { state: 'unreadable' });
+  assert.deepEqual(hidden.map(f => [f.check, f.severity]), [['PROTECTION_UNVERIFIABLE', 'note']]);
+  assert.match(hidden[0].message, /up to date/);
+  assert.deepEqual(checks(checkProtection(profile(KB), live(['docs-check'], true), { state: 'unreadable' })), ['BRANCH_UP_TO_DATE_MISMATCH']);
+});
+
+test('visibility: a difference from the registry is drift in both directions (.github#400)', async () => {
+  assert.deepEqual(checkVisibility(profile(META), 'public'), []);
+  assert.deepEqual(checkVisibility(profile(FE), 'private'), []);
+  for (const [name, live] of [[FE, 'public'], [META, 'private'], [FE, 'internal']]) {
+    const found = checkVisibility(profile(name), live);
+    assert.deepEqual(found.map(f => [f.check, f.severity]), [['VISIBILITY_MISMATCH', 'drift']]);
+    assert.match(found[0].message, new RegExp(`Registry says visibility ${profile(name).visibility} but the repository is ${live}`));
+  }
+  const report = await audit({ source: fakeSource({ repositoryVisibility: async () => 'public' }), repositories: [FE, META] });
+  assert.deepEqual(report.repositories.map(r => checks(r.findings)), [['VISIBILITY_MISMATCH'], []]);
+  const unread = await audit({ source: fakeSource({ repositoryVisibility: async () => { throw new Error('GET x -> 404'); } }), repositories: [FE] });
+  assert.equal(unread.repositories[0].status, 'UNREADABLE');
+});
+
+test('protection: the note for an unavailable record asks for the ruleset, not for a plan upgrade (.github#400)', () => {
+  const [note] = checkProtection(profile(BE), { state: 'unreadable' }, { state: 'unreadable' });
+  assert.equal(note.check, 'PROTECTION_UNAVAILABLE');
+  assert.doesNotMatch(note.message + note.remediation, /plan|Upgrade/);
+  assert.match(note.remediation, /^Create the ruleset/);
+  assert.doesNotMatch(checkMergedPastRed(profile(BE), [{ number: 1, failed: ['x'] }])[0].remediation, /plan|upgrade/i);
 });
 
 test('release tags: a missing or incomplete tag ruleset is drift, an unreadable one is a note (.github#390)', () => {
@@ -582,8 +638,9 @@ function fakeSource(over = {}) {
     // production state (.github#254): FE and .github run the tagged V1; no release plan is needed
     productionState: async () => ({ sha: V1, label: 'test' }),
     releasePlan: async () => { throw new Error('a tagged production SHA needs no release plan'); },
-    branchRules: async repo => (repo === META ? { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'] } : repo === FE ? { state: 'ok', rules: [], requiredChecks: [] } : na),
-    classicProtection: async repo => (repo === FE ? { state: 'ok', requiredChecks: FE_CHECKS } : repo === META ? { state: 'unprotected' } : na),
+    branchRules: async repo => (repo === META ? { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['evaluate-fixtures'], upToDate: true } : repo === FE ? { state: 'ok', rules: [], requiredChecks: [] } : na),
+    classicProtection: async repo => (repo === FE ? { state: 'ok', requiredChecks: FE_CHECKS, upToDate: true } : repo === META ? { state: 'unprotected' } : na),
+    repositoryVisibility: async repo => (repo === META ? 'public' : 'private'),
     tagRulesets: async repo => { assert.equal(repo, FE, 'read only where the registry asks for it'); return { state: 'ok', rulesets: [TAG_RULESET] }; },
     openIssues: async () => [],
     closedIssuesWithOpenPrs: async () => [],
@@ -698,9 +755,9 @@ test('audit: any read failure makes the repository UNREADABLE with no findings',
 const releaseFacts = (tags, { status = 'ahead', released = tags.map(t => t.name) } = {}) => ({
   tags, latestStatus: tags.length ? status : null, releases: new Map(tags.slice(0, RELEASE_TAGS_CHECKED).map(t => [t.name, released.includes(t.name) ? { draft: false } : null])),
 });
-// .github: push to master; FE: deployment_status (release-on-production.yml); the test helper passes the caller files
+// .github: push to master; FE: release.yml started by hand (workflow_dispatch); the test helper passes the caller files
 const pushCaller = { path: '.github/workflows/release-on-master.yml', text: `on:\n  push:\n    branches: [master]\njobs:\n  release:\n${releaseUses(V1, 'v1.0.0')}` };
-const deployCaller = { path: '.github/workflows/release-on-production.yml', text: `on:\n  deployment_status:\njobs:\n  release:\n${releaseUses(V1, 'v1.0.0')}` };
+const deployCaller = { path: '.github/workflows/release.yml', text: `on:\n  workflow_dispatch:\njobs:\n  release:\n${releaseUses(V1, 'v1.0.0')}` };
 const callerFiles = [pushCaller, deployCaller];
 const caller = extractPins(callerFiles);
 
@@ -721,7 +778,7 @@ test('release: a strategy other than none needs a caller of the reusable release
     assert.deepEqual(missing.map(f => [f.check, f.severity]), [['RELEASE_CALLER_MISSING', 'drift']], name);
   }
   assert.match(checkRelease(profile(META), [], tagged)[0].remediation, /caller-release-integration\.yml/);
-  assert.match(checkRelease(profile(BE), [], tagged)[0].remediation, /deployment_status workflow .*release-on-production\.yml.* or a job after the successful deploy in the deploy workflow/);
+  assert.match(checkRelease(profile(BE), [], tagged)[0].remediation, /a job in the release workflow before the production build \(like chipin-frontend \.github\/workflows\/release\.yml\) or a job after the successful deploy in the deploy workflow/);
   // a shared action or another reusable workflow is not a release caller
   const other = extractPins([workflow(uses('completion-action', V1, 'v1.0.0'), `    uses: ChipIn-one/.github/.github/workflows/pr-gate.yml@${V1} # v1.0.0`)]);
   assert.deepEqual(checks(checkRelease(profile(FE), other, tagged)), ['RELEASE_CALLER_MISSING']);
@@ -831,7 +888,7 @@ test('production release: tagged, untagged NO_RELEASE (note), pending release or
   const pending = checkProductionRelease(profile(FE), { ...at, plan: planOf('PLANNED', 'Impact patch over 1 pull request(s) since v1.1.0: create tag v1.1.1') });
   assert.deepEqual(pending.map(f => [f.check, f.severity]), [['RELEASE_PRODUCTION_UNTAGGED', 'drift']]);
   assert.match(pending[0].message, /Production \(Production deployment 7\) runs eeeeeee, which has no vX\.Y\.Z tag, and the release plan is PLANNED: Impact patch/);
-  assert.match(pending[0].remediation, /^Re-run all jobs of the release caller run for the deploy of eeeeeee \(chipin-frontend release-on-production\.yml, chipin-backend release-after-deploy\.yml\) at its current pin, or raise the pin; if the caller skips it as a rollback of the previous production commit, the next forward deploy releases it\. The audit plans with the current engine/);
+  assert.match(pending[0].remediation, /^Re-run all jobs of the release caller run for the deploy of eeeeeee \(chipin-frontend release\.yml, chipin-backend release-after-deploy\.yml\) at its current pin, or raise the pin; if the caller skips it as a rollback of the previous production commit, the next forward deploy releases it\. The audit plans with the current engine/);
   assert.doesNotMatch(pending[0].remediation, /release\.mjs apply/);
   const young = checkProductionRelease(profile(FE), { ...at, successAt: new Date(Date.now() - 10 * 60_000).toISOString(), plan: planOf('PLANNED') });
   assert.deepEqual(young.map(f => [f.check, f.severity]), [['RELEASE_PRODUCTION_PENDING', 'note']], 'grace: the release caller may still be running');
@@ -1131,7 +1188,12 @@ test('GitHubConformanceSource maps API answers and classifies protection errors'
   assert.equal(await src.repoFile('R', 'missing', 'dev'), null);
   assert.deepEqual(await src.tags(), [{ name: 'v1.0.0', sha: V1 }]);
   answers.set(`/repos/R/rules/branches/b`, [{ type: 'pull_request' }, { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci' }] } }]);
-  assert.deepEqual(await src.branchRules('R', 'b'), { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['ci'] });
+  assert.deepEqual(await src.branchRules('R', 'b'), { state: 'ok', rules: ['pull_request', 'required_status_checks'], requiredChecks: ['ci'], upToDate: false });
+  const strict = (contexts, on = true) => ({ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: on, required_status_checks: contexts.map(context => ({ context })) } });
+  answers.set('/repos/R/rules/branches/b', [strict(['ci'], false), strict(['other'])]);
+  assert.equal((await src.branchRules('R', 'b')).upToDate, true);
+  answers.set('/repos/R/rules/branches/b', [strict(['ci'], false), strict([])]);
+  assert.equal((await src.branchRules('R', 'b')).upToDate, false, 'GitHub applies the rule only together with a required check');
   answers.set('/repos/R/rules/branches/b', new Error('GET x -> 403: {"message":"Upgrade to GitHub Pro or make this repository public"}'));
   assert.equal((await src.branchRules('R', 'b')).state, 'unavailable');
   answers.set('/repos/R/rules/branches/b', new Error('GET x -> 403: {"message":"Resource not accessible"}'));
@@ -1139,7 +1201,15 @@ test('GitHubConformanceSource maps API answers and classifies protection errors'
   answers.set('/repos/R/branches/b/protection', new Error('GET x -> 404: {"message":"Branch not protected"}'));
   assert.equal((await src.classicProtection('R', 'b')).state, 'unprotected');
   answers.set('/repos/R/branches/b/protection', { required_status_checks: { contexts: ['a'], checks: [{ context: 'b' }] } });
-  assert.deepEqual(await src.classicProtection('R', 'b'), { state: 'ok', requiredChecks: ['a', 'b'] });
+  assert.deepEqual(await src.classicProtection('R', 'b'), { state: 'ok', requiredChecks: ['a', 'b'], upToDate: false });
+  answers.set('/repos/R/branches/b/protection', { required_status_checks: { strict: true, contexts: ['a'] } });
+  assert.equal((await src.classicProtection('R', 'b')).upToDate, true);
+  answers.set('/repos/R/branches/b/protection', { required_status_checks: { strict: true, contexts: [], checks: [] } });
+  assert.equal((await src.classicProtection('R', 'b')).upToDate, false);
+  answers.set('/repos/R', { visibility: 'private' });
+  assert.equal(await src.repositoryVisibility('R'), 'private');
+  answers.set('/repos/R', {});
+  await assert.rejects(src.repositoryVisibility('R'), /visibility of R unreadable/);
 });
 
 test('GitHubConformanceSource.checkRuns falls back to Actions jobs when a PAT cannot read check runs', async () => {

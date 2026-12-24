@@ -259,8 +259,8 @@ export const RELEASE_TAGS_CHECKED = 5;
 // promotion-merge releases from the promotion branch; integration-merge and deploy-tag (the deployed SHA comes from the
 // integration branch) from the integration branch
 // Triggers of the workflow file that calls release.yml, per registry trigger (any one is enough). production-deploy
-// accepts a deployment_status workflow (frontend), a workflow_run after the deploy, or a job inside the
-// workflow_dispatch deploy workflow (backend).
+// accepts a deployment_status workflow, a workflow_run after the deploy, or a job inside a workflow_dispatch
+// workflow (frontend release workflow, backend deploy workflow).
 export const RELEASE_CALLER_TRIGGERS = {
   'integration-merge': ['push'],
   'promotion-merge': ['push'],
@@ -277,7 +277,7 @@ export function checkRelease(profile, pins, facts, workflows = []) {
   }
   const findings = [];
   const callerShape = trigger === 'production-deploy'
-    ? 'a deployment_status workflow on the successful production deployment (like chipin-frontend .github/workflows/release-on-production.yml) or a job after the successful deploy in the deploy workflow'
+    ? 'a job in the release workflow before the production build (like chipin-frontend .github/workflows/release.yml) or a job after the successful deploy in the deploy workflow'
     : trigger === 'promotion-merge' ? 'templates/caller-release-promotion.yml' : 'templates/caller-release-integration.yml';
   const callerPaths = new Set(pins.filter(pin => pin.target === RELEASE_WORKFLOW).map(pin => pin.path));
   const expected = RELEASE_CALLER_TRIGGERS[trigger] ?? [];
@@ -360,7 +360,7 @@ export async function readProductionReleaseFacts(profile, source, tags) {
 }
 
 const RELEASE_CALLER_RUN = {
-  'deploy-tag': sha => `the release caller run for the deploy of ${sha} (chipin-frontend release-on-production.yml, chipin-backend release-after-deploy.yml)`,
+  'deploy-tag': sha => `the release caller run for the deploy of ${sha} (chipin-frontend release.yml, chipin-backend release-after-deploy.yml)`,
   'semver-by-impact': sha => `the release caller run for the push of ${sha} (.github release-on-master.yml)`,
 };
 function unverifiableRemediation(profile, facts) {
@@ -515,15 +515,22 @@ export function checkRouting(profile, agents, context, canon, contextPath = null
   return findings;
 }
 
+// The registry and GitHub must agree on `visibility` in both directions (.github#400).
+export function checkVisibility(profile, live) {
+  if (live === profile.visibility) return [];
+  return [finding('VISIBILITY_MISMATCH', 'drift', `Registry says visibility ${profile.visibility} but the repository is ${live}.`, 'Fix visibility in workflow-registry.yaml, or the repository setting if the change was a mistake; public-output.mjs decides by the registry what a public run may print.')];
+}
+
+// Compared with the registry in both directions (.github#400): required checks and the up-to-date rule.
 export function checkProtection(profile, rules, classic) {
-  const { protection, requiredChecks } = profile;
+  const { protection, requiredChecks, requireUpToDateBranch } = profile;
   const unavailable = s => s.state === 'unavailable';
   if (protection === 'unavailable') {
     // Any answer other than "upgrade required" (including 404 Branch not protected) proves the plan allows it.
     if (rules.state === 'ok' || classic.state === 'ok' || classic.state === 'unprotected') {
-      return [finding('PROTECTION_REGISTRY_STALE', 'drift', 'Registry says protection is unavailable but the API now answers (plan upgraded?).', 'Create the ruleset and set protection: ruleset in workflow-registry.yaml.')];
+      return [finding('PROTECTION_REGISTRY_STALE', 'drift', 'Registry says protection is unavailable but the API answers, so a ruleset can be set up.', 'Create the ruleset and set protection: ruleset in workflow-registry.yaml.')];
     }
-    return [finding('PROTECTION_UNAVAILABLE', 'note', 'Branch protection is unavailable on this plan (as recorded in the registry); required checks are advisory.', 'Upgrade to GitHub Team (#161), then create the ruleset.')];
+    return [finding('PROTECTION_UNAVAILABLE', 'note', 'The registry records branch protection as unavailable; required checks are advisory.', 'Create the ruleset and set protection: ruleset in workflow-registry.yaml (#161).')];
   }
   const enforced = new Set([...(rules.requiredChecks ?? []), ...(classic.requiredChecks ?? [])]);
   const readable = rules.state === 'ok' || classic.state === 'ok';
@@ -533,12 +540,27 @@ export function checkProtection(profile, rules, classic) {
     return [finding('PROTECTION_MISSING', 'drift', `Registry says ${protection} but neither a ruleset nor branch protection applies to ${profile.branches.integration}.`, 'Create the ruleset / protection with the registry required checks.')];
   }
   const findings = [];
+  const branch = profile.branches.integration;
   const missing = requiredChecks.filter(check => !enforced.has(check));
-  // The other mechanism may hide the enforcement: an unreadable answer is "unverifiable", never drift.
-  if (missing.length && (rules.state === 'unreadable' || classic.state === 'unreadable')) {
-    return [finding('PROTECTION_UNVERIFIABLE', 'note', `Required checks (${missing.join(', ')}) were not found, but the audit token cannot read ${rules.state === 'unreadable' ? 'rulesets' : 'classic branch protection'}.`, 'Grant the audit token administration:read or verify by hand.')];
+  const unregistered = [...enforced].filter(check => !requiredChecks.includes(check));
+  const upToDate = Boolean(rules.upToDate || classic.upToDate);
+  // Findings end up in a public drift Issue: an unregistered check name of a private repository is not public yet.
+  const extra = unregistered.length ? [finding('REQUIRED_CHECKS_UNREGISTERED', 'drift',
+    `Required checks enforced on ${branch} but not in requiredChecks: ${profile.visibility === 'public' ? unregistered.join(', ') : `${unregistered.length} (names withheld: private repository)`}.`,
+    'Compare the ruleset / branch protection with requiredChecks: add the checks to the registry or stop requiring them.')] : [];
+  const unexpectedUpToDate = upToDate && !requireUpToDateBranch ? [finding('BRANCH_UP_TO_DATE_MISMATCH', 'drift',
+    `Registry says requireUpToDateBranch: false but ${branch} requires branches to be up to date before merging.`, 'Set requireUpToDateBranch: true in the registry or turn the rule off.')] : [];
+  // The other mechanism may hide the enforcement: an unreadable answer is "unverifiable", never drift. What is
+  // enforced for sure (extra checks, an unexpected up-to-date rule) is still reported.
+  const notFound = [...(missing.length ? [`Required checks (${missing.join(', ')})`] : []), ...(requireUpToDateBranch && !upToDate ? ['The rule that branches must be up to date'] : [])];
+  if (notFound.length && (rules.state === 'unreadable' || classic.state === 'unreadable')) {
+    return [...extra, ...unexpectedUpToDate, finding('PROTECTION_UNVERIFIABLE', 'note', `Not found: ${notFound.join('; ')}; the audit token cannot read ${rules.state === 'unreadable' ? 'rulesets' : 'classic branch protection'}.`, 'Grant the audit token administration:read or verify by hand.')];
   }
   if (missing.length) findings.push(finding('REQUIRED_CHECKS_MISSING', 'drift', `Required checks not enforced on ${profile.branches.integration}: ${missing.join(', ')}.`, 'Add them to the ruleset / branch protection or fix requiredChecks in the registry.'));
+  findings.push(...extra, ...unexpectedUpToDate);
+  if (requireUpToDateBranch && !upToDate) {
+    findings.push(finding('BRANCH_UP_TO_DATE_MISMATCH', 'drift', `Registry says requireUpToDateBranch: true but ${branch} does not require branches to be up to date before merging.`, 'Turn the rule on in the ruleset / branch protection or fix requireUpToDateBranch in the registry.'));
+  }
   const mechanism = rules.state === 'ok' && (rules.rules?.length ?? 0) > 0 ? 'ruleset' : 'protection';
   if (mechanism !== protection) findings.push(finding('PROTECTION_MECHANISM', 'note', `Registry says ${protection} but ${profile.branches.integration} is enforced by ${mechanism}.`, 'Align the registry or migrate the protection to a ruleset.'));
   if (protection === 'ruleset' && rules.state === 'ok' && rules.rules.length && !rules.rules.includes('pull_request')) {
@@ -584,7 +606,7 @@ export function checkMergedPastRed(profile, rows) {
   if (profile.protection !== 'unavailable' || !profile.requiredChecks.length) return [];
   const bad = rows.filter(r => r.failed.length);
   if (!bad.length) return [];
-  return [finding('MERGED_PAST_RED_CHECK', 'drift', `Merged into ${profile.branches.integration} with a failed required check in the last ${PERIOD_DAYS} days: ${bad.map(r => `PR #${r.number} (${r.failed.join(', ')})`).join('; ')}.`, 'Fix forward and upgrade the plan so required checks are enforced (#161).')];
+  return [finding('MERGED_PAST_RED_CHECK', 'drift', `Merged into ${profile.branches.integration} with a failed required check in the last ${PERIOD_DAYS} days: ${bad.map(r => `PR #${r.number} (${r.failed.join(', ')})`).join('; ')}.`, 'Fix forward and create the ruleset so required checks are enforced (#161).')];
 }
 
 // Early close guard (.github#181). For the strategies whose completion waits for production (production-merge,
@@ -654,6 +676,7 @@ export async function auditRepository(profile, source, shared) {
       ...await checkPins(profile, pins, source, shared.tags),
       ...checkDependabot(profile, profile.capabilities.dependabot === 'required' ? await source.repoFile(profile.repository, '.github/dependabot.yml', ref) ?? await source.repoFile(profile.repository, '.github/dependabot.yaml', ref) : null),
       ...checkRouting(profile, routing ? await source.repoFile(profile.repository, 'AGENTS.md', ref) : null, routing && contextPath ? await source.repoFile(profile.repository, contextPath, ref) : null, shared.routingCanon, contextPath),
+      ...checkVisibility(profile, await source.repositoryVisibility(profile.repository)),
       ...checkProtection(profile, await source.branchRules(profile.repository, ref), await source.classicProtection(profile.repository, ref)),
       ...checkReleaseTagProtection(profile, profile.release.tagProtection ? await source.tagRulesets(profile.repository) : null),
       ...checkProjectPullRequests(profile, shared.projectPullRequests),
@@ -963,17 +986,26 @@ export class GitHubConformanceSource {
   }
   // the release engine's own plan for the production SHA (read-only)
   async releasePlan(profile, sha) { return planRelease(githubStore(this.client, profile.repository), { repository: profile.repository, profile, ref: sha }); }
+  async repositoryVisibility(repository) {
+    const visibility = (await this.client.request(`/repos/${repository}`))?.visibility;
+    if (typeof visibility !== 'string') throw new Error(`visibility of ${repository} unreadable`);
+    return visibility;
+  }
+  // upToDate: the strict policy counts only together with a required check, as GitHub applies it
   async branchRules(repository, branch) {
     try {
       const rules = await this.client.request(`/repos/${repository}/rules/branches/${encodeURIComponent(branch)}`);
-      const requiredChecks = rules.filter(r => r.type === 'required_status_checks').flatMap(r => (r.parameters?.required_status_checks ?? []).map(c => c.context));
-      return { state: 'ok', rules: rules.map(r => r.type), requiredChecks };
+      const checkRules = rules.filter(r => r.type === 'required_status_checks');
+      const requiredChecks = checkRules.flatMap(r => (r.parameters?.required_status_checks ?? []).map(c => c.context));
+      const upToDate = checkRules.some(r => r.parameters?.strict_required_status_checks_policy === true && r.parameters.required_status_checks?.length > 0);
+      return { state: 'ok', rules: rules.map(r => r.type), requiredChecks, upToDate };
     } catch (error) { return { state: notAvailable(error) ? 'unavailable' : 'unreadable' }; }
   }
   async classicProtection(repository, branch) {
     try {
       const p = await this.client.request(`/repos/${repository}/branches/${encodeURIComponent(branch)}/protection`);
-      return { state: 'ok', requiredChecks: [...(p.required_status_checks?.contexts ?? []), ...(p.required_status_checks?.checks ?? []).map(c => c.context)] };
+      const requiredChecks = [...(p.required_status_checks?.contexts ?? []), ...(p.required_status_checks?.checks ?? []).map(c => c.context)];
+      return { state: 'ok', requiredChecks, upToDate: p.required_status_checks?.strict === true && requiredChecks.length > 0 };
     } catch (error) {
       if (notAvailable(error)) return { state: 'unavailable' };
       if (/404/.test(String(error.message)) && /Branch not protected/.test(String(error.message))) return { state: 'unprotected' };

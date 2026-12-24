@@ -346,7 +346,7 @@ function normalizeRepository(record, index) {
   const where = `repositories[${index}]`;
   assertKeys(where, record,
     ['repository', 'kind', 'visibility', 'owner', 'branches', 'deploymentProfile', 'completion', 'protection', 'requiredChecks', 'release'],
-    ['capabilities', 'productionEvidence', 'completionRunner']);
+    ['capabilities', 'productionEvidence', 'completionRunner', 'requireUpToDateBranch']);
   assertString(`${where}.repository`, record.repository, REPOSITORY);
   assertEnum(`${where}.kind`, record.kind, KINDS);
   assertEnum(`${where}.visibility`, record.visibility, VISIBILITY);
@@ -454,6 +454,14 @@ function normalizeRepository(record, index) {
     fail('REGISTRY_VALUE', `${where}: completionRunner org-sweep needs capabilities.completion "automatic" on a code or docs repository`);
   }
 
+  // requireUpToDateBranch (.github#400, optional, default false as in GitHub): a branch must be up to date before it
+  // merges. GitHub applies the rule only together with a required check, so `true` needs an enforced one.
+  const { requireUpToDateBranch = false } = record;
+  if (typeof requireUpToDateBranch !== 'boolean') fail('REGISTRY_VALUE', `${where}.requireUpToDateBranch must be true or false`);
+  if (requireUpToDateBranch && (record.protection === 'unavailable' || !record.requiredChecks.length)) {
+    fail('REGISTRY_VALUE', `${where}.requireUpToDateBranch: true needs requiredChecks and protection other than unavailable`);
+  }
+
   const deepFreeze = value => (value && typeof value === 'object' ? Object.freeze(value) : value);
   return Object.freeze({
     repository: record.repository,
@@ -472,6 +480,7 @@ function normalizeRepository(record, index) {
     ...(productionEvidence ? { productionEvidence: deepFreeze(productionEvidence) } : {}),
     protection: record.protection,
     requiredChecks: deepFreeze([...record.requiredChecks]),
+    requireUpToDateBranch,
     // tagProtection and productionSource only when declared, so the other release blocks keep their exact shape
     release: deepFreeze({ strategy: record.release.strategy, trigger, tagPrefix, ...(tagProtection ? { tagProtection } : {}), ...(productionSource ? { productionSource } : {}) }),
     capabilities: deepFreeze(capabilities),
