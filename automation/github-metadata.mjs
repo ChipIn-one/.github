@@ -109,11 +109,14 @@ const READ_RETRY_DELAYS_MS = Object.freeze([1000, 3000]);
 /** GitHub's documented wait for a rate limit answer that names no time. */
 const RATE_LIMIT_WAIT_MS = 60_000;
 /**
- * What one client may lose to failed reads and the waits after them, over its whole life; parallel requests share the
- * time. Room for one read with three timeouts or one 60 s rate limit, and well inside the shortest job (5 minutes for
- * the jobs that repeat reads). Past it a read fails at once instead of sleeping.
+ * What one client may lose to failed reads and the waits after them, over its whole life: it never refills, and parallel
+ * requests share the time. Room for one read with three timeouts or one 60 s rate limit. Past it a read fails at once
+ * instead of sleeping. The budget is per client, so a short job with several clients gives each a smaller one
+ * (development-link.mjs).
  */
 export const READ_RETRY_BUDGET_MS = 90_000;
+/** For the scans of all repositories (conformance, relationships): hundreds of reads by one client in jobs of 15 minutes and more. */
+export const LONG_SCAN_RETRY_BUDGET_MS = 5 * 60_000;
 /** Marks the error of a read that this client gave up on: a caller with its own retry must not start over for it. */
 export const READ_GAVE_UP = /\(read failed after \d+ attempts?\b/;
 
@@ -214,6 +217,8 @@ export class GitHubClient {
     this.fetchImpl = fetchImpl;
     this.#options = { attempts, timeoutMs, budgetMs, wait, now, timeoutSignal };
   }
+  /** Time lost so far to failed reads and the waits after them. */
+  get lostMs() { return this.#lostMs; }
   // Time from..to that no other failed request of this client already counted.
   #uncounted(from, to) { return Math.max(0, to - Math.max(from, this.#lostUntil)); }
   #lose(from, to) {
@@ -488,7 +493,10 @@ export function partitionIssueProjectItems(rows) {
  */
 export const PROJECT_PAGE_RETRY_DELAYS_MS = Object.freeze([100, 250, 500, 1000, 2000, 4000]);
 
-/** Wall-clock budget of one whole Project read (all pages, retries and growth re-reads). */
+/**
+ * Budget of one whole Project read (all pages, phantom retries and growth re-reads). What the client itself loses to
+ * failed requests and waits has its own budget and is not counted here, else one rate limit wait would end the read.
+ */
 export const PROJECT_READ_DEADLINE_MS = 60_000;
 
 /**
@@ -515,15 +523,17 @@ function projectReadError(code, message) {
 }
 
 /**
- * One budget for a whole Project read: `deadline` is an absolute time from `now()`.
+ * One budget for a whole Project read through `client`: `spent()` is the time since now without the client's own losses.
  * Options: { deadlineMs = PROJECT_READ_DEADLINE_MS, now = Date.now }.
  */
-export function projectReadBudget({ deadlineMs = PROJECT_READ_DEADLINE_MS, now = Date.now } = {}) {
-  return { deadline: now() + deadlineMs, deadlineMs, now };
+export function projectReadBudget(client, { deadlineMs = PROJECT_READ_DEADLINE_MS, now = Date.now } = {}) {
+  const clock = () => now() - (client.lostMs ?? 0);
+  const started = clock();
+  return { deadlineMs, spent: () => clock() - started };
 }
 
 function assertWithinBudget(budget, extraMs = 0) {
-  if (budget && budget.now() + extraMs > budget.deadline) {
+  if (budget && budget.spent() + extraMs > budget.deadlineMs) {
     throw projectReadError("PROJECT_READ_DEADLINE", `Project read exceeded its ${budget.deadlineMs} ms budget`);
   }
 }
@@ -557,7 +567,7 @@ export async function readProjectItemsPage(client, query, variables, {
 }
 
 export async function readProjectSnapshot(client, config, options = {}) {
-  const budget = projectReadBudget(options);
+  const budget = projectReadBudget(client, options);
   return rereadGrownList(() => readProjectSnapshotOnce(client, config, { ...options, budget }));
 }
 
@@ -647,7 +657,7 @@ async function readProjectSnapshotOnce(client, config, options) {
  * Options: { deadlineMs, now } of projectReadBudget.
  */
 export async function readProjectSchema(client, config, options = {}) {
-  const budget = projectReadBudget(options);
+  const budget = projectReadBudget(client, options);
   const name = `Project #${config.project.number}`;
   const fields = [];
   let projectId = null;

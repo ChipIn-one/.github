@@ -267,6 +267,8 @@ test('readIssueSnapshot: closed-only blockers need no GraphQL read and carry no 
 
 test('readIssueSnapshot: transient blocker Project read failures are rethrown, never dependency blockers', async () => {
   const rest = [restBlocker(FE, 490, 'open')];
+  const offline = new GitHubClient('t', async () => { throw new TypeError('fetch failed'); }, { attempts: 1 });
+  await assert.rejects(readIssueSnapshot(snapshotClient({ blockedBy: rest, graphql: () => offline.graphql('query { x }', {}) }), FE, 493), { code: 'FETCH_FAILED' });
   const transportError = Object.assign(new Error('TRANSPORT_ERROR'), { code: 'TRANSPORT_ERROR' });
   for (const failure of [new Error('GraphQL -> 502: <html>bad gateway</html>'), new Error('GraphQL -> 429: slow down'), transportError,
     Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }), new Error('You have exceeded a secondary rate limit')]) {
@@ -641,6 +643,18 @@ test('an edge whose write lost its answer: the read-back decides whether it is w
   const lost = extra => Object.assign(new Error('GraphQL: fetch failed (ECONNRESET)'), { transient: true }, extra);
   assert.deepEqual(await run(lost(), true), { writes: 1, blockers: 0, written: true }, 'it was written: not repeated, not a failure');
   assert.deepEqual(await run(lost(), false), { writes: 2, blockers: 0, written: true }, 'it was not written: once more');
+  // write 1 applied but its answer was lost, the first read-back is stale, write 2 is refused, the second one shows the edge
+  const stale = new MemoryStore();
+  stale.add(`${FE}#1`, { body: deps(`Blocked by: ${BE}#2`) }); stale.add(`${BE}#2`);
+  let writes = 0;
+  stale.addEdge = async edge => {
+    writes += 1;
+    if (writes === 1) throw lost();
+    stale.blockedBy.add(`${edge.issue}>${edge.blocker}`);
+    throw new Error('Blocking issue has already been taken');
+  };
+  const row = find(await reconcile({ store: stale, mode: 'apply', notify: false }), `${FE}#1`);
+  assert.deepEqual([writes, row.blockers, row.added], [2, [], [`blocked_by|${FE}#1|${BE}#2`]]);
   assert.deepEqual(await run(new Error('GraphQL -> 403: forbidden'), false), { writes: 1, blockers: 2, written: false }, 'refused');
   assert.deepEqual(await run(lost({ retryAfterMs: 60000 }), false), { writes: 1, blockers: 2, written: false }, 'rate limit: the next run');
 });

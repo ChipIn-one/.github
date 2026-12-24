@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { GitHubClient } from './github-metadata.mjs';
+import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS } from './github-metadata.mjs';
 import { inertText } from './inert-text.mjs';
 import { isKnownAccount } from './known-accounts.mjs';
 import { isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
@@ -461,14 +461,14 @@ export async function applyPlan(plan, node, { store, reader, writeText = true })
     };
     for (const edge of plan.add) await write(edge);
     let present = await readBack();
-    // A lost answer is not a lost write: the read-back decides. An edge it does not show is written once more, unless
-    // GitHub refused it or asked to wait (the next run writes it then).
+    // A lost answer is not a lost write: the read-back decides, also when the write itself was refused (an edge that
+    // exists already). A missing edge is written once more, unless GitHub refused it or asked to wait (then the next run).
     const again = plan.add.filter(({ key }) => !present.has(key) && failures.get(key)?.transient === true && failures.get(key).retryAfterMs === undefined);
     for (const edge of again) await write(edge);
     if (again.length) present = await readBack();
     for (const { key } of plan.add) {
       const failure = failures.get(key);
-      if (!failure || (failure.transient === true && present.has(key))) result.added.push(key);
+      if (!failure || present.has(key)) result.added.push(key);
       else result.blockers.push(`Write failed for ${key}: ${failure.message}`);
       if (!present.has(key)) result.blockers.push(`READBACK_MISMATCH: ${key} is not present after the write.`);
     }
@@ -649,7 +649,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
   if (args.apply && (args.activate !== ACTIVATION || env.CHIPIN_RELATIONSHIPS_WRITE !== '1')) {
     throw new RelationshipError('NOT_ACTIVATED', `apply requires --activate ${ACTIVATION} and CHIPIN_RELATIONSHIPS_WRITE=1`);
   }
-  const store = overrides.store ?? new GitHubNativeStore(new GitHubClient(env.GITHUB_TOKEN));
+  const store = overrides.store ?? new GitHubNativeStore(new GitHubClient(env.GITHUB_TOKEN, undefined, { budgetMs: LONG_SCAN_RETRY_BUDGET_MS }));
   let result;
   if (args.command === 'reconcile') {
     result = await reconcile({ store, mode: args.apply ? 'apply' : 'plan', repositories: args.repositories.length ? args.repositories : null, writeText: args.textSync });

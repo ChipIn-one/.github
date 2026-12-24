@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { GitHubClient, projectReadBudget, readProjectItemsPage, rereadGrownList } from './github-metadata.mjs';
+import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS, projectReadBudget, readProjectItemsPage, rereadGrownList } from './github-metadata.mjs';
 import { isKnownAccount } from './known-accounts.mjs';
 import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
@@ -994,7 +994,7 @@ export class GitHubConformanceSource {
     } catch (error) { return { state: notAvailable(error) ? 'unavailable' : 'unreadable' }; }
   }
   async projectPullRequests() {
-    const budget = projectReadBudget(this.pageRetry);
+    const budget = projectReadBudget(this.client, this.pageRetry);
     return rereadGrownList(() => this.#projectPullRequestsOnce(budget));
   }
   async #projectPullRequestsOnce(budget) {
@@ -1175,7 +1175,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
   }
   const write = overrides.writeFile ?? writeFile;
   if (command === 'audit') {
-    const source = overrides.source ?? new GitHubConformanceSource(new GitHubClient(env.GITHUB_TOKEN));
+    const source = overrides.source ?? new GitHubConformanceSource(new GitHubClient(env.GITHUB_TOKEN, undefined, { budgetMs: LONG_SCAN_RETRY_BUDGET_MS }));
     const full = await audit({ source, repositories: opt.repositories.length ? opt.repositories : null });
     if (opt['full-report']) await write(opt['full-report'], JSON.stringify(full, null, 2) + '\n', { mode: 0o600 });
     const report = isPublicRun(env) ? publicReport(full) : full;

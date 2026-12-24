@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readOpenFrontendIssues } from "./frontend-production-completion.mjs";
-import { GitHubClient, READ_GAVE_UP, READ_RETRY_BUDGET_MS, REQUEST_TIMEOUT_MS, isGraphqlRead } from "./github-metadata.mjs";
+import { readInProgressOptIn } from "./development-link.mjs";
+import { GitHubClient, READ_GAVE_UP, READ_RETRY_BUDGET_MS, REQUEST_TIMEOUT_MS, isGraphqlRead, readProjectSnapshot } from "./github-metadata.mjs";
+import { main as relationships } from "./relationships.mjs";
 import { OwnError, WITHHELD, visibleErrorText } from "./public-output.mjs";
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
@@ -47,7 +49,7 @@ const okFor = (name) => ok(name === "GraphQL query" ? { data: { v: 1 } } : { v: 
 test("a read is repeated after every kind of temporary failure and then succeeds", async () => {
   const failures = {
     "connection reset": reset(), "connect timeout": new TypeError("fetch failed", { cause: coded("UND_ERR_CONNECT_TIMEOUT") }),
-    "no cause": new TypeError("fetch failed"), "timeout": timeout(), "abort": new DOMException("aborted", "AbortError"),
+    "no cause": new TypeError("fetch failed"), "bare terminated": new TypeError("terminated"), "timeout": timeout(), "abort": new DOMException("aborted", "AbortError"),
     "body breaks off": brokenBody(), "error body breaks off": brokenBody(500),
     502: answer(502, "<html>"), 503: answer(503), 504: answer(504), 429: answer(429, "slow", { "retry-after": "2" }),
     "403 secondary": answer(403, '{"message":"You have exceeded a secondary rate limit"}'),
@@ -177,11 +179,40 @@ test("the budget belongs to the client: later reads do not add up to an endless 
   const limited = setup([answer(429, "", { "retry-after": "60" }), ok()]);
   await limited.client.request("/a");
   assert.ok(limited.waits[0] <= READ_RETRY_BUDGET_MS);
+  const twice = setup([answer(429, "", { "retry-after": "60" }), ok(), answer(429, "", { "retry-after": "60" })]);
+  await twice.client.request("/a");
+  assert.match((await caught(twice.client.request("/b"))).message, /after 1 attempt: the next needs a wait of 60 s, past the retry budget/);
+  assert.deepEqual([twice.calls.length, twice.waits, twice.client.lostMs], [3, [60_000], 60_000], "the first wait counts");
   // parallel: both are refused at the same moment and wait the same minute
   let requests = 0;
   const parallel = setup([() => { requests += 1; return requests <= 2 ? answer(429, "", { "retry-after": "60" })() : ok()(); }], { now: () => NOW });
   await Promise.all([parallel.client.request("/a"), parallel.client.request("/b")]);
   assert.deepEqual(parallel.waits, [60_000, 60_000]);
+});
+
+test("a rate limit wait inside a Project read does not use up the time of that read, a slow Project still does", async () => {
+  const page = (number, last) => ({ data: { organization: { projectV2: { id: "P", fields: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] },
+    items: { totalCount: 2, pageInfo: { hasNextPage: !last, endCursor: "c" }, nodes: [{ id: "I" + number }] } } } } });
+  const config = { organization: "ChipIn-one", project: { number: 5 } };
+  const run = (steps) => {
+    let clock = NOW;
+    const now = () => clock;
+    const { client, waits } = setup(steps.map(([ms, step]) => () => { clock += ms; return step(); }), { now, wait: async (ms) => { waits.push(ms); clock += ms; } });
+    return readProjectSnapshot(client, config, { now }).then((project) => [project.items.length, waits], (error) => error.code);
+  };
+  const limited = answer(429, "", { "retry-after": "60" });
+  assert.deepEqual(await run([[1000, ok(page(1))], [1000, limited], [1000, ok(page(2, true))]]), [2, [60_000]]);
+  assert.deepEqual(await run([[1000, limited], [1000, ok(page(1))], [1000, ok(page(2, true))]]), [2, [60_000]]);
+  assert.equal(await run([[61_000, ok(page(1))], [1000, ok(page(2, true))]]), "PROJECT_READ_DEADLINE");
+});
+
+test("the budgets of the scripts: 45 s for each development-link client, 5 minutes for the scans", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => answer(429, "", { "retry-after": "400" })());
+  const { client } = readInProgressOptIn({ CHIPIN_SET_IN_PROGRESS: "true", CHIPIN_PROJECT_STATUS_TOKEN: "t" }, {});
+  assert.match((await caught(client.graphql(QUERY, {}))).message, /past the retry budget of 45 s/);
+  const env = { GITHUB_TOKEN: "t" };
+  const scan = await caught(relationships(["declare", "--issue", "ChipIn-one/.github#1", "--blocked-by", "ChipIn-one/.github#2"], env));
+  assert.match(scan.message, /past the retry budget of 300 s/);
 });
 
 test("every attempt of every request has its own timeout signal", async () => {

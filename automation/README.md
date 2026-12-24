@@ -208,8 +208,10 @@ All scripts that create a `GitHubClient` (`github-metadata.mjs`) share its handl
   wrong while executing your query`. Any other answer fails at once.
 - **Rate limits:** the client waits as long as `Retry-After` says, else until `x-ratelimit-reset` when the limit is used up,
   else 60 s.
-- **Budget:** failed attempts and waits of one client may take 90 s together (`READ_RETRY_BUDGET_MS`). A wait that does not
-  fit is not started: the read fails at once and the error names the wait.
+- **Budget:** failed attempts and waits of one client may take 90 s together (`READ_RETRY_BUDGET_MS`). It never refills,
+  however long the client lives. A wait that does not fit is not started: the read fails at once and the error names the
+  wait. The scans of all repositories (`conformance.mjs`, `relationships.mjs`) have 5 minutes; each of the up to three
+  clients of `development-link.mjs` has 45 s, because its job ends after 5 minutes.
 - **Writes** (every other method, mutations, any GraphQL document that is not clearly a query) are sent once. A lost answer
   does not mean a lost write. After a rate limit the write did not run, but the checks the caller made before it are stale
   after the wait. Only a caller that reads the state again repeats a write: `relationships.mjs` (once, for an edge that the
@@ -237,7 +239,8 @@ and the metadata migration; the conformance PR scan) goes through
   short read or an empty Project. Only a caller passing `allowEmptyProject: true` accepts an empty
   first page, and no production caller does.
 - One whole read (all pages, phantom re-reads and growth re-reads) has a budget of
-  `PROJECT_READ_DEADLINE_MS` = 60 s; exceeding it fails with `PROJECT_READ_DEADLINE`.
+  `PROJECT_READ_DEADLINE_MS` = 60 s; exceeding it fails with `PROJECT_READ_DEADLINE`. Failed requests and waits of the
+  client are not counted; they have [their own budget](#github-client-396).
 - The completeness (`read N of totalCount`), Project identity and growth re-read checks still apply.
 
 Admission, intake and the In Progress writer do not read the items (#381): `readProjectSchema` requests
