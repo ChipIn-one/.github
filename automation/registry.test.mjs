@@ -92,7 +92,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     protection: 'ruleset',
     // the five checks of the live master ruleset (.github#390, .github#248)
     requiredChecks: ['frontend-ci', 'design-approval', 'semgrep', 'zizmor-gitleaks', 'admission'],
-    requireUpToDateBranch: true,
+    requireUpToDateBranch: false,
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v', tagProtection: 'ruleset' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
       relationships: 'required', completion: 'automatic', milestones: 'enabled',
