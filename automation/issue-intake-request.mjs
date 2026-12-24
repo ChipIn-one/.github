@@ -10,6 +10,8 @@ import {
 } from './issue-intake.mjs';
 import { assertFreshReceipt, requiredOwner } from './issue-admission.mjs';
 import { GitHubClient } from './github-metadata.mjs';
+import { inertJson, inertText } from './inert-text.mjs';
+import { ACTIONS_BOT, accountLogin } from './known-accounts.mjs';
 
 const REQUEST_SCHEMA_VERSION = 1;
 const BRIDGE_SCHEMA_VERSION = 1;
@@ -17,11 +19,14 @@ const REQUEST_TITLE_PREFIX = '[issue-intake]';
 const REQUEST_MARKER = 'chipin-issue-intake-request:v1';
 const QUEUE_MARKER = 'chipin-issue-intake-queued:v1';
 const RESULT_MARKER = 'chipin-issue-intake-result:v1';
-const QUEUE_COMMENT_AUTHOR = 'github-actions[bot]';
+const QUEUE_COMMENT_AUTHOR = ACTIONS_BOT;
 // A request whose read-back is still pending after this many PENDING results (about 3 hours with the
 // 30-minute retry drain) is reported BLOCKED so a permanent divergence reaches a human.
 export const MAX_PENDING_RETRIES = 6;
-const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
+// Narrower than the known accounts (known-accounts.mjs): only these may request an intake.
+export const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
+// The author of the control Issue as the API returns it.
+const isTrustedControlIssue = (issue) => TRUSTED_ACTORS.has(accountLogin(issue?.user));
 const ALLOWED_REQUEST_KEYS = new Set([
   'target',
   'issueType',
@@ -172,12 +177,12 @@ export function renderQueueComment(request) {
   };
   return [
     '<!-- ' + QUEUE_MARKER,
-    JSON.stringify(payload),
+    inertJson(payload),
     '-->',
     '### Canonical issue intake',
     '',
     '- Outcome: **QUEUED**',
-    '- Target: \`' + payload.target + '\`',
+    '- Target: ' + inertText(payload.target),
     '',
     'This validated request is durably queued. Canonical writes are performed only by the shared serialized intake drain.',
     '',
@@ -197,6 +202,7 @@ export function parseResultComment(body) {
 }
 
 export function pendingQueueItems(issue, comments) {
+  if (!isTrustedControlIssue(issue)) return [];
   const resultIds = new Set();
   const pendingResults = new Map();
   const queued = [];
@@ -414,27 +420,27 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
     '',
     `- Outcome: **${complete ? 'COMPLETE' : pending ? 'PENDING' : 'BLOCKED'}**`,
   ];
-  if (receipt?.request?.target) lines.push(`- Target: \`${receipt.request.target}\``);
+  if (receipt?.request?.target) lines.push(`- Target: ${inertText(receipt.request.target)}`);
   if (receipt?.request) {
     lines.push(
-      `- Requested: \`${receipt.request.issueType}\` / \`${receipt.request.priority}\` / severity \`${receipt.request.severity ?? 'none'}\``,
+      `- Requested: ${inertText(receipt.request.issueType)} / ${inertText(receipt.request.priority)} / severity ${inertText(receipt.request.severity ?? 'none')}`,
     );
   }
   if (receipt?.intake?.receipt) {
     lines.push(
-      `- Read-back: Type \`${receipt.intake.receipt.issueType ?? 'missing'}\`, Priority \`${field(receipt, 'Priority') ?? 'missing'}\`, Severity \`${field(receipt, 'Severity') ?? 'none'}\`, Milestone \`${receipt.intake.receipt.milestone ?? 'none'}\``,
-      `- Project #5: membership \`${receipt.intake.receipt.project?.membershipCount ?? 'unreadable'}\`, Status \`${receipt.intake.receipt.project?.status ?? 'unreadable'}\``,
-      `- Native assignees: \`${(receipt.intake.receipt.assignees ?? []).join(', ') || 'unreadable'}\`, required \`${receipt.intake.receipt.requiredAssignee ?? 'unreadable'}\``,
-      `- Admission: \`${receipt.intake.receipt.status ?? 'BLOCKED'}\`, revision \`${receipt.intake.receipt.revision ?? 'unreadable'}\`, read-back \`${receipt.intake.receipt.checkedAt ?? 'unreadable'}\``,
+      `- Read-back: Type ${inertText(receipt.intake.receipt.issueType ?? 'missing')}, Priority ${inertText(field(receipt, 'Priority') ?? 'missing')}, Severity ${inertText(field(receipt, 'Severity') ?? 'none')}, Milestone ${inertText(receipt.intake.receipt.milestone ?? 'none')}`,
+      `- Project #5: membership ${inertText(receipt.intake.receipt.project?.membershipCount ?? 'unreadable')}, Status ${inertText(receipt.intake.receipt.project?.status ?? 'unreadable')}`,
+      `- Native assignees: ${inertText((receipt.intake.receipt.assignees ?? []).join(', ') || 'unreadable')}, required ${inertText(receipt.intake.receipt.requiredAssignee ?? 'unreadable')}`,
+      `- Admission: ${inertText(receipt.intake.receipt.status ?? 'BLOCKED')}, revision ${inertText(receipt.intake.receipt.revision ?? 'unreadable')}, read-back ${inertText(receipt.intake.receipt.checkedAt ?? 'unreadable')}`,
     );
   }
   if (receipt?.intake?.applied?.length) {
-    lines.push(`- Applied: ${receipt.intake.applied.map((item) => `\`${item}\``).join(', ')}`);
+    lines.push(`- Applied: ${receipt.intake.applied.map((item) => inertText(item)).join(', ')}`);
   }
-  if (pending && receipt?.pending?.detail) lines.push(`- Pending: \`${receipt.pending.code}\` — ${receipt.pending.detail}`);
+  if (pending && receipt?.pending?.detail) lines.push(`- Pending: ${inertText(receipt.pending.code)} — ${inertText(receipt.pending.detail)}`);
   if (receipt?.blockers?.length) {
     lines.push('', 'Blockers:');
-    for (const blocker of receipt.blockers) lines.push(`- ${blocker}`);
+    for (const blocker of receipt.blockers) lines.push(`- ${inertText(blocker)}`);
   }
   lines.push('', complete
     ? 'Raw connector issue creation has been completed through the canonical intake path.'
@@ -445,7 +451,7 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
     lines.push(
       '',
       '<!-- ' + RESULT_MARKER,
-      JSON.stringify({ queueCommentId, status: complete ? 'complete' : pending ? 'pending' : 'blocked', intake: complete ? receipt.intake?.receipt : null }),
+      inertJson({ queueCommentId, status: complete ? 'complete' : pending ? 'pending' : 'blocked', intake: complete ? receipt.intake?.receipt : null }),
       '-->',
     );
   }
@@ -471,6 +477,7 @@ export async function drainQueue({
 
   for (const issue of issues) {
     if (issue?.pull_request || !Number.isInteger(issue?.number) || !String(issue?.title ?? '').startsWith(REQUEST_TITLE_PREFIX + ' ')) continue;
+    if (!isTrustedControlIssue(issue)) continue;
     const comments = await queueClient.listAll('/repos/ChipIn-one/.github/issues/' + issue.number + '/comments');
     const pending = pendingQueueItems(issue, comments);
     if (!pending.length) continue;

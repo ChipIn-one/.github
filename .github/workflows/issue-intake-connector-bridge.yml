@@ -13,7 +13,11 @@ permissions:
 
 jobs:
   validate:
-    if: startsWith(github.event.issue.title, '[issue-intake] ')
+    # The accounts are those of automation/known-accounts.mjs (asserted by issue-intake-request.test.mjs).
+    if: >-
+      startsWith(github.event.issue.title, '[issue-intake] ')
+      && contains(fromJSON('["syllik","olegbal","github-actions[bot]"]'), github.event.issue.user.login)
+      && contains(fromJSON('["syllik","olegbal","github-actions[bot]"]'), github.event.sender.login)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
