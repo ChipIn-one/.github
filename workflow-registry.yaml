@@ -27,7 +27,7 @@ project:
 repositories:
   - repository: ChipIn-one/chipin-frontend
     kind: code                 # code | docs | meta
-    visibility: public
+    visibility: private
     # `owner` is also a known account: the org automation acts on its Issues (automation/known-accounts.mjs)
     owner: syllik              # required native assignee; null is allowed for docs (chosen at intake)
     branches: { default: master, integration: master }   # canonical master, no promotion branch (chipin-frontend#497)
@@ -40,12 +40,12 @@ repositories:
     productionEvidence:
       - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)
-    protection: ruleset                # ruleset | protection | unavailable (Free + private)
+    protection: ruleset                # ruleset | protection | unavailable
     # all checks of the master ruleset; only the conformance audit reads this list. design-approval and admission
     # give a verdict on PR heads only (no result or skipped on master), so nothing may wait for them on a master commit
     # (.github#390, .github#248)
     requiredChecks: [frontend-ci, design-approval, semgrep, zizmor-gitleaks, admission]
-    # tag + GitHub Release after every successful production deploy; the tags arrive with #171/#172
+    # tag + GitHub Release by the frontend release.yml, before the production build
     release: { strategy: deploy-tag, trigger: production-deploy, tagPrefix: v, tagProtection: ruleset }   # v* tags cannot be moved or deleted
     capabilities:
       admission: required       # required | advisory | off
@@ -64,7 +64,7 @@ repositories:
     deploymentProfile: production
     completion: deployment-receipt      # #156; engine on since chipin-backend#184: receipt of record-receipt, verified against its Deploy Production run (docs/workflow/backend.md)
     productionEvidence: { environment: production-receipt, creator: "github-actions[bot]", task: "deploy:image-receipt", verifier: workflow-run, workflow: .github/workflows/deploy-production.yml, branch: develop, job: record-receipt }
-    protection: unavailable             # until the Team upgrade (#161)
+    protection: unavailable             # ruleset not set up yet (#161)
     requiredChecks: [Unit and integration tests]
     release:                            # tag + GitHub Release after every successful Deploy Production
       strategy: deploy-tag
@@ -79,7 +79,7 @@ repositories:
     deploymentProfile: none
     completion: integration-merge       # the Issue closes after its linked PR merged into master (#179)
     protection: ruleset
-    requiredChecks: []                  # its ruleset requires a pull request, no status checks
+    requiredChecks: [docs-check]        # chipin-knowledge-base .github/workflows/docs-check.yml
     release: { strategy: none }                                                        # documents: no versions, no releases
     capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/.github

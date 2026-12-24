@@ -78,7 +78,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   // .github#216: canonical master, deployment-receipt with production evidence, deploy tags;
   // .github#217: engine on, run only by the org sweep (no FE completion caller, owner decision 2026-10-22)
   assert.deepEqual(getRepositoryProfile(FE), {
-    repository: FE, kind: 'code', visibility: 'public', owner: 'syllik',
+    repository: FE, kind: 'code', visibility: 'private', owner: 'syllik',
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'production', completion: 'deployment-receipt', completionRunner: 'org-sweep',
     // .github#337: per-environment evidence, the Workers app receipt of release-after-promote.yml (chipin-frontend#1215
@@ -113,7 +113,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.deepEqual(getRepositoryProfile(KB), {
     repository: KB, kind: 'docs', visibility: 'private', owner: null,
     branches: { default: 'master', integration: 'master', promotion: null },
-    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: [],
+    deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['docs-check'],
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'off',
       relationships: 'required', completion: 'automatic', milestones: 'off',
@@ -488,7 +488,7 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
   const rollback = reverted
     .replace(/branches: \{ default: master, integration: master \}[^\n]*\n/, 'branches: { default: main, integration: dev, promotion: main }\n')
     .replace(/completion: deployment-receipt[^\n]*\n(?:    #[^\n]*\n)*    productionEvidence:\n(?:      - [^\n]*\n)+/, 'completion: production-merge\n')
-    .replace(/    # tag \+ GitHub Release after every successful production deploy[^\n]*\n    release: \{[^\n]*\n/,
+    .replace(/    # tag \+ GitHub Release by the frontend release.yml[^\n]*\n    release: \{[^\n]*\n/,
       '    release: { strategy: semver-by-impact, trigger: promotion-merge, tagPrefix: v }\n')
     .replace(/^      completion: manual$/m, '      completion: automatic');
   const legacy = getRepositoryProfile(FE, loadRegistry({ text: rollback }));

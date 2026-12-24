@@ -461,14 +461,15 @@ test('protection: an unreadable mechanism turns missing required checks into a n
   assert.deepEqual(checkProtection(profile(FE), empty, { state: 'ok', requiredChecks: [] }).map(f => f.check), ['REQUIRED_CHECKS_MISSING', 'PROTECTION_MECHANISM'], 'both readable and still missing: real drift');
 });
 
-test('protection: every required check of the frontend ruleset must be enforced; the KB ruleset requires no checks (.github#390)', () => {
+test('protection: every required check of the frontend and KB rulesets must be enforced (.github#390, .github#399)', () => {
   const live = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks'], requiredChecks: FE_CHECKS };
   assert.deepEqual(checkProtection(profile(FE), live, { state: 'unreadable' }), []);
   const fewer = checkProtection(profile(FE), { ...live, requiredChecks: ['frontend-ci', 'semgrep'] }, { state: 'unprotected' });
   assert.deepEqual(checks(fewer), ['REQUIRED_CHECKS_MISSING']);
   assert.match(fewer[0].message, /design-approval, zizmor-gitleaks, admission/);
-  const kb = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request'], requiredChecks: [] };
+  const kb = { state: 'ok', rules: ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request', 'required_status_checks'], requiredChecks: ['docs-check'] };
   assert.deepEqual(checkProtection(profile(KB), kb, { state: 'unprotected' }), []);
+  assert.deepEqual(checks(checkProtection(profile(KB), { ...kb, requiredChecks: [] }, { state: 'unprotected' })), ['REQUIRED_CHECKS_MISSING']);
 });
 
 test('release tags: a missing or incomplete tag ruleset is drift, an unreadable one is a note (.github#390)', () => {
