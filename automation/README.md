@@ -66,6 +66,12 @@ Escaping is the caller's job: pass external values (PR titles, branch names, com
 
 Tests: `slack-notify.test.mjs` (injected fetch, no network; includes the action step's fallback).
 
+## Daily summary
+
+`daily-summary.mjs --output <file>` builds the daily Slack message of `#day-summary` (.github#439): per registry repository (without `admission: off`) the open P0 to P2 Issues, work in progress, open pull requests, Issues awaiting release and the pull requests merged in the last 24 hours. It only reads GitHub, with `GITHUB_TOKEN`, and keeps no state. It is all or nothing: a failed or incomplete read, a Status that the registry does not name, or a text longer than Slack accepts (40,000 characters) ends with exit code 1 and no file. The log holds totals only. `.github/workflows/daily-summary.yml` runs it and posts the file; the channel and secret are in [notifications.md](../docs/workflow/notifications.md).
+
+Tests: `daily-summary.test.mjs`.
+
 ## Issue intake
 
 `issue-intake.mjs` provides one bounded create/finalize and reconcile path for new ChipIn issues. It reuses active schema IDs and shared Project/Issue readers from `github-metadata.mjs`; migration #117 is historical only.

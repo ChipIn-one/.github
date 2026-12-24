@@ -46,6 +46,7 @@ const WRITERS = 'canonical-issue-intake-writes';
 const GROUPS = {
   'automation-tests.yml': [['automation-tests-${{ github.event.pull_request.number || github.sha }}', 'one', 'newer commit of the same pull request; a push has its own group']],
   'conformance-audit.yml': [['chipin-conformance-audit', 'max']],
+  'daily-summary.yml': [['chipin-daily-summary', 'max']],
   'frontend-production-completion.yml': [['frontend-production-completion', 'one', 'full sweep']],
   'integration-completion.yml': [['integration-completion', 'one', 'full sweep']],
   'issue-admission-preflight.yml': [["${{ github.actor == 'github-actions[bot]' && format('chipin-human-admission-{0}-{1}-{2}', github.event.client_payload.orchestrator_run_id, github.event.client_payload.orchestrator_run_attempt, github.event.client_payload.request_id) || format('chipin-external-admission-{0}', github.run_id) }}", 'one', 'one group per request']],

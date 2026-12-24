@@ -23,6 +23,7 @@ on:
       - Automation tests
       - Conformance audit
       - Connector issue intake bridge
+      - Daily summary
       - Frontend production completion
       - Integration completion
       - Issue intake drain retry
