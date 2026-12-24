@@ -509,6 +509,7 @@ test('protection: the up-to-date rule is compared with requireUpToDateBranch in 
   assert.deepEqual(hidden.map(f => [f.check, f.severity]), [['PROTECTION_UNVERIFIABLE', 'note']]);
   assert.match(hidden[0].message, /up to date/);
   assert.deepEqual(checks(checkProtection(profile(KB), live(['docs-check'], true), { state: 'unreadable' })), ['BRANCH_UP_TO_DATE_MISMATCH']);
+  assert.deepEqual(checks(checkProtection(profile(KB), live([], true), { state: 'unreadable' })), ['BRANCH_UP_TO_DATE_MISMATCH', 'PROTECTION_UNVERIFIABLE'], 'also when a required check may be hidden');
 });
 
 test('visibility: a difference from the registry is drift in both directions (.github#400)', async () => {
