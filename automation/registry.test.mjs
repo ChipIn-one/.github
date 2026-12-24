@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,8 @@ import test from 'node:test';
 
 import { SUPPORTED_REPOSITORIES, readTaskIdentityMarker } from './development-link.mjs';
 import { isSupportedIntakeRepository } from './issue-intake.mjs';
-import { admissionRepositories, requiredOwner } from './issue-admission.mjs';
+import { admissionProfile, admissionRepositories, requiredOwner } from './issue-admission.mjs';
+import { taskIdentitiesForPr } from './issue-admission-pr.mjs';
 import {
   KIND_DEFAULTS, REGISTRY_PATH, RegistryError, getRepositoryProfile, integrationBranch,
   listRepositories, loadRegistry, main, parseYamlSubset, requireRepositoryProfile, validateRegistry,
@@ -18,9 +20,24 @@ const ANDROID = 'ChipIn-one/chipin-android';
 const IOS = 'ChipIn-one/chipin-ios';
 const KB = 'ChipIn-one/chipin-knowledge-base';
 const META = 'ChipIn-one/.github';
-const NOTIF = 'ChipIn-one/chipin-notifications';
+const NOTIF = 'ChipIn-one/chipin-notifications'; // archived, not registered (.github#442)
 const PY = 'ChipIn-one/chipin-backend-python';
 const SLACK = 'ChipIn-one/slack-rofls';
+// a registered repository with every capability off (no live record has this): the live file plus one fixture record
+const OFF = 'ChipIn-one/example-off';
+const WITH_OFF = loadRegistry({ text: `${readFileSync(REGISTRY_PATH, 'utf8')}
+  - repository: ${OFF}
+    kind: docs
+    visibility: private
+    owner: null
+    branches: { default: master, integration: master }
+    deploymentProfile: none
+    completion: manual
+    protection: unavailable
+    requiredChecks: []
+    release: { strategy: none }
+    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, milestones: off, dependabot: off, agentRouting: off }
+` });
 
 const record = (overrides = {}) => ({
   repository: 'ChipIn-one/example', kind: 'code', visibility: 'public', owner: 'syllik',
@@ -75,7 +92,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   assert.equal(registry.schemaVersion, 1);
   assert.equal(registry.standardVersion, 'v1');
   assert.deepEqual(registry.project, { number: 5, statuses: ['Backlog', 'Todo', 'In Progress', 'Awaiting release', 'Done'] });
-  assert.deepEqual(registry.repositories.map(profile => profile.repository), [FE, BE, ANDROID, IOS, KB, META, NOTIF]);
+  assert.deepEqual(registry.repositories.map(profile => profile.repository), [FE, BE, ANDROID, IOS, KB, META]);
 
   // .github#216: canonical master, deployment-receipt with production evidence, deploy tags;
   // .github#217: engine on, run only by the org sweep (no FE completion caller, owner decision 2026-10-22)
@@ -152,8 +169,9 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
       relationships: 'required', completion: 'automatic', milestones: 'off',
       dependabot: 'required', agentRouting: 'required' },
   });
-  assert.deepEqual(getRepositoryProfile(NOTIF), {
-    repository: NOTIF, kind: 'docs', visibility: 'private', owner: null,
+  // every capability off, no release, protection unavailable without checks: valid, only in the fixture
+  assert.deepEqual(getRepositoryProfile(OFF, WITH_OFF), {
+    repository: OFF, kind: 'docs', visibility: 'private', owner: null,
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'none', completion: 'manual', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [], requireUpToDateBranch: false,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
@@ -164,6 +182,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   // Owner decision 2026-10-21: these two stay outside the standard.
   assert.equal(getRepositoryProfile(PY), null);
   assert.equal(getRepositoryProfile(SLACK), null);
+  assert.equal(getRepositoryProfile(NOTIF), null);
 });
 
 test('loaded registry is immutable and cached for the default path', () => {
@@ -393,11 +412,17 @@ test('listRepositories filters by kind and capability', () => {
 test('admission and intake scope is the registry: every repository with admission on, owner from its record', async () => {
   const taskRepositories = listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' });
   assert.deepEqual([...SUPPORTED_REPOSITORIES], taskRepositories);
-  assert.deepEqual(taskRepositories, [FE, BE, ANDROID, IOS, KB, META], 'chipin-notifications is registered with every task capability off; .github PRs are linked since #179');
+  assert.deepEqual(taskRepositories, [FE, BE, ANDROID, IOS, KB, META], '.github PRs are linked since #179');
   assert.deepEqual(listRepositories({ capability: 'admission' }), [FE, BE, ANDROID, IOS, KB, META]);
   assert.deepEqual(admissionRepositories(), [FE, BE, ANDROID, IOS, KB, META]);
   for (const repository of [FE, BE, ANDROID, IOS, KB, META]) assert.equal(isSupportedIntakeRepository(repository), true);
-  assert.equal(isSupportedIntakeRepository(NOTIF), false, 'admission off');
+  // registered with every task capability off: no task repository, refused by admission and by the PR gate
+  assert.deepEqual(listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' }, WITH_OFF), taskRepositories);
+  assert.deepEqual(listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'admission' }, WITH_OFF), [FE, BE, ANDROID, IOS, KB, META]);
+  assert.equal(admissionProfile(OFF, WITH_OFF), null, 'admission off');
+  assert.equal(admissionProfile(KB, WITH_OFF).repository, KB);
+  assert.throws(() => taskIdentitiesForPr(OFF, {}, WITH_OFF), /Unsupported PR admission repository/);
+  assert.equal(isSupportedIntakeRepository(NOTIF), false, 'unregistered');
   assert.equal(isSupportedIntakeRepository('ChipIn-one/Chipin-Frontend'), false, 'exact spelling only (GitHub would resolve the mis-cased name)');
   assert.equal(isSupportedIntakeRepository('ChipIn-one/slack-rofls'), false, 'unregistered');
 
@@ -431,7 +456,7 @@ test('CLI validates the real registry and fails closed on a broken file', async 
   const stdout = { write: text => out.push(text) };
   const stderr = { write: text => err.push(text) };
   assert.equal(main(['--validate'], stdout, stderr), 0);
-  assert.match(out.join(''), /^REGISTRY OK: 7 repositories, standard v1/);
+  assert.match(out.join(''), /^REGISTRY OK: 6 repositories, standard v1/);
 
   const dir = await mkdtemp(join(tmpdir(), 'registry-test-'));
   const broken = join(dir, 'broken.yaml');
@@ -502,8 +527,9 @@ test('release decisions of 2026-10-21 are recorded for every registered reposito
   assert.deepEqual(by[BE], { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' });
   assert.deepEqual(by[META], { strategy: 'semver-by-impact', trigger: 'integration-merge', tagPrefix: 'v' });
   assert.equal(by[KB].strategy, 'none');
-  assert.equal(by[NOTIF].strategy, 'none');
-  assert.deepEqual(listRepositories({ kinds: ['docs'] }), [KB, NOTIF]);
+  assert.deepEqual(listRepositories({ kinds: ['docs'] }), [KB]);
+  assert.equal(getRepositoryProfile(OFF, WITH_OFF).release.strategy, 'none');
+  assert.deepEqual(listRepositories({ kinds: ['docs'] }, WITH_OFF), [KB, OFF]);
 });
 
 test('frontend record (.github#217): engine on via the org sweep; engine off and the dev/main rollback record still validate', async () => {
@@ -533,7 +559,7 @@ test('frontend record (.github#217): engine on via the org sweep; engine off and
   assert.deepEqual(legacy.release, { strategy: 'semver-by-impact', trigger: 'promotion-merge', tagPrefix: 'v' });
   assert.equal(legacy.capabilities.completion, 'automatic');
   // every other record is untouched by the rollback
-  for (const repository of [BE, KB, META, NOTIF]) {
+  for (const repository of [BE, ANDROID, IOS, KB, META]) {
     assert.deepEqual(getRepositoryProfile(repository, loadRegistry({ text: rollback })), getRepositoryProfile(repository), repository);
   }
 });

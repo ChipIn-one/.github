@@ -510,7 +510,7 @@ test("runCompletion picks the strategy from the registry and refuses manual or u
   await assert.rejects(() => runCompletion(fakeClient(), { repository: "ChipIn-one/unknown", reconcileProjectStatus: false }),
     (error) => error.code === "UNKNOWN_REPOSITORY");
   await assert.rejects(() => runCompletion(fakeClient(), { repository: "ChipIn-one/chipin-notifications", reconcileProjectStatus: false }),
-    (error) => error.code === "COMPLETION_NOT_AUTOMATIC");
+    (error) => error.code === "UNKNOWN_REPOSITORY", "archived, not in the registry (.github#442)");
 
   // the registry itself refuses `automatic` with a strategy the engine does not implement, so the engine's
   // own STRATEGY_NOT_IMPLEMENTED guard is reached only through a registry that bypassed validation

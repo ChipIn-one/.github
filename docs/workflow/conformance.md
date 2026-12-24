@@ -15,7 +15,7 @@ GITHUB_TOKEN=... node automation/conformance.mjs upsert --report conformance-rep
 
 Per repository `conformance-<repo>.json` (`.github` is `conformance-dot-github.json`) plus the combined report and a job summary. Status: `CONFORMANT`, `DRIFT` (at least one `drift` finding) or
 `UNREADABLE` (a read failed; the audit job fails, nothing is opened, edited or closed for that repository). Findings are either `drift` (counts, drives the Issue) or `note` (reported only).
-Organization repositories that are not in the registry are listed once as `UNREGISTERED` in the summary (full runs only); no action is taken.
+Organization repositories that are not in the registry are listed once as `UNREGISTERED` in the summary (full runs only); no action is taken. Archived repositories are not listed.
 
 **Public output.** In a run of a public repository the summary and the artifacts hold the status and counts for private repositories and no error texts ([`public-output.mjs`](../../automation/public-output.mjs)). `--full-report <path>` writes the full report for `upsert`; the workflow never uploads it. For the details run the audit locally.
 

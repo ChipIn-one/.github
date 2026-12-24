@@ -23,7 +23,7 @@ Native tags and GitHub Releases for ChipIn repositories. Owner decisions of 2026
 | `chipin-backend` | `deploy-tag` | `production-deploy` | After every successful `Deploy Production` the deployed SHA gets the tag and Release; a rollback to an older SHA creates none. The deploy workflow change is reviewed and merged by olegbal (relates to [#156](https://github.com/ChipIn-one/.github/issues/156)). |
 | `.github` | `semver-by-impact` | `integration-merge` | A merge to `master` that changes `automation/`, reusable workflows or the registry produces the tag and Release; documentation-only merges (`none`) create nothing. |
 | `chipin-android`, `chipin-ios` | `none` | — | No release yet; the record changes before the first one ([#428](https://github.com/ChipIn-one/.github/issues/428), [#433](https://github.com/ChipIn-one/.github/issues/433)). |
-| `chipin-knowledge-base`, `chipin-notifications` | `none` | — | Documents: no versions, no releases. `chipin-notifications` is registered for this policy only; every other capability is off until the owner opts in. |
+| `chipin-knowledge-base` | `none` | — | Documents: no versions, no releases. |
 | `chipin-backend-python`, `slack-rofls` | — | — | Outside the standard (owner decision); reported as `UNREGISTERED`. |
 
 Registry rules: `none` has no trigger; `semver-by-impact` uses `promotion-merge` (needs `branches.promotion`) or `integration-merge`; `deploy-tag` uses `production-deploy` (needs `deploymentProfile: production`); `tagPrefix` is 0-8 lowercase letters; `tagProtection` is optional, only `ruleset`, and not for `none`.
@@ -66,7 +66,7 @@ Callers: the reusable workflow `.github/workflows/release.yml` (`workflow_call`,
 
 | Step | Task |
 | --- | --- |
-| Registry `release` block, `chipin-notifications`, this page | [#168](https://github.com/ChipIn-one/.github/issues/168) |
+| Registry `release` block, `chipin-notifications` (history: it left the registry in [#442](https://github.com/ChipIn-one/.github/issues/442)), this page | [#168](https://github.com/ChipIn-one/.github/issues/168) |
 | `release-action`: version from impact, tag, Release (idempotent, fail-closed) | [#169](https://github.com/ChipIn-one/.github/issues/169) |
 | Frontend rolling release PR (history: the `dev -> main` flow, which does not apply on canonical `master`) | [#170](https://github.com/ChipIn-one/.github/issues/170) |
 | Frontend registry `release: deploy-tag / production-deploy` on canonical `master` | [#216](https://github.com/ChipIn-one/.github/issues/216) |
