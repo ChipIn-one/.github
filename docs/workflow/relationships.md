@@ -47,32 +47,36 @@ Flags are repeatable: `--blocked-by`, `--blocks`, `--relates-to`, `--parent`. `i
 
 ## Reconciler
 
-`automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (`schedule` hourly and `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
+`automation/relationships.mjs`, run by the org workflow `relationships-reconcile.yml` (after successful intake runs, on a schedule and by `workflow_dispatch`, token `CHIPIN_ISSUE_WRITE_TOKEN`):
 
 - reads open Issues of registry repositories whose `relationships` capability is not `off`, parses the declarations and compares them with the native state;
-- **only adds** missing edges. Native edges without a declaration are kept and appended to `## Dependencies` as lines (read-back → text, never the other way). The body is re-read right before the edit and left alone (`STALE_TEXT`, retried next run) if a human changed it meanwhile. After edges were added, the other endpoints are mirrored in the same run (`mirror` in the receipt) so an immediate rerun writes nothing;
+- acts only on Issues whose author is a known account (a registry `owner` or `github-actions[bot]`): any other open Issue is skipped and counted in `summary.skipped`, and no new edge is written to it from another Issue;
+- **only adds** missing edges. Native edges without a declaration are kept and appended to `## Dependencies` as lines (read-back → text, never the other way). The body is re-read right before the edit and left alone (`STALE_TEXT`, retried next run) if a human changed it meanwhile. After edges were added, the other endpoints are mirrored in the same run (`mirror` in the receipt) so an immediate rerun writes nothing. When the answer to an edge write is lost, the read-back decides: an edge that is there counts as added, a missing one is written once more;
 - never removes or reverses an edge. A cycle, self-reference, unreachable target or ambiguous declaration ends in `BLOCKED` with a receipt artifact and exactly one upserted comment on the Issue;
 - is idempotent: a rerun without changes performs 0 writes.
 
-Mirror lines written after an Issue's PR merged do not block its completion: the completion scope rule ignores a body revision that differs only in well-formed declaration lines of `## Dependencies` ([#223](https://github.com/ChipIn-one/.github/issues/223), [completion.md](completion.md)). A mirror that has to create the `## Dependencies` section, or a human edit that also changes other text, still counts as a scope change. Like the parser, the completion rule takes a `## Dependencies` heading inside a code fence as the section heading (the section locator does not track fences before the heading); only lines inside fences *within* the section are skipped.
+Mirror lines written after an Issue's PR merged do not block its completion: the completion scope rule compares only `## Problem`, `## Outcome` and `## Acceptance`, so no edit of `## Dependencies` is a scope change ([#350](https://github.com/ChipIn-one/.github/issues/350), [completion.md](completion.md#scope-contract)). Only for a body whose contract headings are missing, repeated or out of order the older rule applies: a revision that differs only in well-formed declaration lines of `## Dependencies` is ignored ([#223](https://github.com/ChipIn-one/.github/issues/223)), while a mirror that has to create the `## Dependencies` section, or a human edit that also changes other text, counts as a scope change. Like the parser, the completion rule takes a `## Dependencies` heading inside a code fence as the section heading (the section locator does not track fences before the heading); only lines inside fences *within* the section are skipped.
 
 Validations per Issue (any failure → status `BLOCKED`, **no** edge of that Issue is written): malformed, duplicate or multi-target declaration, several `Parent:` lines, several `## Dependencies` sections,
-self-reference, target outside the registry (or `relationships: off`), target missing or not visible, closed target for `blocked by`/`blocks`, dependency cycle (including a reversal of an existing edge and
+self-reference, target outside the registry (or `relationships: off`), target missing or not visible, target of an author who is not a known account (a native edge added by hand is kept and mirrored), closed target for `blocked by`/`blocks`, dependency cycle (including a reversal of an existing edge and
 two contradictory declarations of the same Issue), a second parent (never re-parented), more than 50 native edges of one kind (cannot be verified). Every write is read back; a missing edge after the
 write is `READBACK_MISMATCH` (status `FAILED`).
 
 ### Receipt
 
 `--output` (the workflow uploads it as `relationships-receipt-<run>`) is JSON with `contract: chipin-relationships/v1`, `mode` (`plan`/`apply`), `generatedAt`, `standardVersion`, `repositories`,
-`summary` (`examined`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
+`summary` (`examined`, `skipped`, `clean`, `planned`, `applied`, `blocked`, `failures`), `outcome` and one entry per examined Issue:
 `issue`, `status` (`CLEAN`, `PLANNED`, `APPLIED`, `BLOCKED`, `FAILED`, `UNREADABLE`), `declared`, `add` (edge keys such as `blocked_by|<blocked>|<blocker>`), `added`, `textLines`, `textAppended`, `textSkipped`, `blockers`.
 `outcome` is `OK`, `ATTENTION` (only declaration-level `BLOCKED`) or `FAILED` (operational failure: unreadable repository, write or read-back failure). The process exits non-zero only for `FAILED`, so an
-Issue with a bad declaration does not turn every 30-minute run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same
+Issue with a bad declaration does not turn every run red; it gets one upserted comment (marker `<!-- chipin:relationships:v1 -->`) and a workflow warning annotation. When the cause is fixed the same
 comment is updated to "Resolved". Issues that were never blocked get no comment.
+
+**Public output.** In a run of a public repository the receipt and the warnings hold counts per status for private repositories (`privateRepositories`, `privateMirror`), and no details of a public Issue whose entry refers to a private one or carries an error text.
+`visibility` in the registry decides, an unknown repository counts as private ([`public-output.mjs`](../../automation/public-output.mjs)). The bot comment on the Issue says what to fix; a local run prints the full receipt.
 
 ### Rollout
 
-`relationships-reconcile.yml` runs `*/30` and on `workflow_dispatch`. Scheduled runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only
+`relationships-reconcile.yml` runs 10 minutes or more after a successful run of the issue metadata finalizer (also a plan without writes) or the connector bridge, at most one such scan per 10 minutes, on a schedule and on `workflow_dispatch`. The cron says hourly, but GitHub starts scheduled runs far less often than written: in December 2026 about three times a day ([#397](https://github.com/ChipIn-one/.github/issues/397)). So a `## Dependencies` line edited by hand can wait most of a day; to have it sooner, dispatch the workflow. Scheduled and intake-started runs are **read-only plans** until the repository variable `RELATIONSHIPS_RECONCILE_APPLY` is `true`; a dispatch applies only
 with `apply=true`. Writes use `CHIPIN_ISSUE_WRITE_TOKEN` and need `--activate relationships-v1` plus `CHIPIN_RELATIONSHIPS_WRITE=1`. The live acceptance in #152 confirmed that the token writes
 cross-repository edges; setting the variable is the owner's decision in [#188](https://github.com/ChipIn-one/.github/issues/188). A 403 ends as a `FAILED` receipt with the diagnostic and is never worked around.
 

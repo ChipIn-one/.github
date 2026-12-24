@@ -1,12 +1,16 @@
 # Onboarding a repository
 
-How to connect a new repository to [ChipIn Workflow Standard v1](README.md). A new repository is one registry record plus two caller files.
+How to connect a new repository to [ChipIn Workflow Standard v1](README.md). A new repository is one registry record plus two caller files, and a PR metadata policy when its record has `prMetadata: required`.
 Steps 2 and 6 depend on [#153](https://github.com/ChipIn-one/.github/issues/153) and [#154](https://github.com/ChipIn-one/.github/issues/154); until they land, use the
 existing caller workflows of `chipin-frontend` (on its canonical `master` since [#216](https://github.com/ChipIn-one/.github/issues/216)) as the template and verify the result by hand.
 
 1. **Register.** Add a record to [`workflow-registry.yaml`](../../workflow-registry.yaml) (kind, owner, branches, capabilities) and run
    `node automation/registry.mjs --validate` and `node --test automation/*.test.mjs`. Open the PR in `ChipIn-one/.github`; a patch or minor tag follows the merge.
-2. **Callers.** Copy `templates/caller-pr-gate.yml` (and `caller-create-milestone.yml` when `milestones: enabled`) into the repository, set the integration branch
+   With `prMetadata: required` (the default for `kind: code`), add the policy of the repository under `repositories` in
+   [`automation/pr-metadata.config.json`](../../automation/pr-metadata.config.json) in the same PR ([fields](../../automation/pr-metadata.md#repositories-and-policy--248)); a test fails without it.
+   The caller of `pr-metadata-action` in any repository except `chipin-frontend` must pin the release that contains [#248](https://github.com/ChipIn-one/.github/issues/248)
+   (the first one after `v1.24.2`) or a later one: an older action always reads `chipin-frontend`.
+2. **Callers.** Copy `templates/caller-pr-gate.yml` (and `caller-create-milestone.yml` when `milestones: enabled`) into the repository (both templates are planned, see [README §3](README.md#3-reusable-workflows-and-callers); they are not in `templates/` yet), set the integration branch
    from the registry and pin the tagged SHA with a version comment (`@<sha> # v1.x.y`). Admission, the Development link and PR metadata accept only the
    routes the record allows: an implementation PR into `branches.integration`, plus `integration -> promotion` release PRs when `branches.promotion` is set;
    every other base is rejected. A repository with `capabilities.completion: automatic` also needs its completion caller ([completion.md](completion.md)),
@@ -17,5 +21,5 @@ existing caller workflows of `chipin-frontend` (on its canonical `master` since 
 5. **Agent context.** Copy the managed `ai-workflow:agents-routing` block byte-for-byte from [`AGENTS.md`](../../AGENTS.md); it sends agents to [FLOW.md](https://github.com/ChipIn-one/.github/blob/master/docs/workflow/FLOW.md), which holds the reading order. Add a record to [`workspace.yaml`](workspace.yaml) (with `ChipIn-one/.github` as a read-only context dependency). `contextPath` is optional: without it `AGENTS.md` is the only context file. When the record declares `contextPath: .ai/context.md`, add that file on the integration branch: a short bullet list of repository facts, as in this repository's [`.ai/context.md`](../../.ai/context.md) — repository, purpose, integration branch, what it owns and does not own, where product/engineering rules live, and the merge policy. Keep shared workflow rules out of it; link the canon instead.
 6. **Verify.** Dispatch `conformance-audit` for the repository and expect `CONFORMANT`.
 
-Do not change build/deploy workflows as part of onboarding. Branch protection for private repositories is available only after the Team plan upgrade
-([#161](https://github.com/ChipIn-one/.github/issues/161)); until then the registry records `protection: unavailable`.
+Do not change build/deploy workflows as part of onboarding. The organization is on GitHub Team, so [rulesets are available for private repositories](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets): create one and record `protection: ruleset`
+([#161](https://github.com/ChipIn-one/.github/issues/161)).

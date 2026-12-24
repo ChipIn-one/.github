@@ -7,6 +7,7 @@ import { assertFreshReceipt } from './issue-admission.mjs';
 import {
   buildReconcilePlan,
   reserveCreateState,
+  publicIntakeResult,
   run,
   validateClassification,
   verifyFinalState,
@@ -1390,4 +1391,22 @@ test('an item still missing at the end of the Status wait is pending, not a hard
   } } });
   assert.equal(result.action, 'pending-readback');
   assert.deepEqual(b.writes, []);
+});
+
+test('a public run writes the outcome and the number of blockers for a private repository', async () => {
+  const outputs = async (target, env) => {
+    const saved = process.exitCode;
+    let text;
+    const result = await run(['plan', 'reconcile', target, '--type', 'Task', '--priority', 'P2', '--owner', 'syllik', '--output', 'plan.json'], env, {
+      config, client: {}, readGlobalContext: async () => { throw new Error('quoted answer'); }, writeFile: async (path, value) => { text = value; } });
+    process.exitCode = saved;
+    assert.match(result.blockers.join(), /quoted answer/, 'the caller still gets the whole result');
+    return text;
+  };
+  const env = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'ChipIn-one/.github' };
+  const shown = JSON.parse(await outputs('ChipIn-one/chipin-frontend#1', env));
+  assert.deepEqual([shown.action, shown.blockerCount, shown.blockers, shown.receipt], ['incomplete', 1, undefined, undefined]);
+  assert.doesNotMatch(await outputs('ChipIn-one/.github#1', env), /quoted answer/, 'an error text is withheld for a public repository too');
+  assert.deepEqual(publicIntakeResult({ blockers: ['own words'] }, 'ChipIn-one/.github', { env }), { blockers: ['own words'] });
+  assert.match(await outputs('ChipIn-one/chipin-frontend#1', {}), /quoted answer/);
 });

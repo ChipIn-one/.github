@@ -15,7 +15,7 @@ Organisation-wide defaults and GitHub coordination tooling for `ChipIn-one`.
 
 Supported Issue Forms are owned here and set only native GitHub Issue Type: `Bug`, `Feature`, or `Task`. Priority and Severity remain Organization Issue Fields; native repository Milestones are optional named product goals (the same name in FE and BE when both work toward one), never versions; Project #5 Status remains the workflow field.
 
-Exception: `qa-bug.yml` (frontend release QA, #229) also presets label `Frontend`, assignee `syllik` and project `ChipIn-one/5`. GitHub adds the project only when the reporter has write access to Project #5; otherwise the finalizer or intake reconcile adds it. Priority and Severity are still set afterwards. Its Russian `Устройство` / `Preview URL` / `Насколько мешает` / `Скриншоты или видео` answers render inside `## Problem` for admission.
+Exception: `qa-bug.yml` (frontend release QA, #229) also presets label `Frontend`, assignee `syllik` and project `ChipIn-one/5`. GitHub adds the project only when the reporter has write access to Project #5; otherwise the finalizer or intake reconcile adds it. Priority and Severity are still set afterwards. Its Russian `Устройство` / `Preview URL` / `Сборка (sha7)` / `Насколько мешает` / `Скриншоты или видео` answers render inside `## Problem` for admission.
 
 GitHub uses the organization-profile Issue Forms only when a repository does not provide its own local template file. A repository-local template is therefore an explicit override and must remain compatible with the canonical schema or document why it differs.
 
@@ -67,7 +67,7 @@ Native GitHub Issue state is the terminal source of truth:
 
 Development-linked PRs and their merge state remain implementation evidence and are not copied into Project Status, except `In Progress` when an open PR is linked (above) and `Awaiting release`, which only the completion engine writes ([docs/workflow/completion.md](docs/workflow/completion.md)).
 
-For frontend code work, merge to the integration branch (`master` since .github#216) is integration only. The Issue closes only after the required implementation is in production (a Vercel `Production` or `Production – chipin-frontend` deployment of `master`, the registry names since .github#287, written at Promote to Production); since .github#217 the completion engine closes it through the org sweep (`.github/workflows/frontend-production-completion.yml`, within minutes of the Promote via the frontend Production dispatch, otherwise on `.github` pushes and a throttled schedule observed every ~5–6 hours; .github#228).
+For frontend code work, merge to the integration branch (`master` since .github#216) is integration only. The Issue closes only after the required implementation is in production (a valid `Workers Production – chipin-app` receipt of `master`, written by chipin-frontend's `release-after-promote.yml` after a release, .github#337; until 2026-12-16 also a Vercel `Production` receipt, .github#348); since .github#217 the completion engine closes it through the org sweep (`.github/workflows/frontend-production-completion.yml`, within minutes of a release via the frontend release dispatch, otherwise on `.github` pushes and a throttled schedule about three times a day in December 2026; .github#228).
 
 Repository-specific completion triggers outside frontend are out of scope for this change and remain owned by their repositories.
 

@@ -69,7 +69,7 @@ test('real token-backed GitHubClient transient failure drives bounded canonical 
       attempts++;
       if (attempts === 1) return {ok:false,status:503,text:async()=>'SENSITIVE_RESPONSE_BODY'};
       return {ok:true,status:200,json:async()=>({})};
-    }),
+    }, {attempts:1}),
     reader:async ({client}) => {
       try { await client.request('/repos/ChipIn-one/chipin-frontend/issues/153'); }
       catch (e) {
@@ -82,6 +82,18 @@ test('real token-backed GitHubClient transient failure drives bounded canonical 
   });
   assert.equal(value,receipt);
   assert.equal(attempts,2);
+});
+test('the default token client does not multiply the preflight retry: three requests, not nine', async t => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => { requests++; throw new TypeError('fetch failed'); });
+  await assert.rejects(runPreflight(['--issue', issue], {GITHUB_TOKEN:'approved'}, {
+    loadConfig:async()=>configBytes, retryOptions:{pause:async()=>{}},
+    reader:async ({client}) => {
+      try { await client.request('/repos/ChipIn-one/chipin-frontend/issues/153'); }
+      catch (e) { return {blockers:[`Native Issue unreadable: ${e.message}`],receipt:{...receipt,status:'BLOCKED'}}; }
+    },
+  }), {code:'RETRY_EXHAUSTED'});
+  assert.equal(requests, 3);
 });
 test('transport failure accompanied by derived metadata blockers retries and recovers', async () => {
   let count = 0;

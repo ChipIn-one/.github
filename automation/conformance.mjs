@@ -7,7 +7,9 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { GitHubClient, projectReadBudget, readProjectItemsPage } from './github-metadata.mjs';
+import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS, projectReadBudget, readProjectItemsPage, rereadGrownList } from './github-metadata.mjs';
+import { isKnownAccount } from './known-accounts.mjs';
+import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
 import { ReleaseBlocked, githubStore, planRelease, sortedVersionTags } from './release.mjs';
 import {
@@ -57,16 +59,17 @@ export function extractPins(workflows) {
 }
 
 const ADMISSION_CORE = [/^automation\/issue-admission[a-z-]*\.mjs$/, /^automation\/github-metadata\.mjs$/, /^automation\/registry\.mjs$/,
-  /^automation\/relationships\.mjs$/, /^automation\/metadata-migration\.config\.json$/, /^workflow-registry\.yaml$/];
+  /^automation\/public-output\.mjs$/, /^automation\/relationships\.mjs$/, /^automation\/metadata-migration\.config\.json$/, /^workflow-registry\.yaml$/];
 const TOUCHES = {
   'issue-admission-action': [/^automation\/issue-admission-action\//, ...ADMISSION_CORE],
   'development-link-action': [/^automation\/development-link(-action\/|\.mjs$)/, ...ADMISSION_CORE],
   'pr-metadata-action': [/^automation\/pr-metadata(-action\/|[a-z.-]*\.(mjs|json)$)/, /^automation\/development-link\.mjs$/, ...ADMISSION_CORE],
   'create-milestone-action': [/^automation\/create-milestone(-action\/|\.mjs$)/, /^automation\/registry\.mjs$/, /^workflow-registry\.yaml$/],
-  'frontend-production-completion-action': [/^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/, /^automation\/github-metadata\.mjs$/],
-  // the shared completion engine reuses the frontend readers and the registry
+  // the scope policy imports the relationship parser (#223) and the Issue section headings of issue-admission.mjs (#350)
+  'frontend-production-completion-action': [/^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/, ...ADMISSION_CORE],
+  // the shared completion engine reuses the frontend readers (and so their imports) and the registry
   'completion-action': [/^automation\/completion(-action\/|\.mjs$)/, /^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/,
-    /^automation\/github-metadata\.mjs$/, /^automation\/registry\.mjs$/, /^workflow-registry\.yaml$/],
+    ...ADMISSION_CORE],
   'pr-gate': [/^\.github\/workflows\/pr-gate\.yml$/, /^automation\//, /^workflow-registry\.yaml$/],
   'issue-gate': [/^\.github\/workflows\/issue-gate\.yml$/, /^automation\//, /^workflow-registry\.yaml$/],
   // reusable release workflow (.github/workflows/release.yml, pin name `release`): the engine, its client and the registry
@@ -78,11 +81,6 @@ export const touchesCapability = (name, files) => {
   const patterns = TOUCHES[name] ?? [/^automation\//, /^workflow-registry\.yaml$/];
   return files.filter(f => !IGNORED_CHANGE.test(f)).some(f => patterns.some(p => p.test(f)));
 };
-
-// pr-metadata-action is FE-only: it reconciles the Development link only for the repository of its config
-// (any other repository fails with SCOPE:), so only that repository may count it as its developmentLink caller.
-const PR_METADATA_REPOSITORY = JSON.parse(readFileSync(new URL('./pr-metadata.config.json', import.meta.url), 'utf8')).repository;
-const prMetadataLinks = p => p.capabilities.prMetadata === 'required' && p.repository === PR_METADATA_REPOSITORY;
 
 const semver = tag => TAG.exec(tag.name).slice(1).map(Number);
 export const sortTags = tags => tags.filter(t => TAG.test(t.name)).sort((a, b) => {
@@ -96,9 +94,9 @@ export const sortTags = tags => tags.filter(t => TAG.test(t.name)).sort((a, b) =
 
 const REQUIRED_USES = [
   ['admission', ['issue-admission-action', 'development-link-action', 'pr-gate'], p => p.capabilities.admission !== 'off'],
-  // pr-metadata-action reconciles the Development link too (reconcilePR -> reconcileDevelopmentLink), so the repository it
-  // serves may drop its separate development-link caller when it requires PR metadata (chipin-frontend#760).
-  ['developmentLink', p => ['development-link-action', 'pr-gate', ...(prMetadataLinks(p) ? ['pr-metadata-action'] : [])],
+  // pr-metadata-action reconciles the Development link too (reconcilePR -> reconcileDevelopmentLink), so a
+  // repository that requires PR metadata may drop its separate development-link caller (chipin-frontend#760, .github#248).
+  ['developmentLink', p => ['development-link-action', 'pr-gate', ...(p.capabilities.prMetadata === 'required' ? ['pr-metadata-action'] : [])],
     p => p.capabilities.developmentLink !== 'off'],
   ['prMetadata', ['pr-metadata-action', 'pr-gate'], p => p.capabilities.prMetadata === 'required'],
   ['milestones', ['create-milestone-action'], p => p.capabilities.milestones === 'enabled'],
@@ -549,6 +547,19 @@ export function checkProtection(profile, rules, classic) {
   return findings;
 }
 
+// Release tags (.github#390): a record with release.tagProtection needs active tag rulesets that together forbid
+// update and deletion of every release tag. A ruleset with an exclude pattern does not count as covering them.
+const TAG_RULES = ['update', 'deletion'];
+export function checkReleaseTagProtection(profile, answer) {
+  if (!profile.release.tagProtection) return [];
+  if (answer.state === 'unreadable') return [finding('RELEASE_TAGS_UNVERIFIABLE', 'note', 'The audit token cannot read the tag rulesets of this repository.', 'Grant the audit token access to rulesets or verify by hand.')];
+  const pattern = `refs/tags/${profile.release.tagPrefix}*`;
+  const covering = (answer.rulesets ?? []).filter(r => !r.exclude.length && r.include.some(p => [pattern, 'refs/tags/*', '~ALL'].includes(p)));
+  const missing = TAG_RULES.filter(rule => !covering.some(r => r.rules.includes(rule)));
+  if (!missing.length) return [];
+  return [finding('RELEASE_TAGS_UNPROTECTED', 'drift', `No active tag ruleset for ${pattern} has the rules: ${missing.join(', ')}.`, `Create or fix the tag ruleset: include ${pattern}, no exclude, rules update and deletion.`)];
+}
+
 export function checkProjectPullRequests(profile, items) {
   const own = items.filter(i => i.repository === profile.repository);
   if (!own.length) return [];
@@ -617,7 +628,7 @@ export async function checkClosedBeforeProduction(profile, scan, production) {
   const list = early.map(r => `#${r.number} (closed ${r.closedAt.slice(0, 10)} by ${r.closedBy}; ${r.pending.map(pr => `PR #${pr.number} ${pr.mergeCommitSha.slice(0, 7)}`).join(', ')} not in production)`);
   findings.push(finding('CLOSED_BEFORE_PRODUCTION', 'note',
     `${early.length} Issue(s) closed as completed in the last ${CLOSED_BEFORE_PRODUCTION_DAYS} days while a linked PR merged into ${profile.branches.integration} is not yet in ${outcome.label}: ${list.join('; ')}.`,
-    `Leave the Issue closed: the finding clears after the production release (Promote) that contains the merge. ${profile.productionEvidence?.verifier === 'workflow-run' ? 'Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository (only the newest production receipt is trusted), so the Issue then needs a fresh linked PR.' : `Reopening the Issue lets the completion engine close it after the release (a reopen that undoes this close is not a scope change, unless another linked PR merged in between${Array.isArray(profile.productionEvidence) ? ' or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)' : ''}; a title or body text change is). If the work is not done, edit the Issue text or link a new branch or PR to keep it open.`} Close ${profile.repository} Issues by hand only after production (docs/workflow/completion.md). When the early close comment is on, the completion engine also explains this on the Issue (.github#263; not for keyword closes).`));
+    `Leave the Issue closed: the finding clears after the production release (Promote) that contains the merge. ${profile.productionEvidence?.verifier === 'workflow-run' ? 'Reopen only if the work is really not done; a reopen after the merge is a scope change for the completion engine of this repository (only the newest production receipt is trusted), so the Issue then needs a fresh linked PR.' : `Reopening the Issue lets the completion engine close it after the release (a reopen that undoes this close is not a scope change, unless another linked PR merged in between${Array.isArray(profile.productionEvidence) ? ' or a production deployment was made between the merge and this close (then a reopen needs a fresh linked PR)' : ''}; a title change or an edit of Problem, Outcome or Acceptance is). If the work is not done, edit Problem, Outcome or Acceptance or link a new branch or PR to keep it open.`} Close ${profile.repository} Issues by hand only after production (docs/workflow/completion.md). When the early close comment is on, the completion engine also explains this on the Issue (.github#263; not for keyword closes).`));
   return findings;
 }
 
@@ -644,6 +655,7 @@ export async function auditRepository(profile, source, shared) {
       ...checkDependabot(profile, profile.capabilities.dependabot === 'required' ? await source.repoFile(profile.repository, '.github/dependabot.yml', ref) ?? await source.repoFile(profile.repository, '.github/dependabot.yaml', ref) : null),
       ...checkRouting(profile, routing ? await source.repoFile(profile.repository, 'AGENTS.md', ref) : null, routing && contextPath ? await source.repoFile(profile.repository, contextPath, ref) : null, shared.routingCanon, contextPath),
       ...checkProtection(profile, await source.branchRules(profile.repository, ref), await source.classicProtection(profile.repository, ref)),
+      ...checkReleaseTagProtection(profile, profile.release.tagProtection ? await source.tagRulesets(profile.repository) : null),
       ...checkProjectPullRequests(profile, shared.projectPullRequests),
       ...checkIntake(profile, await source.openIssues(profile.repository)),
       ...checkClosedWithOpenPrs(await source.closedIssuesWithOpenPrs(profile.repository)),
@@ -807,7 +819,7 @@ export class GitHubConformanceStore {
   constructor(client, config, registry = loadRegistry()) { this.client = client; this.config = config; this.registry = registry; this.project = null; }
   async listDriftIssues() {
     const rows = await this.client.listAll(`/repos/${SHARED}/issues?state=open&sort=created&direction=asc`);
-    return rows.filter(i => !i.pull_request && parseMarker(i.body)).map(i => ({ number: i.number, state: i.state, body: i.body, nodeId: i.node_id }));
+    return rows.filter(i => !i.pull_request && isKnownAccount(i.user, this.registry) && parseMarker(i.body)).map(i => ({ number: i.number, state: i.state, body: i.body, nodeId: i.node_id }));
   }
   async projectMeta() {
     if (!this.project) {
@@ -892,7 +904,7 @@ export class GitHubConformanceSource {
   // is read name by name and merged newest first) are filtered by exact environment name, creator and task. A receipt source
   // (productionSource, or productionEvidence with a verifier) uses its newest receipt only, as the release caller and
   // the engine do. Otherwise the newest PRODUCTION_STATUS_LOOKAHEAD candidates (more only while none succeeded) are
-  // ordered by the time of their newest `success` status (a Vercel redeploy or rollback re-posts success on an older
+  // ordered by the time of their newest `success` status (a platform redeploy or rollback re-posts success on an older
   // Deployment); a newer Deployment whose newest status is not success (queued, in progress, failure, error) is
   // passed over. The chosen one is validated with the engine's validateProductionReceipt; a failure of the branch or
   // creator rules is returned as `untrusted` (drift), never skipped for an older Deployment.
@@ -968,12 +980,28 @@ export class GitHubConformanceSource {
       return { state: 'unreadable' };
     }
   }
+  // active rulesets for tags; the list has no patterns or rules, so each one is read by id
+  async tagRulesets(repository) {
+    try {
+      const list = await this.client.listAll(`/repos/${repository}/rulesets?targets=tag`);
+      const rulesets = [];
+      for (const { id } of list.filter(r => r.target === 'tag' && r.enforcement === 'active')) {
+        const detail = await this.client.request(`/repos/${repository}/rulesets/${id}`);
+        const { include, exclude } = detail.conditions.ref_name;
+        rulesets.push({ include: [...include], exclude: [...exclude], rules: detail.rules.map(r => r.type) });
+      }
+      return { state: 'ok', rulesets };
+    } catch (error) { return { state: notAvailable(error) ? 'unavailable' : 'unreadable' }; }
+  }
   async projectPullRequests() {
+    const budget = projectReadBudget(this.client, this.pageRetry);
+    return rereadGrownList(() => this.#projectPullRequestsOnce(budget));
+  }
+  async #projectPullRequestsOnce(budget) {
     const rows = [];
     let after = null;
     let totalCount = null;
     let read = 0;
-    const budget = projectReadBudget(this.pageRetry);
     for (;;) {
       const select = d => d?.organization?.projectV2?.items;
       const data = await readProjectItemsPage(this.client, 'query($n:Int!,$a:String){organization(login:"ChipIn-one"){projectV2(number:$n){items(first:100,after:$a){totalCount pageInfo{hasNextPage endCursor} nodes{content{__typename ... on PullRequest{number repository{nameWithOwner}}}}}}}}', { n: this.project, a: after }, { ...this.pageRetry, budget, after, select });
@@ -983,7 +1011,9 @@ export class GitHubConformanceSource {
       read += items.nodes.length;
       for (const node of items.nodes) if (node?.content?.__typename === 'PullRequest') rows.push({ repository: node.content.repository.nameWithOwner, number: node.content.number });
       if (!items.pageInfo.hasNextPage) {
-        if (read !== totalCount) throw new Error(`Project #5 items pagination is incomplete: read ${read} of ${totalCount}`);
+        if (read !== totalCount) {
+          throw Object.assign(new Error(`Project #5 items pagination is incomplete: read ${read} of ${totalCount}`), read > totalCount ? { code: 'PROJECT_ITEMS_GREW' } : {});
+        }
         return rows;
       }
       if (!items.pageInfo.endCursor) throw new Error('Project #5 items pagination cursor is missing');
@@ -1111,29 +1141,44 @@ export class GitHubConformanceSource {
 // CLI
 // ---------------------------------------------------------------------------
 
+// The report a public run may show: status and counts for private repositories, and no error text or
+// reference to a private repository in the row of a public one. The full report goes only to `--full-report`, which the upsert step reads and nothing uploads.
+export function publicReport(report, registry = loadRegistry()) {
+  const visible = f => (isPublishable(f, registry) ? f : { ...f, message: withheldError(f.message), remediation: WITHHELD });
+  return {
+    ...report,
+    ...(report.unregisteredError ? { unregisteredError: withheldError(report.unregisteredError) } : {}),
+    repositories: report.repositories.map(r => (isPublicRepository(r.repository, registry)
+      ? { ...r, findings: r.findings.map(visible), notes: r.notes.map(visible), ...(r.error ? { error: withheldError(r.error) } : {}) }
+      : { repository: r.repository, kind: r.kind, status: r.status, counts: { drift: r.findings.length, notes: r.notes.length }, checkedAt: r.checkedAt })),
+  };
+}
+
 export function renderSummary(report) {
   const lines = [`## Conformance audit (${report.standardVersion}, latest tag ${report.latestTag ?? 'none'})`, '', '| Repository | Status | Drift | Notes |', '| --- | --- | --- | --- |'];
-  for (const r of report.repositories) lines.push(`| ${r.repository} | ${r.status} | ${r.findings.length} | ${r.notes?.length ?? 0} |`);
-  for (const r of report.repositories.filter(x => x.findings.length)) lines.push('', `### ${r.repository}`, ...r.findings.map(f => `- **${f.check}** ${f.message}`));
-  for (const r of report.repositories.filter(x => x.status === 'UNREADABLE')) lines.push('', `### ${r.repository} UNREADABLE`, `- ${r.error}`);
+  for (const r of report.repositories) lines.push(`| ${r.repository} | ${r.status} | ${r.counts?.drift ?? r.findings.length} | ${r.counts?.notes ?? r.notes?.length ?? 0} |`);
+  for (const r of report.repositories.filter(x => x.findings?.length)) lines.push('', `### ${r.repository}`, ...r.findings.map(f => `- **${f.check}** ${f.message}`));
+  for (const r of report.repositories.filter(x => x.status === 'UNREADABLE')) lines.push('', `### ${r.repository} UNREADABLE`, `- ${r.error ?? WITHHELD}`);
   if (report.unregistered.length) lines.push('', '### UNREGISTERED (no action)', ...report.unregistered.map(n => `- ${n}`));
   return `${lines.join('\n')}\n`;
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, overrides = {}) {
   const [command, ...rest] = argv;
-  const opt = { repositories: [], apply: false, activate: null, output: null, summary: null, report: null, dir: null };
+  const opt = { repositories: [], apply: false, activate: null, output: null, summary: null, report: null, dir: null, 'full-report': null };
   for (let i = 0; i < rest.length; i += 1) {
     const flag = rest[i];
     if (flag === '--apply') opt.apply = true;
     else if (flag === '--repository') opt.repositories.push(rest[++i]);
-    else if (['--activate', '--output', '--summary', '--report', '--dir'].includes(flag)) opt[flag.slice(2)] = rest[++i];
+    else if (['--activate', '--output', '--summary', '--report', '--dir', '--full-report'].includes(flag)) opt[flag.slice(2)] = rest[++i];
     else throw new Error(`unknown argument ${flag}`);
   }
   const write = overrides.writeFile ?? writeFile;
   if (command === 'audit') {
-    const source = overrides.source ?? new GitHubConformanceSource(new GitHubClient(env.GITHUB_TOKEN));
-    const report = await audit({ source, repositories: opt.repositories.length ? opt.repositories : null });
+    const source = overrides.source ?? new GitHubConformanceSource(new GitHubClient(env.GITHUB_TOKEN, undefined, { budgetMs: LONG_SCAN_RETRY_BUDGET_MS }));
+    const full = await audit({ source, repositories: opt.repositories.length ? opt.repositories : null });
+    if (opt['full-report']) await write(opt['full-report'], JSON.stringify(full, null, 2) + '\n', { mode: 0o600 });
+    const report = isPublicRun(env) ? publicReport(full) : full;
     if (opt.dir) for (const r of report.repositories) await write(`${opt.dir}/conformance-${r.repository.split('/')[1].replace(/^\./, 'dot-')}.json`, JSON.stringify({ ...r, standardVersion: report.standardVersion, latestTag: report.latestTag }, null, 2) + '\n');
     if (opt.output) await write(opt.output, JSON.stringify(report, null, 2) + '\n');
     if (opt.summary) await write(opt.summary, renderSummary(report));
@@ -1156,5 +1201,5 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(error => { process.stderr.write(`CONFORMANCE BLOCKED: ${error.message}\n`); process.exitCode = 2; });
+  main().catch(error => { process.stderr.write(`CONFORMANCE BLOCKED: ${visibleErrorText(error, SHARED)}\n`); process.exitCode = 2; });
 }

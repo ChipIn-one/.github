@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { readAdmission, verifyAdmission } from './issue-admission.mjs';
-import { blockerProjectStatus, readIssueSnapshot } from './github-metadata.mjs';
+import { GitHubClient, blockerProjectStatus, readIssueSnapshot } from './github-metadata.mjs';
 import { run as runIntake } from './issue-intake.mjs';
 import { safeAdmissionDiagnostics } from './issue-admission-transport.mjs';
 import {
   BLOCKED_BY_DEPENDENCY, COMMENT_MARKER, GitHubNativeStore, appendDeclarations, declare, dependencyBlockers,
-  main, nativeEdges, normalizeIssue, parseDeclarations, parseIssueRef, planIssue, reconcile, renderComment,
+  main, nativeEdges, normalizeIssue, parseDeclarations, parseIssueRef, planIssue, publicReceipt, reconcile, renderComment,
   stripDeclarationLines,
 } from './relationships.mjs';
 
@@ -21,9 +21,9 @@ const OUT = 'ChipIn-one/chipin-notifications'; // not in the registry
 class MemoryStore {
   constructor() { this.issues = new Map(); this.blockedBy = new Set(); this.relates = new Set(); this.parents = new Map();
     this.comments = new Map(); this.calls = []; this.dropWrites = false; this.failAdd = null; this.nextId = 1; this.mutateBodyOnRead = null; }
-  add(ref, { state = 'open', body = '' } = {}) {
+  add(ref, { state = 'open', body = '', author = { __typename: 'User', login: 'syllik' } } = {}) {
     const { repository, number } = parseIssueRef(ref);
-    this.issues.set(ref, { id: `N${this.nextId++}`, ref, repository, number, state, body });
+    this.issues.set(ref, { id: `N${this.nextId++}`, ref, repository, number, state, body, author });
     return ref;
   }
   view(ref) {
@@ -267,6 +267,8 @@ test('readIssueSnapshot: closed-only blockers need no GraphQL read and carry no 
 
 test('readIssueSnapshot: transient blocker Project read failures are rethrown, never dependency blockers', async () => {
   const rest = [restBlocker(FE, 490, 'open')];
+  const offline = new GitHubClient('t', async () => { throw new TypeError('fetch failed'); }, { attempts: 1 });
+  await assert.rejects(readIssueSnapshot(snapshotClient({ blockedBy: rest, graphql: () => offline.graphql('query { x }', {}) }), FE, 493), { code: 'FETCH_FAILED' });
   const transportError = Object.assign(new Error('TRANSPORT_ERROR'), { code: 'TRANSPORT_ERROR' });
   for (const failure of [new Error('GraphQL -> 502: <html>bad gateway</html>'), new Error('GraphQL -> 429: slow down'), transportError,
     Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }), new Error('You have exceeded a secondary rate limit')]) {
@@ -618,21 +620,49 @@ test('GitHubNativeStore: reads normalized Issues and sends correctly oriented mu
   assert.equal(calls.every(c => !/remove|delete/i.test(c.query)), true, 'no removal mutation is ever issued');
 });
 
-test('GitHubNativeStore retries transient failures only', async () => {
-  let attempts = 0;
-  const store = new GitHubNativeStore({ graphql: async () => { attempts += 1; if (attempts < 3) throw new Error('GraphQL -> 502'); return { repository: { issue: null } }; } }, { pause: async () => {} });
-  assert.equal(await store.fetchIssue(`${FE}#1`), null);
-  assert.equal(attempts, 3);
-  let denied = 0;
-  const strict = new GitHubNativeStore({ graphql: async () => { denied += 1; throw new Error('GraphQL -> 403 forbidden'); } }, { pause: async () => {} });
-  await assert.rejects(strict.fetchIssue(`${FE}#1`), /403/);
-  assert.equal(denied, 1);
+test('GitHubNativeStore leaves repeated reads to the client and sends a write once', async () => {
+  const documents = [];
+  const client = new GitHubClient('t', async (url, { body }) => { documents.push(JSON.parse(body).query.slice(0, 8)); throw new TypeError('fetch failed'); }, { wait: async () => {} });
+  const store = new GitHubNativeStore(client);
+  await assert.rejects(store.fetchIssue(`${FE}#1`), /read failed after 3 attempts/);
+  await assert.rejects(store.listOpen(FE), /read failed after 3 attempts/);
+  await assert.rejects(store.addEdge({ type: 'blocked_by', issue: `${FE}#1`, blocker: `${BE}#2` }, {}), /fetch failed/);
+  assert.deepEqual(documents.map(d => d.trim().slice(0, 5)), [...Array(6).fill('query'), 'mutat']);
+});
+
+test('an edge whose write lost its answer: the read-back decides whether it is written again', async () => {
+  const run = async (error, applied) => {
+    const s = new MemoryStore();
+    s.add(`${FE}#1`, { body: deps(`Blocked by: ${BE}#2`) }); s.add(`${BE}#2`);
+    const add = s.addEdge.bind(s);
+    let writes = 0;
+    s.addEdge = async edge => { writes += 1; if (writes > 1) return add(edge); if (applied) await add(edge); throw error; };
+    const row = find(await reconcile({ store: s, mode: 'apply', notify: false }), `${FE}#1`);
+    return { writes, blockers: row.blockers.length, written: s.blockedBy.has(`${FE}#1>${BE}#2`) };
+  };
+  const lost = extra => Object.assign(new Error('GraphQL: fetch failed (ECONNRESET)'), { transient: true }, extra);
+  assert.deepEqual(await run(lost(), true), { writes: 1, blockers: 0, written: true }, 'it was written: not repeated, not a failure');
+  assert.deepEqual(await run(lost(), false), { writes: 2, blockers: 0, written: true }, 'it was not written: once more');
+  // write 1 applied but its answer was lost, the first read-back is stale, write 2 is refused, the second one shows the edge
+  const stale = new MemoryStore();
+  stale.add(`${FE}#1`, { body: deps(`Blocked by: ${BE}#2`) }); stale.add(`${BE}#2`);
+  let writes = 0;
+  stale.addEdge = async edge => {
+    writes += 1;
+    if (writes === 1) throw lost();
+    stale.blockedBy.add(`${edge.issue}>${edge.blocker}`);
+    throw new Error('Blocking issue has already been taken');
+  };
+  const row = find(await reconcile({ store: stale, mode: 'apply', notify: false }), `${FE}#1`);
+  assert.deepEqual([writes, row.blockers, row.added], [2, [], [`blocked_by|${FE}#1|${BE}#2`]]);
+  assert.deepEqual(await run(new Error('GraphQL -> 403: forbidden'), false), { writes: 1, blockers: 2, written: false }, 'refused');
+  assert.deepEqual(await run(lost({ retryAfterMs: 60000 }), false), { writes: 1, blockers: 2, written: false }, 'rate limit: the next run');
 });
 
 test('GitHubNativeStore comments: one marker comment is updated in place', async () => {
   const requests = [];
   const client = {
-    listAll: async () => [{ id: 11, body: `${COMMENT_MARKER}\nold` }],
+    listAll: async () => [{ id: 11, user: { login: 'syllik', type: 'User' }, body: `${COMMENT_MARKER}\nold` }],
     request: async (path, options) => { requests.push([path, options?.method]); return {}; },
   };
   const store = new GitHubNativeStore(client);
@@ -660,6 +690,56 @@ test('CLI: apply needs explicit activation; plan prints a receipt and sets no fa
   assert.equal(applied.outcome, 'OK');
   assert.ok(s.blockedBy.has(`${FE}#1>${BE}#2`));
   process.exitCode = saved;
+});
+
+test('CLI: a public run publishes counts for private repositories, whole entries only for public ones', async () => {
+  const META = 'ChipIn-one/.github';
+  const s = new MemoryStore();
+  s.add(`${FE}#1`, { body: deps('Blocked by: the quoted plan') });
+  s.add(`${FE}#2`, { body: deps(`Relates to: ${META}#5`) });
+  s.add(`${META}#5`);
+  s.add(`${META}#6`, { body: deps('Blocked by: public words') });
+  s.add(`${META}#7`, { body: deps(`Blocked by: ${BE}#999`) });
+  const listOpen = s.listOpen.bind(s);
+  s.listOpen = async repository => { if (repository === BE) throw new Error('quoted answer'); return listOpen(repository); };
+  const run = async env => {
+    const saved = process.exitCode;
+    const write = process.stdout.write;
+    let text; let log = '';
+    process.stdout.write = chunk => { log += chunk; return true; };
+    try {
+      await main(['reconcile', '--repository', FE, '--repository', BE, '--repository', META, '--output', 'r.json'], env, { store: s, writeFile: async (path, value) => { text = value; } });
+    } finally { process.stdout.write = write; process.exitCode = saved; }
+    return { text, log, receipt: JSON.parse(text) };
+  };
+
+  const shown = await run({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: META });
+  for (const text of [shown.text, shown.log]) assert.doesNotMatch(text, /quoted|chipin-(frontend|backend)#/);
+  assert.deepEqual(shown.receipt.privateRepositories, [{ repository: FE, statuses: { BLOCKED: 1, PLANNED: 1 } }, { repository: BE, statuses: { UNREADABLE: 1 } }]);
+  assert.deepEqual(shown.receipt.issues.map(e => [e.issue, e.status]), [[`${META}#5`, 'CLEAN'], [`${META}#6`, 'BLOCKED'], [`${META}#7`, 'BLOCKED']]);
+  assert.match(shown.receipt.issues[1].blockers.join(), /public words/);
+  assert.deepEqual(shown.receipt.issues[2], { issue: `${META}#7`, status: 'BLOCKED', blockers: ['details withheld (public run)'] }, 'mixed edge');
+  assert.equal(shown.receipt.summary.blocked, 3);
+  assert.match(shown.log, /title=Relationships BLOCKED::ChipIn-one\/chipin-frontend: 1 Issue\(s\)\n/);
+  assert.match(shown.log, /::ChipIn-one\/\.github#6: .*public words/);
+
+  const inside = await run({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: FE });
+  assert.match(inside.text, /the quoted plan/);
+  assert.match(inside.log, /chipin-frontend#1: .*the quoted plan/);
+});
+
+test('public receipt: a public Issue keeps no error text', () => {
+  const META = 'ChipIn-one/.github';
+  const entry = (status, blocker) => ({ issue: `${META}#1`, status, declared: [], blockers: [blocker] });
+  const shown = publicReceipt({ issues: [entry('FAILED', '#123 is open'), entry('UNREADABLE', 'GraphQL -> 502: quoted'), entry('BLOCKED', `Target ${META}#2 is unreadable: a title`), entry('BLOCKED', 'own words')] });
+  assert.deepEqual(shown.issues.map(e => e.blockers[0]), ['details withheld (public run)', 'details withheld (public run), HTTP 502', 'details withheld (public run)', 'own words']);
+});
+
+test('public receipt: the mirror block follows the same rule', () => {
+  const entry = issue => ({ issue, status: 'APPLIED', textAppended: ['x'], blockers: [] });
+  const shown = publicReceipt({ issues: [], mirror: [entry(`${FE}#1`), entry('ChipIn-one/.github#2'), entry('ChipIn-one/unknown#3')] });
+  assert.deepEqual(shown.mirror, [entry('ChipIn-one/.github#2')]);
+  assert.deepEqual(shown.privateMirror, [{ repository: FE, statuses: { APPLIED: 1 } }, { repository: 'ChipIn-one/unknown', statuses: { APPLIED: 1 } }]);
 });
 
 test('intake: relationship flags are create-only and refs are validated', async () => {
@@ -691,4 +771,119 @@ test('stripDeclarationLines drops exactly the well-formed declarations of ## Dep
   const mirrored = appendDeclarations(base, ['Relates to: ChipIn-one/.github#221', 'Blocks: ChipIn-one/.github#222']);
   assert.notEqual(mirrored, base);
   assert.equal(stripDeclarationLines(mirrored), stripDeclarationLines(base));
+});
+
+// --- Issue authors ---------------------------------------------------------------------------------
+// Every author the reconciler skips: another person, another app, a deleted account.
+const UNKNOWN_AUTHORS = [
+  { __typename: 'User', login: 'external-user' }, { __typename: 'User', login: 'github-actions' },
+  { __typename: 'Bot', login: 'syllik' }, { __typename: 'Bot', login: 'other-app' }, null,
+];
+
+test('reconcile: an open Issue of an unknown author is skipped and only counted', async () => {
+  for (const author of UNKNOWN_AUTHORS) {
+    for (const mode of ['plan', 'apply']) {
+      const s = new MemoryStore();
+      s.add(`${META}#1`, { author, body: deps(`Blocks: ${KB}#2`, `Parent: ${KB}#3`, 'Blocked by: unique-text') });
+      s.add(`${KB}#2`); s.add(`${KB}#3`);
+      s.comments.set(`${META}#1`, 'old');
+      const receipt = await reconcile({ store: s, mode });
+      assert.equal(s.writes().length, 0);
+      assert.equal(find(receipt, `${META}#1`), undefined);
+      assert.doesNotMatch(JSON.stringify(receipt), /unique-text|external-user/);
+      assert.equal(receipt.summary.skipped, 1);
+      assert.equal(receipt.summary.examined, 2);
+      assert.equal(receipt.outcome, 'OK');
+    }
+  }
+});
+
+test('reconcile: Issues of every known author are examined as before', async () => {
+  for (const author of [{ __typename: 'User', login: 'syllik' }, { __typename: 'User', login: 'olegbal' }, { __typename: 'Bot', login: 'github-actions' }]) {
+    const s = new MemoryStore();
+    s.add(`${FE}#1`, { author, body: deps(`Blocked by: ${BE}#2`) }); s.add(`${BE}#2`, { author });
+    const receipt = await reconcile({ store: s, mode: 'apply' });
+    assert.ok(s.blockedBy.has(`${FE}#1>${BE}#2`));
+    assert.match(s.issues.get(`${BE}#2`).body, /Blocks: ChipIn-one\/chipin-frontend#1/);
+    assert.equal(receipt.summary.skipped, 0);
+  }
+});
+
+test('reconcile: a declaration that targets an Issue of an unknown author writes no edge of any kind', async () => {
+  for (const author of UNKNOWN_AUTHORS) {
+    for (const label of ['Blocked by', 'Blocks', 'Relates to', 'Parent']) {
+      const s = new MemoryStore();
+      s.add(`${FE}#1`, { body: deps(`${label}: ${META}#2`, `Relates to: ${BE}#3`) });
+      s.add(`${META}#2`, { author, body: 'x' }); s.add(`${BE}#3`);
+      const receipt = await reconcile({ store: s, mode: 'apply', notify: false });
+      assert.equal(find(receipt, `${FE}#1`).status, 'BLOCKED');
+      assert.match(find(receipt, `${FE}#1`).blockers.join('\n'), /The author of target ChipIn-one\/\.github#2 is not a known account/);
+      assert.equal(s.writes().length, 0);
+    }
+  }
+});
+
+test('reconcile: an existing native edge to an Issue of an unknown author stays; only the known side is mirrored', async () => {
+  const s = new MemoryStore();
+  s.add(`${FE}#1`, { body: 'x' }); s.add(`${META}#2`, { author: UNKNOWN_AUTHORS[0], body: 'y' }); s.add(`${BE}#3`, { body: deps(`Relates to: ${FE}#1`) });
+  s.blockedBy.add(`${FE}#1>${META}#2`);
+  const receipt = await reconcile({ store: s, mode: 'apply', notify: false });
+  assert.equal(receipt.outcome, 'OK');
+  assert.match(s.issues.get(`${FE}#1`).body, /Blocked by: ChipIn-one\/\.github#2/);
+  assert.equal(s.issues.get(`${META}#2`).body, 'y', 'neither the main pass nor the mirror pass edits it');
+  const again = await reconcile({ store: s, mode: 'apply', notify: false });
+  assert.equal(find(again, `${FE}#1`).status, 'CLEAN');
+});
+
+test('declare: neither an Issue of an unknown author nor such a target is written', async () => {
+  const s = new MemoryStore();
+  s.add(`${FE}#1`, { body: 'x' }); s.add(`${BE}#3`);
+  s.add(`${META}#2`, { author: UNKNOWN_AUTHORS[0], body: deps(`Blocks: ${KB}#4`) }); s.add(`${KB}#4`);
+  const self = await declare({ store: s, issue: `${META}#2`, additions: [{ kind: 'relates_to', target: `${BE}#3` }], apply: true });
+  assert.match(self.blockers[0], /The author of ChipIn-one\/\.github#2 is not a known account/);
+  const target = await declare({ store: s, issue: `${FE}#1`, additions: [{ kind: 'relates_to', target: `${META}#2` }], apply: true });
+  assert.match(target.blockers[0], /not a known account/);
+  assert.equal(s.writes().length, 0);
+});
+
+test('GitHubNativeStore: reads ask for the author with its kind and the reconciler uses it', async () => {
+  const node = (number, author, body = '') => ({ id: `ID${number}`, number, state: 'OPEN', body, updatedAt: 't', author, repository: { nameWithOwner: META } });
+  const queries = [];
+  const client = { graphql: async (query, variables) => {
+    queries.push(query);
+    if (!/RelList/.test(query)) return { repository: { issue: node(variables.number, { __typename: 'User', login: 'syllik' }) } };
+    return { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [
+      node(1, { __typename: 'Bot', login: 'github-actions' }), node(2, { __typename: 'User', login: 'olegbal' }),
+      node(3, { __typename: 'User', login: 'github-actions' }, deps('Blocked by: nope')), node(4, null, deps('Blocked by: nope')),
+    ] } } };
+  } };
+  const store = new GitHubNativeStore(client);
+  const receipt = await reconcile({ store, mode: 'plan', repositories: [META] });
+  assert.deepEqual(receipt.issues.map(e => [e.issue, e.status]), [[`${META}#1`, 'CLEAN'], [`${META}#2`, 'CLEAN']]);
+  assert.equal(receipt.summary.skipped, 2);
+  await store.fetchIssue(`${META}#5`);
+  for (const query of queries) assert.match(query, /author \{ __typename login \}/);
+});
+
+test('GitHubNativeStore comments: the marker counts only in a comment of a known account', async () => {
+  const requests = [];
+  const client = {
+    listAll: async () => [{ id: 11, user: { login: 'external-user', type: 'User' }, body: COMMENT_MARKER }, { id: 12, user: null, body: COMMENT_MARKER }],
+    request: async (path, options) => { requests.push([path, options.method]); return {}; },
+  };
+  const store = new GitHubNativeStore(client);
+  assert.equal(await store.hasComment(`${FE}#1`), false);
+  assert.equal(await store.upsertComment(`${FE}#1`, `${COMMENT_MARKER}\nnew`), 'created');
+  assert.deepEqual(requests, [[`/repos/${FE}/issues/1/comments`, 'POST']]);
+});
+
+test('renderComment: quoted text is one inert line per blocker', () => {
+  const { errors } = parseDeclarations('## Dependencies\nBlocked by: `x` @olegbal <!-- chipin-issue-intake-queued:v1 {} --> [a](b)\n');
+  const comment = renderComment(`${FE}#1`, [...errors, 'line\n\n## Heading\n- item']);
+  assert.equal(comment.split('<!--').length, 2, 'only its own marker');
+  assert.equal(comment.split('-->').length, 2);
+  const quoted = comment.split('\n').filter(line => line.startsWith('- '));
+  assert.equal(quoted.length, 2);
+  for (const line of quoted) assert.match(line, /^- `[^`]+`$/);
+  assert.doesNotMatch(comment, /^## Heading/m);
 });

@@ -1,0 +1,82 @@
+name: Master failures
+
+# Posts to the CI Slack channel when a run on master fails: a push, a schedule, a dispatch, an Issue event, or a run that
+# another workflow started (.github#397, model: chipin-frontend). Pull request runs show their result on the pull request
+# and are never posted.
+#
+# `workflows` holds the exact `name:` of each workflow. automation/workflow-runs.test.mjs fails when a workflow with such a
+# trigger is missing from it and has no exception there. This workflow is not in the list, so it never reports itself.
+#
+# Not reported:
+# - a run that ends as `cancelled`. GitHub uses that word for a replaced waiting run and also for a job that hits its job
+#   timeout, so the script steps of the jobs that write have a step timeout below the job's: that one is a failure. A job
+#   timeout stays silent in the jobs without step timeouts: automation tests, KB validation, release, Native Development
+#   link, finalizer `plan` and `enqueue`, bridge `validate`, drain retry `wait` and relationships `settle`.
+# - a failed Slack post or a missing secret: only a warning on a green run of this workflow.
+# - a failure of this workflow itself.
+#
+# This repository is public, and so are its logs: the message holds the workflow name, event, conclusion, commit and links.
+# No checkout and no token permission; always a GitHub-hosted runner.
+on:
+  workflow_run:
+    workflows:
+      - Automation tests
+      - Conformance audit
+      - Connector issue intake bridge
+      - Frontend production completion
+      - Integration completion
+      - Issue intake drain retry
+      - Issue metadata finalizer
+      - KB documentation validation
+      - Native Development link
+      - Relationships reconcile
+      - Release on master
+    types:
+      - completed
+    # The head branch of the run. A fork can also call its branch master, so the job checks the event too.
+    branches:
+      - master
+
+permissions: {}
+
+jobs:
+  notify:
+    name: 'Notify #ci on master failure'
+    if: >-
+      github.event.workflow_run.head_branch == 'master' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["push","schedule","workflow_dispatch","repository_dispatch","workflow_run","issues"]'), github.event.workflow_run.event) &&
+      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      # Event fields reach the shell through env; jq escapes `&<>` for Slack mrkdwn.
+      - name: Build the Slack message
+        id: message
+        env:
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          text="$(jq -nr \
+            --arg workflow "$WORKFLOW" --arg event "$EVENT" --arg conclusion "$CONCLUSION" \
+            --arg sha "${SHA:0:7}" --arg commit "$COMMIT_URL" --arg run "$RUN_URL" \
+            'def e: gsub("[\r\n]+";" ") | gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
+             ":red_circle: .github: \($workflow|e): \($conclusion|e) (\($event|e)) at <\($commit|e)|\($sha|e)> - <\($run|e)|run>"')"
+          printf 'text=%s\n' "$text" >> "$GITHUB_OUTPUT"
+      # Never fails the job; an empty webhook gives `skipped`, any other problem gives its own warning.
+      - name: Post to Slack
+        id: slack
+        uses: ChipIn-one/.github/automation/slack-notify-action@dd72c547c2283657553b3fea62988c532aec2003 # v1.24.1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_CI }}
+          text: ${{ steps.message.outputs.text }}
+          timeout-seconds: '10'
+      - name: Warn when the webhook is missing
+        if: steps.slack.outputs.result == 'skipped'
+        run: echo "::warning title=Master failure not reported::The secret SLACK_WEBHOOK_CI is not set in this repository, so no Slack message was sent (docs/workflow/notifications.md)."

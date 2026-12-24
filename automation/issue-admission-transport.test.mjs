@@ -6,7 +6,7 @@ const stub = (record, value = '{}') => async (_program, args) => { record.push(a
 
 test('token-backed HTTP 503/429 and network errors normalize as transient without leaking bodies', async () => {
   for (const status of [429, 500, 503]) {
-    const raw = new GitHubClient('approved', async () => ({ok:false, status, text:async () => 'SENSITIVE_RESPONSE_BODY'}));
+    const raw = new GitHubClient('approved', async () => ({ok:false, status, text:async () => 'SENSITIVE_RESPONSE_BODY'}), {wait:async () => {}});
     const client = new TokenReadClient(raw);
     await assert.rejects(client.request('/repos/ChipIn-one/chipin-frontend/issues/153'), e => {
       assert.equal(e.code, 'TRANSPORT_ERROR');
@@ -16,8 +16,11 @@ test('token-backed HTTP 503/429 and network errors normalize as transient withou
     await assert.rejects(client.graphql('query MetadataProject($org: String!) { organization(login: $org) { id } }', {org:'ChipIn-one'}),
       {code:'TRANSPORT_ERROR'});
   }
-  const raw = new GitHubClient('approved', async () => { throw new TypeError('fetch failed'); });
-  await assert.rejects(new TokenReadClient(raw).request('/repos/ChipIn-one/chipin-frontend/issues/153'), {code:'TRANSPORT_ERROR'});
+  const timeout = () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+  for (const fail of [() => { throw new TypeError('fetch failed'); }, timeout]) {
+    const raw = new GitHubClient('approved', async () => fail(), {wait:async () => {}});
+    await assert.rejects(new TokenReadClient(raw).request('/repos/ChipIn-one/chipin-frontend/issues/153'), {code:'TRANSPORT_ERROR'});
+  }
 });
 test('token-backed auth failure and schema failure remain permanent; writes forbidden', async () => {
   for (const [status, code] of [[401,'PERMISSION_DENIED'],[403,'PERMISSION_DENIED'],[422,'SCHEMA_UNREADABLE']]) {

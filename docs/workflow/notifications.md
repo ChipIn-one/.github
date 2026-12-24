@@ -12,7 +12,7 @@ Owner decision, 2026-11-14:
   2. Slack needs state: deduplication, digests or routing.
 - End-user notifications (push, email, Telegram) are out of scope. They are tracked in [chipin-frontend#222](https://github.com/ChipIn-one/chipin-frontend/issues/222).
 
-The repository `chipin-notifications` held the design of a standalone service that was never built. It is archived once this page is merged.
+The repository `chipin-notifications` held the design of a standalone service that was never built. It is archived.
 
 ## Earlier decisions D21 to D24
 
@@ -35,6 +35,7 @@ Owner decision, 2026-11-25: releases and CI never share a channel.
 | `#fe-releases` | frontend release QA (handoff and results) and production release announcements | `SLACK_WEBHOOK_FE_RELEASES` |
 | `#be-releases` | reserved for backend release announcements; nothing posts there yet | none yet |
 | `#ci-releases` | the GitHub Slack app feed; no workflow writes there | none |
+| `#backend-health` | the external health check of the staging and production API: down and recovered | none in GitHub; see [Outside GitHub Actions](#outside-github-actions) |
 
 A secret name always means the same channel in every repository. A new kind of message that fits neither `#ci` nor a release channel gets a new channel, a new webhook and a new secret name.
 
@@ -42,20 +43,28 @@ A secret name always means the same channel in every repository. A new kind of m
 
 | Repository | Workflow | Event | Channel | Secret |
 | --- | --- | --- | --- | --- |
-| `chipin-frontend` | `frontend-ci.yml`, job `notify-master-failure` | `frontend-ci` fails on a push to `master` | `#ci` | `SLACK_WEBHOOK_CI` |
+| `chipin-frontend` | `master-failures.yml`, job `notify` | a workflow in its `workflow_run` list (`Frontend CI` and others) fails, times out or cannot start on `master` | `#ci` | `SLACK_WEBHOOK_CI` |
+| `.github` | `master-failures.yml`, job `notify` ([#397](https://github.com/ChipIn-one/.github/issues/397)) | a workflow in its `workflow_run` list fails on `master`: push, schedule, dispatch, Issue event or a run started by another workflow. Not reported: a `cancelled` run, which is also how GitHub names a job timeout. The script steps of the jobs that write have a shorter step timeout, which is a failure; a job timeout stays silent in automation tests, KB validation, release, Native Development link, finalizer `plan` and `enqueue`, bridge `validate`, drain retry `wait` and relationships `settle`. A failed Slack post or a missing secret is only a warning on a green run, and a failure of `master-failures.yml` itself is not reported | `#ci` | `SLACK_WEBHOOK_CI` |
 | `chipin-frontend` | `prepare-release-qa.yml` | release candidate QA handoff: mentions the assigned QA, or says the owner checks, or says no QA is needed | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-frontend` | `release-qa-result.yml` | a QA result is posted or withdrawn on the QA Issue | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
-| `chipin-frontend` | `release-on-production.yml`, job `notify` | production release announcement, rollback, or not released ([chipin-frontend#484](https://github.com/ChipIn-one/chipin-frontend/issues/484)) | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
-| `chipin-backend` | `notify-deploy-failure.yml` ([chipin-backend#312](https://github.com/ChipIn-one/chipin-backend/issues/312), in progress) | `Deploy Staging`, `Redeploy Staging` or `Deploy Production` fails or times out | `#ci` | `SLACK_WEBHOOK_CI` |
+| `chipin-frontend` | `release-followup.yml`, job `notify` | production release or rollback announcement ([chipin-frontend#484](https://github.com/ChipIn-one/chipin-frontend/issues/484)) | `#fe-releases` | `SLACK_WEBHOOK_FE_RELEASES` |
+| `chipin-backend` | `notify-deploy-failure.yml` ([chipin-backend#312](https://github.com/ChipIn-one/chipin-backend/issues/312)) | `Deploy Staging`, `Redeploy Staging` or `Deploy Production` fails or times out | `#ci` | `SLACK_WEBHOOK_CI` |
 
 There is no feed of successes. Only failures, QA handoffs and results, and production releases post.
 
+### Outside GitHub Actions
+
+One source is not a workflow: the external health check of the backend, owned by olegbal. It runs on a separate host, so it still reports when a whole server is down, and it posts to `#backend-health` only when the state changes (down, recovered).
+
+- It posts through its own Incoming Webhook of the shared Slack App (ChipIn Alerts). The URL is stored in the configuration on that host. It is not a GitHub secret and is never committed.
+- Setup and operation are described in section 7a of the backend's [INFRASTRUCTURE.md](https://github.com/ChipIn-one/chipin-backend/blob/develop/deploy/INFRASTRUCTURE.md) (private repository).
+
 ## Secrets
 
-- Each repository stores its own webhook secret. Organization secrets are not available to private repositories on the Free plan.
+- Each repository stores its own webhook secret.
 - `SLACK_WEBHOOK_CI` holds the `#ci` webhook and `SLACK_WEBHOOK_FE_RELEASES` the `#fe-releases` webhook. The same URL is stored in every repository that posts to that channel, always under the same secret name.
 - A webhook URL posts to exactly one channel, so pointing a secret at another channel means storing that channel's webhook URL; the workflows do not change.
-- A missing secret means the step is skipped. It is never a failure.
+- A missing secret means the step is skipped. It is never a failure. In `.github`, `master-failures.yml` then ends with a warning on the run.
 - The URL must come from `secrets.*`, never `vars.*`: variables are not secret and are not masked in logs.
 - The URL is never printed, echoed or written to a summary.
 

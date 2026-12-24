@@ -7,7 +7,7 @@
 # ChipIn-one/chipin-frontend uses org-sweep without this caller (owner decision, .github#217). Copy to
 # .github/workflows/completion.yml in the repository, set the integration branch, the production environment and the pin.
 # Triggers (docs/workflow/completion.md, deployment-receipt):
-# - deployment_status: a production receipt arrived (the platform, e.g. Vercel, writes the Deployment status). The job
+# - deployment_status: a production receipt arrived (a deploy platform writes the Deployment status). The job
 #   runs only for state success in the registry environment; previews, pending and failed statuses start nothing.
 #   The engine re-validates every receipt itself (environment, creator, newest status, SHA on the branch).
 # - push to the integration branch: a linked PR merged; the Issue moves Todo / In Progress -> Awaiting release.
@@ -39,7 +39,7 @@ concurrency:
 jobs:
   completion:
     # productionEvidence.environment from workflow-registry.yaml. For a list of names, compare each one in full, e.g.
-    # (github.event.deployment.environment == 'Production' || github.event.deployment.environment == 'Production – chipin-frontend')
+    # (github.event.deployment.environment == 'Production' || github.event.deployment.environment == 'Production – app')
     # (EN DASH U+2013); never a prefix or contains(). This `if:` is only a coarse trigger filter (Actions `==` is
     # case-insensitive); the exact check is the engine's, which re-validates every receipt by exact string equality.
     if: >-

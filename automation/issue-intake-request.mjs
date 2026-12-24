@@ -10,6 +10,9 @@ import {
 } from './issue-intake.mjs';
 import { assertFreshReceipt, requiredOwner } from './issue-admission.mjs';
 import { GitHubClient } from './github-metadata.mjs';
+import { inertJson, inertText } from './inert-text.mjs';
+import { ACTIONS_BOT, accountLogin } from './known-accounts.mjs';
+import { OwnError, WITHHELD, mayPublish, visibleErrorText } from './public-output.mjs';
 
 const REQUEST_SCHEMA_VERSION = 1;
 const BRIDGE_SCHEMA_VERSION = 1;
@@ -17,11 +20,17 @@ const REQUEST_TITLE_PREFIX = '[issue-intake]';
 const REQUEST_MARKER = 'chipin-issue-intake-request:v1';
 const QUEUE_MARKER = 'chipin-issue-intake-queued:v1';
 const RESULT_MARKER = 'chipin-issue-intake-result:v1';
-const QUEUE_COMMENT_AUTHOR = 'github-actions[bot]';
-// A request whose read-back is still pending after this many PENDING results (about 3 hours with the
-// 30-minute retry drain) is reported BLOCKED so a permanent divergence reaches a human.
-export const MAX_PENDING_RETRIES = 6;
-const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
+const QUEUE_COMMENT_AUTHOR = ACTIONS_BOT;
+// A request whose read-back is still pending this long after its first PENDING result is reported BLOCKED, so a permanent
+// divergence reaches a human. Time, not a number of retries: how often a retry runs is up to GitHub (.github#397).
+export const MAX_PENDING_MS = 3 * 60 * 60_000;
+// A queued drain does not repeat a request that another drain left PENDING less than this ago. Shorter than the wait of the
+// follow-up drain (10 minutes, issue-intake-drain-retry.yml), so that one always tries again.
+export const PENDING_RETRY_GAP_MS = 5 * 60_000;
+// Narrower than the known accounts (known-accounts.mjs): only these may request an intake.
+export const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
+// The author of the control Issue as the API returns it.
+const isTrustedControlIssue = (issue) => TRUSTED_ACTORS.has(accountLogin(issue?.user));
 const ALLOWED_REQUEST_KEYS = new Set([
   'target',
   'issueType',
@@ -172,12 +181,12 @@ export function renderQueueComment(request) {
   };
   return [
     '<!-- ' + QUEUE_MARKER,
-    JSON.stringify(payload),
+    inertJson(payload),
     '-->',
     '### Canonical issue intake',
     '',
     '- Outcome: **QUEUED**',
-    '- Target: \`' + payload.target + '\`',
+    '- Target: ' + inertText(payload.target),
     '',
     'This validated request is durably queued. Canonical writes are performed only by the shared serialized intake drain.',
     '',
@@ -197,6 +206,7 @@ export function parseResultComment(body) {
 }
 
 export function pendingQueueItems(issue, comments) {
+  if (!isTrustedControlIssue(issue)) return [];
   const resultIds = new Set();
   const pendingResults = new Map();
   const queued = [];
@@ -204,13 +214,21 @@ export function pendingQueueItems(issue, comments) {
     if (comment?.user?.login !== QUEUE_COMMENT_AUTHOR) continue;
     const result = parseResultComment(comment.body);
     if (result && result.status !== 'pending') resultIds.add(result.queueCommentId);
-    else if (result) pendingResults.set(result.queueCommentId, (pendingResults.get(result.queueCommentId) ?? 0) + 1);
+    else if (result) {
+      const seen = pendingResults.get(result.queueCommentId) ?? { retries: 0, since: Infinity, latest: 0 };
+      // an unreadable date counts as long ago: the limit must hold
+      const at = Date.parse(comment.created_at) || 0;
+      pendingResults.set(result.queueCommentId, { retries: seen.retries + 1, since: Math.min(seen.since, at), latest: Math.max(seen.latest, at) });
+    }
     const request = parseQueueComment(comment.body);
     if (request) queued.push({ id: comment.id, request });
   }
   return queued
     .filter((entry) => !resultIds.has(entry.id) && entry.request.requestIssue === issue?.number)
-    .map((entry) => ({ ...entry, pendingRetries: pendingResults.get(entry.id) ?? 0 }))
+    .map((entry) => {
+      const { retries = 0, since = null, latest = null } = pendingResults.get(entry.id) ?? {};
+      return { ...entry, pendingRetries: retries, pendingSince: since, pendingLatest: latest };
+    })
     .sort((a, b) => a.id - b.id);
 }
 
@@ -414,27 +432,27 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
     '',
     `- Outcome: **${complete ? 'COMPLETE' : pending ? 'PENDING' : 'BLOCKED'}**`,
   ];
-  if (receipt?.request?.target) lines.push(`- Target: \`${receipt.request.target}\``);
+  if (receipt?.request?.target) lines.push(`- Target: ${inertText(receipt.request.target)}`);
   if (receipt?.request) {
     lines.push(
-      `- Requested: \`${receipt.request.issueType}\` / \`${receipt.request.priority}\` / severity \`${receipt.request.severity ?? 'none'}\``,
+      `- Requested: ${inertText(receipt.request.issueType)} / ${inertText(receipt.request.priority)} / severity ${inertText(receipt.request.severity ?? 'none')}`,
     );
   }
   if (receipt?.intake?.receipt) {
     lines.push(
-      `- Read-back: Type \`${receipt.intake.receipt.issueType ?? 'missing'}\`, Priority \`${field(receipt, 'Priority') ?? 'missing'}\`, Severity \`${field(receipt, 'Severity') ?? 'none'}\`, Milestone \`${receipt.intake.receipt.milestone ?? 'none'}\``,
-      `- Project #5: membership \`${receipt.intake.receipt.project?.membershipCount ?? 'unreadable'}\`, Status \`${receipt.intake.receipt.project?.status ?? 'unreadable'}\``,
-      `- Native assignees: \`${(receipt.intake.receipt.assignees ?? []).join(', ') || 'unreadable'}\`, required \`${receipt.intake.receipt.requiredAssignee ?? 'unreadable'}\``,
-      `- Admission: \`${receipt.intake.receipt.status ?? 'BLOCKED'}\`, revision \`${receipt.intake.receipt.revision ?? 'unreadable'}\`, read-back \`${receipt.intake.receipt.checkedAt ?? 'unreadable'}\``,
+      `- Read-back: Type ${inertText(receipt.intake.receipt.issueType ?? 'missing')}, Priority ${inertText(field(receipt, 'Priority') ?? 'missing')}, Severity ${inertText(field(receipt, 'Severity') ?? 'none')}, Milestone ${inertText(receipt.intake.receipt.milestone ?? 'none')}`,
+      `- Project #5: membership ${inertText(receipt.intake.receipt.project?.membershipCount ?? 'unreadable')}, Status ${inertText(receipt.intake.receipt.project?.status ?? 'unreadable')}`,
+      `- Native assignees: ${inertText((receipt.intake.receipt.assignees ?? []).join(', ') || 'unreadable')}, required ${inertText(receipt.intake.receipt.requiredAssignee ?? 'unreadable')}`,
+      `- Admission: ${inertText(receipt.intake.receipt.status ?? 'BLOCKED')}, revision ${inertText(receipt.intake.receipt.revision ?? 'unreadable')}, read-back ${inertText(receipt.intake.receipt.checkedAt ?? 'unreadable')}`,
     );
   }
   if (receipt?.intake?.applied?.length) {
-    lines.push(`- Applied: ${receipt.intake.applied.map((item) => `\`${item}\``).join(', ')}`);
+    lines.push(`- Applied: ${receipt.intake.applied.map((item) => inertText(item)).join(', ')}`);
   }
-  if (pending && receipt?.pending?.detail) lines.push(`- Pending: \`${receipt.pending.code}\` — ${receipt.pending.detail}`);
+  if (pending && receipt?.pending?.detail) lines.push(`- Pending: ${inertText(receipt.pending.code)} — ${inertText(receipt.pending.detail)}`);
   if (receipt?.blockers?.length) {
     lines.push('', 'Blockers:');
-    for (const blocker of receipt.blockers) lines.push(`- ${blocker}`);
+    for (const blocker of receipt.blockers) lines.push(`- ${inertText(blocker)}`);
   }
   lines.push('', complete
     ? 'Raw connector issue creation has been completed through the canonical intake path.'
@@ -445,7 +463,7 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
     lines.push(
       '',
       '<!-- ' + RESULT_MARKER,
-      JSON.stringify({ queueCommentId, status: complete ? 'complete' : pending ? 'pending' : 'blocked', intake: complete ? receipt.intake?.receipt : null }),
+      inertJson({ queueCommentId, status: complete ? 'complete' : pending ? 'pending' : 'blocked', intake: complete ? receipt.intake?.receipt : null }),
       '-->',
     );
   }
@@ -459,8 +477,9 @@ export async function drainQueue({
   intakeRunner = runIntake,
   outputPrefix = 'issue-intake-drain',
   state = 'all',
+  now = Date.now,
 }) {
-  if (!writeToken) throw new Error('CHIPIN_CANONICAL_WRITE_TOKEN is required for canonical queue drain.');
+  if (!writeToken) throw new OwnError('CHIPIN_CANONICAL_WRITE_TOKEN is required for canonical queue drain.');
   if (state !== 'all' && state !== 'open') throw new Error('Drain state must be all or open.');
   const issues = await queueClient.listAll('/repos/ChipIn-one/.github/issues?state=' + state + '&sort=created&direction=asc');
   const summary = {
@@ -471,12 +490,18 @@ export async function drainQueue({
 
   for (const issue of issues) {
     if (issue?.pull_request || !Number.isInteger(issue?.number) || !String(issue?.title ?? '').startsWith(REQUEST_TITLE_PREFIX + ' ')) continue;
+    if (!isTrustedControlIssue(issue)) continue;
     const comments = await queueClient.listAll('/repos/ChipIn-one/.github/issues/' + issue.number + '/comments');
     const pending = pendingQueueItems(issue, comments);
     if (!pending.length) continue;
 
     for (const queued of pending) {
       const checked = validateQueuedRequest(config, queued.request);
+      const overdue = () => queued.pendingSince !== null && now() - queued.pendingSince >= MAX_PENDING_MS;
+      if (checked.valid && queued.pendingLatest !== null && now() - queued.pendingLatest < PENDING_RETRY_GAP_MS && !overdue()) {
+        summary.entries.push({ requestIssue: issue.number, queueCommentId: queued.id, target: checked.request.target, status: 'pending', blockers: [] });
+        continue;
+      }
       const receipt = {
         schemaVersion: BRIDGE_SCHEMA_VERSION,
         requestSchemaVersion: REQUEST_SCHEMA_VERSION,
@@ -503,8 +528,8 @@ export async function drainQueue({
           receipt.intake = intake;
           receipt.blockers.push(...(intake?.blockers ?? []));
           receipt.status = intakeStatus(intake, checked.request.target, receipt.blockers);
-          if (receipt.status === 'pending' && queued.pendingRetries >= MAX_PENDING_RETRIES) {
-            receipt.blockers.push('Read-back still pending after ' + queued.pendingRetries + ' retries ('
+          if (receipt.status === 'pending' && overdue()) {
+            receipt.blockers.push('Read-back still pending after ' + queued.pendingRetries + ' PENDING results over more than ' + MAX_PENDING_MS / 3_600_000 + ' hours ('
               + (intake.pending?.code ?? 'unknown') + '); the Project #5 read-back (Issue side) never confirmed membership or Status. Check Project #5 by hand, then edit/reopen this request to retry.');
             receipt.status = 'blocked';
           } else if (receipt.status === 'pending') {
@@ -530,7 +555,7 @@ export async function drainQueue({
       });
     }
 
-    // A request with a pending read-back stays open so that the scheduled retry drain (open
+    // A request with a pending read-back stays open so that the retry drain (open
     // control Issues only) finds it again; every other request is closed as before.
     const stillPending = summary.entries.some((entry) => entry.requestIssue === issue.number && entry.status === 'pending');
     if (!stillPending) {
@@ -547,6 +572,14 @@ export async function drainQueue({
   return summary;
 }
 
+// The uploaded summary: in a public run an entry for a private repository keeps its status and the number of blockers.
+export function publicDrainSummary(summary, options) {
+  return { ...summary, entries: summary.entries.map(({ blockers, ...entry }) => (
+    mayPublish(String(entry.target ?? '').split('#')[0], blockers, options)
+      ? { ...entry, blockers }
+      : { ...entry, blockerCount: blockers.length, note: WITHHELD })) };
+}
+
 function parseCli(argv) {
   const args = { command: argv[0] ?? null };
   for (let i = 1; i < argv.length; i += 1) {
@@ -558,7 +591,7 @@ function parseCli(argv) {
   return args;
 }
 
-async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), env = process.env, overrides = {}) {
   const args = parseCli(argv);
   if (args.command === 'validate') {
     const receipt = await validateCommand({
@@ -577,15 +610,16 @@ async function main(argv = process.argv.slice(2)) {
   }
   if (args.command === 'drain') {
     const config = await readJson(args.config ?? 'automation/metadata-migration.config.json');
-    const queueClient = new GitHubClient(process.env.GITHUB_TOKEN);
+    const queueClient = overrides.queueClient ?? new GitHubClient(env.GITHUB_TOKEN);
     const summary = await drainQueue({
       config,
       queueClient,
-      writeToken: process.env.CHIPIN_CANONICAL_WRITE_TOKEN,
+      writeToken: env.CHIPIN_CANONICAL_WRITE_TOKEN,
+      intakeRunner: overrides.intakeRunner,
       outputPrefix: args['output-prefix'] ?? 'issue-intake-drain',
       state: args.state ?? 'all',
     });
-    if (args['summary-output']) await writeJson(args['summary-output'], summary);
+    if (args['summary-output']) await writeJson(args['summary-output'], publicDrainSummary(summary, { env }));
     // attention-required (a blocked request) exits 2; pending (read-back lag, retried by the next
     // drain) and complete exit 0 so a transient lag does not turn the run red.
     if (summary.outcome === 'attention-required') process.exitCode = 2;
@@ -633,7 +667,7 @@ async function main(argv = process.argv.slice(2)) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
-    console.error(error.message);
+    console.error(visibleErrorText(error, 'ChipIn-one/.github'));
     process.exitCode = 1;
   });
 }

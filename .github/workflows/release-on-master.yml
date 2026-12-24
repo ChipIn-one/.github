@@ -13,12 +13,15 @@ permissions:
   contents: write               # tags and GitHub Releases in this repository (the called workflow inherits this)
   pull-requests: read           # inventory: merged pull requests of the commits since the previous tag
 concurrency:
-  group: release-${{ github.repository }}   # one release run at a time; the newest push waits in the queue (GitHub keeps one pending run per group)
+  # One release run at a time. GitHub keeps one waiting run: a newer push replaces it, and its pull requests are released
+  # by the newer run, which counts everything merged since the previous tag. Not `queue: max`: GitHub does not guarantee the
+  # order, and a run for an older commit after a newer tag would block (.github#397).
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 jobs:
   release:
     if: github.repository_owner == 'ChipIn-one'
-    uses: ChipIn-one/.github/.github/workflows/release.yml@6a619d677a315e6dd145b68148634dcab8af8bea # v1.15.0
+    uses: ChipIn-one/.github/.github/workflows/release.yml@08b0bae1d298d1d3ee9c63e4afdc7cec91bd03d9 # v1.23.0
     with:
       apply: true               # false prints the plan only
     secrets:

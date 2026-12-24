@@ -3,7 +3,7 @@ import process from "node:process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { GitHubClient, readProjectSnapshot } from "./github-metadata.mjs";
+import { GitHubClient, readProjectSnapshot, rereadGrownList } from "./github-metadata.mjs";
 import {
   FRONTEND_REPOSITORY,
   INTEGRATION_BRANCH,
@@ -11,6 +11,7 @@ import {
   evaluateIssueForCompletion,
   evaluateRequiredRelationships,
 } from "./frontend-production-completion-policy.mjs";
+import { releasedOpenListOf } from "./released-open-list.mjs";
 
 const OPEN_ISSUES_QUERY = [
   "query FrontendCompletionCandidates($owner: String!, $repo: String!, $after: String) {",
@@ -20,6 +21,7 @@ const OPEN_ISSUES_QUERY = [
   "      pageInfo { hasNextPage endCursor }",
   "      nodes {",
   "        number title url state createdAt updatedAt lastEditedAt",
+  "        body viewerDidAuthor labels(first: 100) { nodes { name } }",
   "        linkedBranches(first: 100) { totalCount }",
   "        timelineItems(last: 100, itemTypes: [CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT]) {",
   "          totalCount",
@@ -167,6 +169,7 @@ function normalizeIssue(node) {
   const timeline = normalizeTimeline(node.timelineItems);
   const reopenedAt = timeline.readable ? (timeline.reopenedAt.slice().sort().at(-1) ?? null) : null;
   const development = node.closedByPullRequestsReferences ?? { totalCount: 0, nodes: [] };
+  const releasedOpenList = releasedOpenListOf(node);
 
   return {
     number: node.number,
@@ -181,10 +184,16 @@ function normalizeIssue(node) {
     linkedBranchCount: Number(node.linkedBranches?.totalCount ?? 0),
     linkedPullRequestTotalCount: Number(development.totalCount ?? 0),
     linkedPullRequests: (development.nodes ?? []).filter(Boolean).map(normalizePullRequest),
+    // the engine's own list Issue (.github#387); the body of any other Issue is not kept here
+    ...(releasedOpenList ? { releasedOpenList } : {}),
   };
 }
 
 export async function readOpenFrontendIssues(client, repository = FRONTEND_REPOSITORY) {
+  return rereadGrownList(() => readOpenFrontendIssuesOnce(client, repository));
+}
+
+async function readOpenFrontendIssuesOnce(client, repository) {
   const { owner, repo } = splitRepository(repository);
   const issues = [];
   let after = null;
@@ -208,8 +217,10 @@ export async function readOpenFrontendIssues(client, repository = FRONTEND_REPOS
   }
 
   if (Number.isInteger(totalCount) && issues.length !== totalCount) {
-    throw new Error("Frontend open-issue pagination is incomplete: read "
+    const error = new Error("Frontend open-issue pagination is incomplete: read "
       + issues.length + " of " + totalCount);
+    if (issues.length > totalCount) error.code = "OPEN_ISSUES_GREW";
+    throw error;
   }
   return issues;
 }
@@ -364,7 +375,7 @@ export async function reconcileOpenDoneProjectStatus(
 
   const currentStatus = await readProjectItemStatus(client, itemId);
   if (currentStatus !== "Done") {
-    return { mutated: false, code: "project-status-valid", detail: "Project Status is not Done." };
+    return { mutated: false, code: "project-status-valid", detail: "Project Status is not Done.", status: currentStatus };
   }
 
   const { owner, repo } = splitRepository(repository);

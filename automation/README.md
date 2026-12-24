@@ -28,7 +28,7 @@ Blocker gate rule (.github#307): a native `blocked by` Issue is satisfied when i
 
 ## Completion
 
-`completion.mjs` is the single completion engine: it reads the registry record, runs only when `capabilities.completion: automatic`, and picks the strategy from `completion`. `production-merge` (frontend) delegates unchanged to `frontend-production-completion.mjs`; `integration-merge` (`.github`, knowledge base) closes an Issue once every Development-linked same-repository PR (base and `headRepository`) is merged into `branches.integration` and its merge commit is still in that branch head. Both share the fail-closed gates (native Development link read from `closedByPullRequestsReferences`, merged PR evidence, no open blockers or incomplete sub-issues, no scope change after the last merge, stale-snapshot check); `integration-merge` additionally fails closed when `sub_issues_summary.total` does not match the listed sub-issues and counts any reopen after the last merge as a scope change. `deployment-receipt` (.github#212) runs every `integration-merge` gate and then requires each linked PR's merge commit to be contained in a valid production receipt: a GitHub Deployment of the registry `productionEvidence` environment (one exact name or a list of exact names, matched by exact string equality, #287) and creator, newest status `success`, SHA on the integration branch; merged but not yet received gives `awaiting-production`. Per-environment `productionEvidence` (a list of entries, #337, the frontend: Vercel and Workers receipts) trusts only the newest Deployment across every named environment, validated for its own entry (a Workers receipt through `verifyWorkflowRunReceipt`), with no fallback to an older one. The only Issue mutation is `state=closed`, `state_reason=completed`; for `production-merge` and `deployment-receipt` it also upserts one marked explanatory comment on an Issue closed by hand before production (.github#263, never a reopen or field edit). `manual` does not run (an org sweep with `CHIPIN_COMPLETION_SKIP_MANUAL=1` gets a green `skipped` receipt instead). The frontend record (`deployment-receipt` on canonical `master` since .github#216) is `automatic` with `completionRunner: org-sweep` since .github#217: no FE caller, the org sweep is its only runner; `production-merge` and `frontend-production-completion.mjs` stay for the dev/main rollback record only. Writes need `CHIPIN_COMPLETION_WRITE=1`; `CHIPIN_COMPLETION_PROJECT_RECONCILE=0` keeps repository-local runs away from Project #5; `CHIPIN_COMPLETION_AWAITING_RELEASE=1` (production-merge or deployment-receipt with Project reconciliation on) moves `Todo`/`In Progress` to `Awaiting release` for `awaiting-production` Issues, used by the org workflow `.github/workflows/frontend-production-completion.yml`, which runs `completion.mjs --repository ChipIn-one/chipin-frontend`. `completion-action/` wraps it for repository-local callers (`templates/caller-completion-integration.yml`, knowledge base, repository token: blockers in other private repositories are invisible to it; `templates/caller-completion-deployment-receipt.yml`, `deployment_status` + push (`workflow_run` of the deploy workflow + push for a `verifier: workflow-run` record, the backend), input `awaiting-release: "true"` with an org token that writes Project #5); `.github` runs it through `.github/workflows/integration-completion.yml` with the org write PAT `CHIPIN_ISSUE_WRITE_TOKEN` (as `CHIPIN_CANONICAL_WRITE_TOKEN`, workflow `permissions: contents: read`, Project #5 repair on). GitHub's native "Auto-close issues with merged linked pull requests" must be disabled by the owner in every `integration-merge` repository, otherwise GitHub closes linked Issues on merge without these gates. The `.github` development-link caller lands with the org pin bump after the first tag containing #179. See [docs/workflow/completion.md](../docs/workflow/completion.md).
+`completion.mjs` is the single completion engine: it reads the registry record, runs only when `capabilities.completion: automatic`, and picks the strategy from `completion`. `production-merge` (frontend) delegates unchanged to `frontend-production-completion.mjs`; `integration-merge` (`.github`, knowledge base) closes an Issue once every Development-linked same-repository PR (base and `headRepository`) is merged into `branches.integration` and its merge commit is still in that branch head. Both share the fail-closed gates (native Development link read from `closedByPullRequestsReferences`, merged PR evidence, no open blockers or incomplete sub-issues, no scope change after the last merge, stale-snapshot check); `integration-merge` additionally fails closed when `sub_issues_summary.total` does not match the listed sub-issues and counts any reopen after the last merge as a scope change. `deployment-receipt` (.github#212) runs every `integration-merge` gate and then requires each linked PR's merge commit to be contained in a valid production receipt: a GitHub Deployment of the registry `productionEvidence` environment (one exact name or a list of exact names, matched by exact string equality, #287) and creator, newest status `success`, SHA on the integration branch; merged but not yet received gives `awaiting-production`. Per-environment `productionEvidence` (a list of entries, #337; the frontend: the Workers app receipt only since #348, Vercel receipts until 2026-12-16) trusts only the newest Deployment across every named environment, validated for its own entry (a Workers receipt through `verifyWorkflowRunReceipt`), with no fallback to an older one. The only Issue mutation is `state=closed`, `state_reason=completed`; for `production-merge` and `deployment-receipt` it also upserts one marked explanatory comment on an Issue closed by hand before production (.github#263, never a reopen or field edit). The frontend org sweep also sets `CHIPIN_COMPLETION_RELEASED_OPEN_LIST=1`: `released-open-list.mjs` then keeps one Issue in chipin-frontend with the released Issues it did not close and why (.github#387). `manual` does not run (an org sweep with `CHIPIN_COMPLETION_SKIP_MANUAL=1` gets a green `skipped` receipt instead). The frontend record (`deployment-receipt` on canonical `master` since .github#216) is `automatic` with `completionRunner: org-sweep` since .github#217: no FE caller, the org sweep is its only runner; `production-merge` and `frontend-production-completion.mjs` stay for the dev/main rollback record only. Writes need `CHIPIN_COMPLETION_WRITE=1`; `CHIPIN_COMPLETION_PROJECT_RECONCILE=0` keeps repository-local runs away from Project #5; `CHIPIN_COMPLETION_AWAITING_RELEASE=1` (production-merge or deployment-receipt with Project reconciliation on) moves `Todo`/`In Progress` to `Awaiting release` for `awaiting-production` Issues, used by the org workflow `.github/workflows/frontend-production-completion.yml`, which runs `completion.mjs --repository ChipIn-one/chipin-frontend`. `completion-action/` wraps it for repository-local callers (`templates/caller-completion-integration.yml`, knowledge base, repository token: blockers in other private repositories are invisible to it; `templates/caller-completion-deployment-receipt.yml`, `deployment_status` + push (`workflow_run` of the deploy workflow + push for a `verifier: workflow-run` record, the backend), input `awaiting-release: "true"` with an org token that writes Project #5); `.github` runs it through `.github/workflows/integration-completion.yml` with the org write PAT `CHIPIN_ISSUE_WRITE_TOKEN` (as `CHIPIN_CANONICAL_WRITE_TOKEN`, workflow `permissions: contents: read`, Project #5 repair on). GitHub's native "Auto-close issues with merged linked pull requests" must be disabled by the owner in every `integration-merge` repository, otherwise GitHub closes linked Issues on merge without these gates. The `.github` development-link caller lands with the org pin bump after the first tag containing #179. See [docs/workflow/completion.md](../docs/workflow/completion.md).
 
 ## Slack notification
 
@@ -101,7 +101,12 @@ See [issue-intake.md](./issue-intake.md) for CLI examples, connector request for
 - The only write is GitHub GraphQL `addCloseIssueReferences(issueId, pullRequestIds)`. Before a
   write, and again after it, the reconciler reads
   `closedByPullRequestsReferences(includeClosedPrs: true, userLinkedOnly: true)` with complete
-  pagination. Success is impossible without exact native read-back.
+  pagination. Success is impossible without exact native read-back. The one exception is GitHub's
+  per-Issue cap on user-linked Development references: when the mutation's whole answer is
+  `Issue exceeds manual reference limit` and a fresh read shows no link, the result is
+  `skipped-reference-limit` (`readBackConfirmed: false`) with a warning, not a failure; the PR's Task
+  identity line stays its Issue mapping and the opt-in `In Progress` writer does not run. See
+  [pr-metadata.md](pr-metadata.md#github-manual-reference-limit).
 - A closing keyword in the PR body (`Closes #N`, `Fixes #N`, …) makes GitHub hold the PR as an
   *automatic* closing reference. The mutation was observed to return normally without creating a
   user-linked reference in that state (.github#125, chipin-backend#159 / PR #176), so the read-back
@@ -114,7 +119,7 @@ See [issue-intake.md](./issue-intake.md) for CLI examples, connector request for
   same Issue, and unrelated existing links are preserved.
 - Missing/ambiguous identity, unsupported repositories, unreadable Issue/PR/relationship state,
   unavailable mutation permission/capability, incomplete pagination, and failed read-back all
-  block without guessing.
+  block without guessing (the manual reference limit above is the only non-blocking mutation refusal).
 - This path never closes/reopens an Issue, writes `Done`, or implements production completion from #40.
   Its only Project #5 write is the opt-in `In Progress` writer (.github#218, action input
   `set-in-progress`, default off, with `project-status-token`): after the link is read back it moves the
@@ -178,11 +183,13 @@ See [metadata-migration.md](./metadata-migration.md) for the prepared diff, perm
 validator logic.
 
 - the workflow resolves `chipin-knowledge-base@master` to an immutable SHA with the existing
-  `CHIPIN_DEV_READ_TOKEN`, then checks out that exact revision with persisted credentials disabled;
+  `CHIPIN_DEV_READ_TOKEN`, then checks out that exact revision without persisting the credentials;
 - Python 3.13 installs the KB-pinned `infra/requirements-docs.txt`, then runs both validator
   `--self-test` and the full `--base master` check;
 - an artifact receipt records target/check-out SHA, validator and dependency blob SHAs, runtime
   versions, both check outcomes, and an overall complete/incomplete result;
+- the log shows only the outcomes; for the details run the validator locally in the KB
+  repository;
 - missing credentials, unresolved/mismatched provenance, dependency setup failure, or either
   validator failure fail closed;
 - the host runs on this repository's PRs and pushes, on a daily schedule, and by manual dispatch.
@@ -191,10 +198,38 @@ This is an external current-master validation host, not a cross-repository PR st
 GitHub Actions events cannot attach this repository's job as a required check to a private KB pull
 request without separate cross-repository check-run/dispatch infrastructure.
 
+## GitHub client (#396)
+
+All scripts that create a `GitHubClient` (`github-metadata.mjs`) share its handling of failures:
+
+- **Timeout:** 30 s for one attempt, connection, headers and body together (`REQUEST_TIMEOUT_MS`).
+- **Reads** (GET, GraphQL queries) get three attempts, 1 s and 3 s apart. Repeated: a failed connection, a timeout, a body
+  that breaks off, 502/503/504, 429, a 403 that is a rate limit, and the GraphQL errors `RATE_LIMITED` and `Something went
+  wrong while executing your query`. Any other answer fails at once.
+- **Rate limits:** the client waits as long as `Retry-After` says, else until `x-ratelimit-reset` when the limit is used up,
+  else 60 s.
+- **Budget:** failed attempts and waits of one client may take 90 s together (`READ_RETRY_BUDGET_MS`). It never refills,
+  however long the client lives. A wait that does not fit is not started: the read fails at once and the error names the
+  wait. The scans of all repositories (`conformance.mjs`, `relationships.mjs`) have 5 minutes; each of the up to three
+  clients of `development-link.mjs` has 45 s, because its job ends after 5 minutes. A client that gives up may lose one
+  timeout (30 s) more.
+- **Writes** (every other method, mutations, any GraphQL document that is not clearly a query) are sent once. A lost answer
+  does not mean a lost write. After a rate limit the write did not run, but the checks the caller made before it are stale
+  after the wait. Only a caller that reads the state again repeats a write: `relationships.mjs` (once, for an edge that the
+  read-back does not show) and `pr-metadata.mjs` (the whole reconciliation).
+- **Errors:** a network error reads `GET /path: fetch failed (ECONNRESET)`, has that constant as `code` and the original as
+  `cause`; a public log shows the constant only. `read failed after N attempts` marks a read the client gave up on.
+- **Exceptions:** `issue-admission-preflight.mjs` creates its client with one attempt, because its own bounded retry (30 s,
+  code `RETRY_EXHAUSTED`) covers the token and the `gh` transport. `create-milestone.mjs` and
+  `issue-admission-human-orchestrator.mjs` have their own `fetch` without a retry.
+
+A paginated GraphQL list that grew while it was read (more entries than the first `totalCount`) is read again up to two
+times: Project #5 items and the open Issues of the completion sweep. A short list still fails.
+
 ## Project #5 items reads (#221)
 
-Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion,
-intake, admission and the metadata migration; the conformance PR scan) goes through
+Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion
+and the metadata migration; the conformance PR scan) goes through
 `readProjectItemsPage`:
 
 - GitHub intermittently answers a Project items page, first page or cursor page alike, with HTTP
@@ -205,8 +240,25 @@ intake, admission and the metadata migration; the conformance PR scan) goes thro
   short read or an empty Project. Only a caller passing `allowEmptyProject: true` accepts an empty
   first page, and no production caller does.
 - One whole read (all pages, phantom re-reads and growth re-reads) has a budget of
-  `PROJECT_READ_DEADLINE_MS` = 60 s; exceeding it fails with `PROJECT_READ_DEADLINE`.
+  `PROJECT_READ_DEADLINE_MS` = 60 s; exceeding it fails with `PROJECT_READ_DEADLINE`. Failed requests and waits of the
+  client are not counted; they have [their own budget](#github-client-396).
 - The completeness (`read N of totalCount`), Project identity and growth re-read checks still apply.
+
+Admission, intake and the In Progress writer do not read the items (#381): `readProjectSchema` requests
+only the Project identity, closed state and fields, so its cost does not grow with the Project. A missing,
+inaccessible or closed Project and an incomplete field list fail closed. The full-read override of
+admission and intake keeps the name `readProjectSnapshot`.
+
+## Conditional REST reads (#385)
+
+`GitHubClient.request` and `GhReadClient.request` keep the ETag and text of each GET answer, per client
+instance and exact path, in memory only. A repeated GET is still sent, with `If-None-Match`: a `304` returns a
+fresh copy of the stored answer and, by GitHub's documentation, does not count against the REST limit; a `200`
+replaces it. So the second
+admission read-back still asks GitHub about every authority, and pays only for what changed and for a `404`
+(an Issue without a parent). Writes, GraphQL, `requestText`, `404` and other errors are never stored. One client keeps at most
+`CONDITIONAL_READS_MAX_CHARS` (8 Mi characters), least recently used answers go first; a dropped answer costs
+one more full read. The local preflight reads the status and ETag from `gh api -i`; `gh` exits non-zero on `304`.
 
 ## Tests
 

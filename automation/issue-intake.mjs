@@ -7,12 +7,13 @@ import {
   partitionIssueProjectItems,
   readIssueProjectItems,
   readIssueSnapshot,
-  readProjectSnapshot,
+  readProjectSchema,
   verifyOrgSchema,
   verifyProjectSnapshot,
 } from './github-metadata.mjs';
 import { createHash } from 'node:crypto';
 import { isAdmissionRepository, requiredOwner, validateBody, verifyAdmission, ADMISSION_CONTRACT } from './issue-admission.mjs';
+import { WITHHELD, mayPublish, visibleErrorText } from './public-output.mjs';
 import { GitHubNativeStore, appendDeclarations, declare, parseIssueRef as parseRelationshipRef, renderDeclaration } from './relationships.mjs';
 
 const APPLY_ACTIVATION = 'issue-intake-v1';
@@ -226,7 +227,7 @@ async function readOrganizationSchema(client, config) {
 
 export async function readGlobalContext(client, config, overrides = {}) {
   const schema = await (overrides.readOrganizationSchema || readOrganizationSchema)(client, config);
-  const project = await (overrides.readProjectSnapshot || readProjectSnapshot)(client, config);
+  const project = await (overrides.readProjectSnapshot || readProjectSchema)(client, config);
   return {
     project,
     blockers: [
@@ -428,7 +429,16 @@ function parseArgs(argv) {
   return args;
 }
 
-async function emit(result, output, persist) {
+// In a public run the output for a private repository holds the outcome and the number of blockers.
+export function publicIntakeResult(result, repository, options) {
+  if (mayPublish(repository, result, options)) return result;
+  const { schemaVersion, contractVersion, mode, operation, generatedAt, issue, action, blockers } = result;
+  return { schemaVersion, contractVersion, mode, operation, generatedAt, issue, action, blockerCount: blockers.length, note: WITHHELD };
+}
+
+async function emit(full, args, persist, env) {
+  const { output } = args;
+  const result = publicIntakeResult(full, args.target.split('#')[0], { env });
   const value = JSON.stringify(result, null, 2) + '\n';
   if (output) await persist(resolve(output), value, 'utf8');
   else process.stdout.write(value);
@@ -484,7 +494,7 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
     result.blockers.push(...validateBody(args.title, suppliedBody));
     if (args.mode === 'plan') {
       result.action = result.blockers.length ? 'incomplete' : 'ready-to-create';
-      await emit(result, args.output, persist);
+      await emit(result, args, persist, env);
       if (result.blockers.length) process.exitCode = 2;
       return result;
     }
@@ -537,10 +547,10 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
   if (!result.blockers.length && target) {
     result.issue = key(target.repository, target.number);
     const readIssue = overrides.readIssueSnapshot || readIssueSnapshot;
-    const readProject = overrides.readProjectSnapshot || readProjectSnapshot;
+    const readProject = overrides.readProjectSnapshot || readProjectSchema;
     const readIssueItems = overrides.readIssueProjectItems || readIssueProjectItems;
-    // Project #5 membership and Status authority (.github#328): the Issue's own projectItems. The full Project
-    // read (readProject) supplies only the Project identity, field schema and mutation coordinates.
+    // Project #5 membership and Status authority (.github#328): the Issue's own projectItems. The schema-only
+    // Project read (readProject) supplies the Project identity, field schema and mutation coordinates.
     const readIssueRows = () => readIssueItems(client, target.repository, target.number, config.project.number, config.organization);
     try {
       let snapshot = await readIssue(client, target.repository, target.number);
@@ -624,7 +634,7 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
               // Retryable, not a blocker: the next drain re-runs the same idempotent reconcile.
               result.pending = { code, detail };
               result.action = 'pending-readback';
-              await emit(result, args.output, persist);
+              await emit(result, args, persist, env);
               process.exitCode = 2;
               return result;
             };
@@ -830,11 +840,11 @@ export async function run(argv = process.argv.slice(2), env = process.env, overr
     } catch (error) { result.blockers.push('Issue read failed: ' + error.message); }
   }
 
-  await emit(result, args.output, persist);
+  await emit(result, args, persist, env);
   if (result.blockers.length || (args.mode === 'apply' && result.action !== 'complete')) process.exitCode = 2;
   return result;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  run().catch((error) => { console.error(error.message); process.exitCode = 1; });
+  run().catch((error) => { console.error(visibleErrorText(error, process.argv[4]?.split('#')[0])); process.exitCode = 1; });
 }

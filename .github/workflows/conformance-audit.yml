@@ -4,7 +4,8 @@ name: Conformance audit
 # The audit step uses only the read token. Drift Issues in this repository are written by the
 # separate upsert step, and only when apply is on: dispatch apply=true, or the repository variable
 # CONFORMANCE_AUDIT_APPLY is "true" for scheduled runs. An unreadable repository fails the job and
-# never opens, edits or closes an Issue.
+# never opens, edits or closes an Issue. The summary and the artifacts hold counts for private repositories; the full
+# report stays in the runner's temporary directory for the upsert step.
 on:
   schedule:
     - cron: '17 5 * * 1'
@@ -27,6 +28,7 @@ permissions:
 concurrency:
   group: chipin-conformance-audit
   cancel-in-progress: false
+  queue: max   # a waiting dispatch carries its own inputs; the default would cancel it (#397)
 
 jobs:
   audit:
@@ -41,7 +43,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24.21.0
           package-manager-cache: false
@@ -49,6 +51,7 @@ jobs:
         run: node --test automation/*.test.mjs
       - name: Audit registry repositories (read-only)
         id: audit
+        timeout-minutes: 13   # both step timeouts together stay below the job: a hang is a failure, not `cancelled` (#397)
         env:
           GITHUB_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
         run: |
@@ -58,13 +61,15 @@ jobs:
           repo_args=()
           if [[ -n "$TARGET_REPOSITORY" ]]; then repo_args+=(--repository "$TARGET_REPOSITORY"); fi
           node automation/conformance.mjs audit "${repo_args[@]}" --dir conformance \
-            --output conformance-report.json --summary conformance-summary.md
+            --output conformance-report.json --summary conformance-summary.md \
+            --full-report "$RUNNER_TEMP/conformance-full-report.json"
       - name: Publish summary
         if: always()
         run: |
           if [[ -f conformance-summary.md ]]; then cat conformance-summary.md >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Upsert drift Issues
         if: ${{ !cancelled() && hashFiles('conformance-report.json') != '' }}
+        timeout-minutes: 5
         env:
           READ_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
           WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
@@ -74,10 +79,10 @@ jobs:
             test -n "${WRITE_TOKEN:-}"
             GITHUB_TOKEN="$WRITE_TOKEN" CHIPIN_CONFORMANCE_WRITE=1 \
               node automation/conformance.mjs upsert --apply --activate conformance-v1 \
-              --report conformance-report.json --output conformance-upsert.json
+              --report "$RUNNER_TEMP/conformance-full-report.json" --output conformance-upsert.json
           else
             GITHUB_TOKEN="$READ_TOKEN" \
-              node automation/conformance.mjs upsert --report conformance-report.json --output conformance-upsert.json
+              node automation/conformance.mjs upsert --report "$RUNNER_TEMP/conformance-full-report.json" --output conformance-upsert.json
           fi
           cat conformance-upsert.json
       - name: Upload conformance artifacts

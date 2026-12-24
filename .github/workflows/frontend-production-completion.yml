@@ -4,22 +4,24 @@
 # Since .github#217 the record says `completion: deployment-receipt`, `capabilities.completion: automatic` and
 # `completionRunner: org-sweep`: by owner decision (2026-10-22) chipin-frontend has no completion caller of its own, so
 # this run is the only FE completion writer. It closes an Issue once every linked PR's merge commit is in the newest
-# production receipt across the registry's per-environment evidence (.github#337), which must be valid: a Vercel
-# `Production` or `Production – chipin-frontend` receipt (registry names, .github#287; written by vercel[bot] at Promote
-# to Production) or a `Workers Production – chipin-app` receipt of release-after-promote.yml, proven against its run
-# (chipin-frontend#1215). It moves Todo / In Progress to
-# `Awaiting release` for merged but not yet promoted work (the repository GITHUB_TOKEN cannot write the org Project).
-# Latency (.github#228): within minutes of the Promote when chipin-frontend forwards its successful vercel[bot]
-# Production deployment, or its release-followup.yml the Workers app receipt after a release, as repository_dispatch
-# `frontend-production-deployed` (chipin-frontend#559); otherwise on the
-# next push to master here or the next schedule run, which GitHub throttles (observed every ~5-6 hours, not the hourly
-# cadence the cron asks for). Conformance checks that this workflow keeps covering the repository
+# production receipt of the registry's per-environment evidence (.github#337), which must be valid: a
+# `Workers Production – chipin-app` receipt of release-after-promote.yml (job receipt), proven against its run
+# (chipin-frontend#1215). Until 2026-12-16 Vercel `Production` receipts counted too; they left with Vercel
+# (chipin-frontend#1398, .github#348). It moves Todo / In Progress to
+# `Awaiting release` for merged but not yet released work (the repository GITHUB_TOKEN cannot write the org Project).
+# After the closing pass it keeps one Issue in chipin-frontend (label `waits-owner`) with the released Issues it did not
+# close and why (.github#387). This log is public and that repository is private: only counts per result are printed here.
+# Latency (.github#228): within minutes of a release when chipin-frontend's release-followup.yml sends the Workers app
+# receipt after a successful release-after-promote.yml run as repository_dispatch `frontend-production-deployed`
+# (chipin-frontend#559, .github#337); otherwise on the
+# next push to master here or the next schedule run, which GitHub starts far less often than the
+# hourly cron asks for (in December 2026 about three times a day, .github#397). Conformance checks that this workflow keeps covering the repository
 # (COMPLETION_SWEEP_MISSING). Emergency switch-off: set `capabilities.completion: manual` AND drop `completionRunner`
 # in the frontend record (validation rejects org-sweep with manual); CHIPIN_COMPLETION_SKIP_MANUAL=1 then makes this run
 # a green no-op (harmless while the record is automatic). Rollback to the dev/main record needs no change here.
 # Runs only trusted master code: pushes to master, the schedule and repository_dispatch, which GitHub always runs from
 # the default branch; there is no branch-selectable workflow_dispatch. The dispatch payload `{ deployment_id, sha }`
-# (the Vercel Deployment, or the Workers app receipt) is only a hint and is never read: the engine re-reads every
+# (the Workers app receipt) is only a hint and is never read: the engine re-reads every
 # receipt itself (registry names, .github#287, #337), so a forged dispatch can at most
 # start an ordinary sweep run.
 name: Frontend production completion
@@ -36,6 +38,7 @@ on:
 permissions:
   contents: read
 
+# A replaced waiting run loses nothing: every run sweeps all open Issues and never reads the dispatch payload (#397).
 concurrency:
   group: frontend-production-completion
   cancel-in-progress: false
@@ -44,20 +47,23 @@ jobs:
   close-completed-issues:
     name: Reconcile frontend completion and Awaiting release
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # a release run closes dozens of Issues (v1.12.0: 9m58s) and writes the released-but-open list at its very end
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Use Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "24.21.0"
       - name: Reconcile frontend production completion
+        timeout-minutes: 18   # below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         env:
           CHIPIN_CANONICAL_WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
           CHIPIN_COMPLETION_WRITE: "1"
           CHIPIN_COMPLETION_AWAITING_RELEASE: "1"
           CHIPIN_COMPLETION_SKIP_MANUAL: "1"
+          CHIPIN_COMPLETION_RELEASED_OPEN_LIST: "1"
         run: node automation/completion.mjs --repository ChipIn-one/chipin-frontend

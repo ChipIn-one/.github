@@ -13,7 +13,11 @@ permissions:
 
 jobs:
   validate:
-    if: startsWith(github.event.issue.title, '[issue-intake] ')
+    # The accounts are those of automation/known-accounts.mjs (asserted by issue-intake-request.test.mjs).
+    if: >-
+      startsWith(github.event.issue.title, '[issue-intake] ')
+      && contains(fromJSON('["syllik","olegbal","github-actions[bot]"]'), github.event.issue.user.login)
+      && contains(fromJSON('["syllik","olegbal","github-actions[bot]"]'), github.event.sender.login)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -29,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: Use Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '24.21.0'
 
@@ -88,6 +92,7 @@ jobs:
     concurrency:
       group: canonical-issue-intake-writes
       cancel-in-progress: false
+      queue: max   # every waiting drain runs; the default keeps one and cancels the others (#397)
     env:
       GITHUB_TOKEN: ${{ github.token }}
       CHIPIN_CANONICAL_WRITE_TOKEN: ${{ secrets.CHIPIN_ISSUE_WRITE_TOKEN }}
@@ -100,11 +105,12 @@ jobs:
           persist-credentials: false
 
       - name: Use Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '24.21.0'
 
       - name: Drain all durable intake requests
+        timeout-minutes: 25   # below the job timeout: a hang is a failure, not a silent `cancelled` (#397)
         run: |
           set -euo pipefail
           node automation/issue-intake-request.mjs drain             --config automation/metadata-migration.config.json             --summary-output "$SUMMARY_PATH"

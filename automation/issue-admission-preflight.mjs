@@ -61,8 +61,10 @@ export async function runPreflight(argv, env = process.env, overrides = {}) {
   // Never let a GitHub Actions run silently fall back to gh's lower-privilege token.
   if (env.GITHUB_ACTIONS === 'true' && !env.GITHUB_TOKEN) throw new PreflightError('AUTH_UNAVAILABLE');
   const producer = o.producer ? (overrides.producerContext ?? producerContext)(env, configBytes) : null;
+  // retryTransient below repeats the whole read for both transports, within 30 s and with this CLI's codes, so the token
+  // client itself tries once (never 3 x 3).
   const route = selectDirectTransport({ token: env.GITHUB_TOKEN,
-    makeTokenClient: overrides.makeTokenClient ?? (token => new GitHubClient(token)),
+    makeTokenClient: overrides.makeTokenClient ?? (token => new GitHubClient(token, undefined, { attempts: 1 })),
     makeGhClient: overrides.makeGhClient ?? (() => new GhReadClient()) });
   const result = await retryTransient(async () => {
     const current = await (overrides.reader ?? readAdmission)({

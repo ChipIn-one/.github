@@ -12,12 +12,17 @@ test('KB docs validation stays external, exact-revision, read-only, and fail-clo
   assert.match(workflow, /^permissions:\n  contents: read$/m);
   assert.match(workflow, /CHIPIN_DEV_READ_TOKEN/);
   assert.match(workflow, /gh api "repos\/\$\{KB_REPOSITORY\}\/git\/ref\/heads\/\$\{KB_BRANCH\}"/);
-  assert.match(workflow, /ref: \$\{\{ steps\.target\.outputs\.sha \}\}/);
-  assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /checkout --quiet --detach "\$TARGET_SHA"/);
+  assert.doesNotMatch(workflow, /uses: actions\/checkout@/);
+  assert.match(workflow, /git -c credential\.helper= -c credential\.helper='!gh auth git-credential'/);
+  // full history (the validator compares with master), and no output but one fixed message on failure
+  assert.match(workflow, /^ +clone --quiet --no-checkout "https:\/\/github\.com\/\$\{KB_REPOSITORY\}\.git" "\$KB_PATH" &&$/m);
+  assert.match(workflow, /^ +git -C "\$KB_PATH" checkout --quiet --detach "\$TARGET_SHA"; \} > \/dev\/null 2>&1; then$/m);
+  assert.match(workflow, /^ +if ! python -m pip install [^\n]* > \/dev\/null 2>&1; then$/m);
   assert.match(workflow, /python-version: '3\.13'/);
   assert.match(workflow, /infra\/requirements-docs\.txt/);
-  assert.match(workflow, /check-docs\.py --self-test/);
-  assert.match(workflow, /check-docs\.py --base master/);
+  assert.match(workflow, /check-docs\.py --self-test > \/dev\/null 2>&1$/m);
+  assert.match(workflow, /check-docs\.py --base master > \/dev\/null 2>&1$/m);
   assert.match(workflow, /validatorBlob/);
   assert.match(workflow, /requirementsBlob/);
   assert.match(workflow, /github\.run_attempt/);

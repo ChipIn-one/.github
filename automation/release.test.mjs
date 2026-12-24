@@ -205,7 +205,7 @@ test("plan: frontend promotion merge collects implementation PRs since the previ
 });
 
 test("plan: the live frontend record (.github#216) is deploy-tag on master: no release branch, master PRs only", async () => {
-  assert.deepEqual(liveFeProfile.release, { strategy: "deploy-tag", trigger: "production-deploy", tagPrefix: "v" });
+  assert.deepEqual(liveFeProfile.release, { strategy: "deploy-tag", trigger: "production-deploy", tagPrefix: "v", tagProtection: "ruleset" });
   assert.deepEqual(liveFeProfile.branches, { default: "master", integration: "master", promotion: null });
   //   t0 (tag v1.0.8) <- c1 (master merge PR#30, minor) <- c2 (PR#31 merged into a stray dev, not counted)
   const body = (number, impact) => "Task identity: ChipIn-one/chipin-frontend#" + (number + 100)

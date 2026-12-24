@@ -4,12 +4,16 @@
 //
 // Invariants: edges are only ever ADDED (never removed, inverted or re-parented); an Issue whose
 // plan has any blocker gets no writes at all; every write is read back; Issues are never closed
-// and Project Status is never touched.
+// and Project Status is never touched. An Issue whose author is not a known account (known-accounts.mjs)
+// is skipped, and no new edge is written to it.
 import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { GitHubClient } from './github-metadata.mjs';
+import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS } from './github-metadata.mjs';
+import { inertText } from './inert-text.mjs';
+import { isKnownAccount } from './known-accounts.mjs';
+import { isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, listRepositories, loadRegistry } from './registry.mjs';
 
 export const RELATIONSHIPS_CONTRACT = 'chipin-relationships/v1';
@@ -93,7 +97,8 @@ export function parseDeclarations(body) {
 // registry stay (they are not relationship data the automation writes). Returns
 // null when the section is ambiguous (several "## Dependencies" headings), so callers can fail closed.
 // Used by the completion scope rule (.github#223): a body revision that differs only in these lines is a
-// relationship edit (intake/reconciler mirror), not a scope change.
+// relationship edit (intake/reconciler mirror), not a scope change. Since .github#350 only the fallback for
+// bodies whose Problem/Outcome/Acceptance contract is ambiguous needs it (`isSameScopeText`).
 export function stripDeclarationLines(body, registry = loadRegistry()) {
   const lines = String(body ?? '').split(/\r?\n/);
   const section = locateSection(lines);
@@ -217,7 +222,7 @@ export function dependencyBlockers(snapshot, repository, registry = loadRegistry
 // ---------------------------------------------------------------------------
 
 const ISSUE_FIELDS = `
-  id number state body updatedAt repository { nameWithOwner }
+  id number state body updatedAt author { __typename login } repository { nameWithOwner }
   blockedBy(first: ${MAX_CONNECTION}) { totalCount nodes { id number state repository { nameWithOwner } } }
   blocking(first: ${MAX_CONNECTION}) { totalCount nodes { id number state repository { nameWithOwner } } }
   relatesTo(first: ${MAX_CONNECTION}) { totalCount nodes { id number state repository { nameWithOwner } } }
@@ -246,6 +251,7 @@ export function normalizeIssue(node) {
     number: node.number,
     state: String(node.state).toLowerCase(),
     body: node.body ?? '',
+    author: node.author ?? null,
     updatedAt: node.updatedAt ?? null,
     blockedBy: (node.blockedBy?.nodes ?? []).filter(Boolean).map(toRef),
     blocking: (node.blocking?.nodes ?? []).filter(Boolean).map(toRef),
@@ -255,23 +261,15 @@ export function normalizeIssue(node) {
   };
 }
 
-const TRANSIENT = /\b(502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timeout|timed out|rate limit|secondary)\b/i;
-async function retrying(task, { attempts = 3, pause = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
-  for (let i = 1; ; i += 1) {
-    try { return await task(); }
-    catch (error) {
-      if (i >= attempts || !TRANSIENT.test(String(error?.message))) throw error;
-      await pause(500 * i);
-    }
-  }
-}
+// The marker counts only in a comment of a known account.
+const isOwnComment = comment => String(comment?.body ?? '').startsWith(COMMENT_MARKER) && isKnownAccount(comment.user);
 
 export class GitHubNativeStore {
-  constructor(client, { pause } = {}) { this.client = client; this.pause = pause; }
+  constructor(client) { this.client = client; }
   async fetchIssue(ref) {
     const { repository, number } = parseIssueRef(ref);
     const [owner, name] = repository.split('/');
-    const data = await retrying(() => this.client.graphql(ONE_QUERY, { owner, name, number }), { pause: this.pause });
+    const data = await this.client.graphql(ONE_QUERY, { owner, name, number });
     return normalizeIssue(data?.repository?.issue ?? null);
   }
   async listOpen(repository) {
@@ -279,7 +277,7 @@ export class GitHubNativeStore {
     const issues = [];
     let after = null;
     for (;;) {
-      const data = await retrying(() => this.client.graphql(LIST_QUERY, { owner, name, after }), { pause: this.pause });
+      const data = await this.client.graphql(LIST_QUERY, { owner, name, after });
       const page = data?.repository?.issues;
       if (!page?.pageInfo || !Array.isArray(page.nodes)) throw new RelationshipError('UNREADABLE', `open Issues of ${repository}`);
       issues.push(...page.nodes.filter(Boolean).map(normalizeIssue));
@@ -291,7 +289,7 @@ export class GitHubNativeStore {
     const variables = edge.type === 'blocked_by' ? { a: ids[edge.issue], b: ids[edge.blocker] }
       : edge.type === 'relates_to' ? { a: ids[edge.a], b: ids[edge.b] }
       : { a: ids[edge.parent], b: ids[edge.child] };
-    await retrying(() => this.client.graphql(MUTATIONS[edge.type], variables), { pause: this.pause });
+    await this.client.graphql(MUTATIONS[edge.type], variables);
   }
   async readBody(ref) {
     const { repository, number } = parseIssueRef(ref);
@@ -305,7 +303,7 @@ export class GitHubNativeStore {
   async upsertComment(ref, text) {
     const { repository, number } = parseIssueRef(ref);
     const comments = await this.client.listAll(`/repos/${repository}/issues/${number}/comments`);
-    const own = comments.find(c => String(c?.body ?? '').startsWith(COMMENT_MARKER));
+    const own = comments.find(isOwnComment);
     if (own) {
       if (own.body !== text) await this.client.request(`/repos/${repository}/issues/comments/${own.id}`, { method: 'PATCH', body: { body: text } });
       return 'updated';
@@ -316,7 +314,7 @@ export class GitHubNativeStore {
   async hasComment(ref) {
     const { repository, number } = parseIssueRef(ref);
     const comments = await this.client.listAll(`/repos/${repository}/issues/${number}/comments`);
-    return comments.some(c => String(c?.body ?? '').startsWith(COMMENT_MARKER));
+    return comments.some(isOwnComment);
   }
 }
 
@@ -360,6 +358,10 @@ async function reaches(reader, from, to, follow, overlay = new Map()) {
 
 export async function planIssue(node, reader, registry = loadRegistry()) {
   const plan = { issue: node.ref, blockers: [], add: [], textLines: [], declared: [], bodyBase: node.body };
+  if (!isKnownAccount(node.author, registry)) {
+    plan.blockers.push(`The author of ${node.ref} is not a known account; no relationship is written.`);
+    return plan;
+  }
   const parsed = parseDeclarations(node.body);
   plan.blockers.push(...parsed.errors);
   plan.declared = parsed.declarations.map(d => renderDeclaration(d.kind, d.target));
@@ -376,6 +378,12 @@ export async function planIssue(node, reader, registry = loadRegistry()) {
     try { found = await reader.get(target); }
     catch (error) { plan.blockers.push(`Target ${target} is unreadable: ${error.message}`); unusable.add(target); continue; }
     if (!found) { plan.blockers.push(`Target ${target} does not exist or is not visible.`); unusable.add(target); continue; }
+    // a native edge that already exists stays valid; only a new one needs a known author on the other end
+    if (!isKnownAccount(found.author, registry) && !native.has(declaredEdges(node.ref, [{ kind, target }])[0].key)) {
+      plan.blockers.push(`The author of target ${target} is not a known account; no new relationship is written to it.`);
+      unusable.add(target);
+      continue;
+    }
     targets.set(target, found);
   }
 
@@ -442,15 +450,27 @@ export async function applyPlan(plan, node, { store, reader, writeText = true })
         ids[ref] = found.id;
       }
     }
-    for (const edge of plan.add) {
-      try { await store.addEdge(edge, ids); result.added.push(edge.key); }
-      catch (error) { result.blockers.push(`Write failed for ${edge.key}: ${error.message}`); }
-    }
-    reader.invalidate();
-    const after = await reader.get(node.ref);
-    const present = new Set(nativeEdges(after).map(e => e.key));
-    for (const edge of plan.add) {
-      if (!present.has(edge.key)) result.blockers.push(`READBACK_MISMATCH: ${edge.key} is not present after the write.`);
+    const readBack = async () => {
+      reader.invalidate();
+      return new Set(nativeEdges(await reader.get(node.ref)).map(e => e.key));
+    };
+    const failures = new Map();
+    const write = async edge => {
+      try { await store.addEdge(edge, ids); failures.delete(edge.key); }
+      catch (error) { failures.set(edge.key, error); }
+    };
+    for (const edge of plan.add) await write(edge);
+    let present = await readBack();
+    // A lost answer is not a lost write: the read-back decides, also when the write itself was refused (an edge that
+    // exists already). A missing edge is written once more, unless GitHub refused it or asked to wait (then the next run).
+    const again = plan.add.filter(({ key }) => !present.has(key) && failures.get(key)?.transient === true && failures.get(key).retryAfterMs === undefined);
+    for (const edge of again) await write(edge);
+    if (again.length) present = await readBack();
+    for (const { key } of plan.add) {
+      const failure = failures.get(key);
+      if (!failure || present.has(key)) result.added.push(key);
+      else result.blockers.push(`Write failed for ${key}: ${failure.message}`);
+      if (!present.has(key)) result.blockers.push(`READBACK_MISMATCH: ${key} is not present after the write.`);
     }
   }
   if (writeText && plan.textLines.length && !result.blockers.length) {
@@ -474,7 +494,7 @@ export async function applyPlan(plan, node, { store, reader, writeText = true })
 
 export function renderComment(ref, blockers) {
   if (!blockers.length) return `${COMMENT_MARKER}\n### Relationships\n\nResolved: the declared relationships of this Issue are consistent with native GitHub state.\n`;
-  return `${COMMENT_MARKER}\n### Relationships — BLOCKED\n\nNo relationship was written for ${ref}. Fix the declaration in \`## Dependencies\` (or the conflicting native edge) and the next reconcile run will retry:\n\n${blockers.map(b => `- ${b}`).join('\n')}\n\nThe reconciler only adds edges; it never removes, inverts or re-parents them, never closes Issues and never changes Project Status.\n`;
+  return `${COMMENT_MARKER}\n### Relationships — BLOCKED\n\nNo relationship was written for ${ref}. Fix the declaration in \`## Dependencies\` (or the conflicting native edge) and the next reconcile run will retry:\n\n${blockers.map(b => `- ${inertText(b)}`).join('\n')}\n\nThe reconciler only adds edges; it never removes, inverts or re-parents them, never closes Issues and never changes Project Status.\n`;
 }
 
 export async function reconcile({ store, registry = loadRegistry(), mode = 'plan', repositories = null, writeText = true, notify = true, textOnly = false }) {
@@ -482,7 +502,7 @@ export async function reconcile({ store, registry = loadRegistry(), mode = 'plan
   const receipt = {
     schemaVersion: 1, contract: RELATIONSHIPS_CONTRACT, mode, generatedAt: new Date().toISOString(),
     standardVersion: registry.standardVersion, repositories: scope, issues: [],
-    summary: { examined: 0, clean: 0, planned: 0, applied: 0, blocked: 0, failures: 0 },
+    summary: { examined: 0, skipped: 0, clean: 0, planned: 0, applied: 0, blocked: 0, failures: 0 },
   };
   for (const repository of scope) {
     const reader = new Reader(store);
@@ -495,6 +515,7 @@ export async function reconcile({ store, registry = loadRegistry(), mode = 'plan
     }
     for (const node of open) reader.prime(node);
     for (const node of open) {
+      if (!isKnownAccount(node.author, registry)) { receipt.summary.skipped += 1; continue; }
       receipt.summary.examined += 1;
       const entry = { issue: node.ref, status: 'CLEAN', declared: [], add: [], textLines: [], blockers: [] };
       receipt.issues.push(entry);
@@ -535,6 +556,39 @@ export async function reconcile({ store, registry = loadRegistry(), mode = 'plan
   }
   receipt.outcome = receipt.summary.failures ? 'FAILED' : receipt.summary.blocked ? 'ATTENTION' : 'OK';
   return receipt;
+}
+
+// The receipt and warnings a public run may show: counts per status for private repositories, and no details of a public
+// Issue whose entry refers to a private one or carries an error text (the bot comment on the Issue itself says what to fix).
+export function publicReceipt(receipt, registry = loadRegistry()) {
+  const split = entries => {
+    const issues = [];
+    const counts = new Map();
+    for (const entry of entries) {
+      const repository = entry.issue.split('#')[0];
+      if (isPublicRepository(repository, registry)) {
+        const whole = !['FAILED', 'UNREADABLE'].includes(entry.status) && isPublishable(entry, registry);
+        issues.push(whole ? entry : { issue: entry.issue, status: entry.status, blockers: [withheldError(entry.blockers)] });
+        continue;
+      }
+      const statuses = counts.get(repository) ?? {};
+      statuses[entry.status] = (statuses[entry.status] ?? 0) + 1;
+      counts.set(repository, statuses);
+    }
+    return { issues, privateRepositories: [...counts].map(([repository, statuses]) => ({ repository, statuses })) };
+  };
+  const mirror = receipt.mirror ? split(receipt.mirror) : null;
+  return { ...receipt, ...split(receipt.issues), ...(mirror ? { mirror: mirror.issues, privateMirror: mirror.privateRepositories } : {}) };
+}
+
+export function reconcileWarnings(receipt) {
+  const failing = ['BLOCKED', 'FAILED', 'UNREADABLE'];
+  return [
+    ...receipt.issues.filter(e => e.status === 'BLOCKED' || e.status === 'FAILED')
+      .map(e => `::warning title=Relationships ${e.status}::${e.issue}: ${e.blockers.join(' | ').slice(0, 400)}`),
+    ...(receipt.privateRepositories ?? []).flatMap(({ repository, statuses }) => failing.filter(status => statuses[status])
+      .map(status => `::warning title=Relationships ${status}::${repository}: ${status === 'UNREADABLE' ? 'the repository could not be read' : `${statuses[status]} Issue(s)`}`)),
+  ];
 }
 
 // Declare edges for one Issue in one apply: validates everything first, writes edges, then the lines.
@@ -595,14 +649,13 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
   if (args.apply && (args.activate !== ACTIVATION || env.CHIPIN_RELATIONSHIPS_WRITE !== '1')) {
     throw new RelationshipError('NOT_ACTIVATED', `apply requires --activate ${ACTIVATION} and CHIPIN_RELATIONSHIPS_WRITE=1`);
   }
-  const store = overrides.store ?? new GitHubNativeStore(new GitHubClient(env.GITHUB_TOKEN));
+  const store = overrides.store ?? new GitHubNativeStore(new GitHubClient(env.GITHUB_TOKEN, undefined, { budgetMs: LONG_SCAN_RETRY_BUDGET_MS }));
   let result;
   if (args.command === 'reconcile') {
     result = await reconcile({ store, mode: args.apply ? 'apply' : 'plan', repositories: args.repositories.length ? args.repositories : null, writeText: args.textSync });
     process.exitCode = result.outcome === 'FAILED' ? 2 : 0;
-    for (const entry of result.issues.filter(e => e.status === 'BLOCKED' || e.status === 'FAILED')) {
-      process.stdout.write(`::warning title=Relationships ${entry.status}::${entry.issue}: ${entry.blockers.join(' | ').slice(0, 400)}\n`);
-    }
+    if (isPublicRun(env)) result = publicReceipt(result);
+    for (const warning of reconcileWarnings(result)) process.stdout.write(warning + '\n');
   } else {
     if (!args.issue || !args.additions.length) throw new RelationshipError('USAGE', 'declare needs --issue and at least one edge flag');
     result = await declare({ store, issue: args.issue, additions: args.additions, apply: args.apply });
@@ -616,7 +669,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, over
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(error => {
-    process.stderr.write(`RELATIONSHIPS BLOCKED: ${error.message}\n`);
+    process.stderr.write(`RELATIONSHIPS BLOCKED: ${visibleErrorText(error, process.env.GITHUB_REPOSITORY)}\n`);
     process.exitCode = 2;
   });
 }
