@@ -628,6 +628,24 @@ test('project pull requests, intake gaps (note only), closed with open PRs, merg
   assert.match(red[0].message, /PR #9/);
 });
 
+test('openIssues counts only live Project #5 items; an unreadable archived state is an error (.github#468)', async () => {
+  const item = (isArchived, number = 5) => ({ isArchived, project: { number } });
+  const read = items => new GitHubConformanceSource({ graphql: async query => {
+    assert.match(query, /projectItems\(first:10\)\{nodes\{isArchived project\{number\}\}\}/);
+    return { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{
+      number: 1, issueType: { name: 'Task' }, issueFieldValues: { nodes: [{ name: 'P2', field: { name: 'Priority' } }] }, projectItems: { nodes: items },
+    }] } } };
+  } }).openIssues(FE);
+  const intake = async items => checkIntake(profile(FE), await read(items));
+  const onlyArchived = await intake([item(true)]);
+  assert.equal(onlyArchived.length, 1);
+  assert.match(onlyArchived[0].message, /without Project #5 1, duplicate Project #5 items 0/);
+  assert.deepEqual(await intake([item(true), item(false)]), []);
+  assert.deepEqual(await intake([item(false), item(false, 7)]), []);
+  assert.match((await intake([item(false), item(false)]))[0].message, /without Project #5 0, duplicate Project #5 items 1/);
+  for (const bad of [undefined, null, 'false']) await assert.rejects(read([item(bad)]), /#1 .*archived state unreadable/);
+});
+
 // --- full audit over a fake source ----------------------------------------------------------------------
 function fakeSource(over = {}) {
   const files = {

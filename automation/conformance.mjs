@@ -1066,15 +1066,21 @@ export class GitHubConformanceSource {
       after = items.pageInfo.endCursor;
     }
   }
+  // projectCount: live Project items only, as in admission and intake; projectItems also returns archived ones (.github#468)
   async openIssues(repository) {
     const [owner, name] = repository.split('/');
+    const liveItems = n => {
+      const items = n.projectItems.nodes.filter(i => i.project.number === this.project);
+      if (items.some(i => typeof i.isArchived !== 'boolean')) throw new Error(`open Issue #${n.number} of ${repository}: Project #${this.project} item archived state unreadable`);
+      return items.filter(i => !i.isArchived).length;
+    };
     const rows = [];
     let after = null;
     for (;;) {
-      const data = await this.client.graphql('query($o:String!,$r:String!,$a:String){repository(owner:$o,name:$r){issues(states:OPEN,first:100,after:$a){pageInfo{hasNextPage endCursor} nodes{number issueType{name} issueFieldValues(first:10){nodes{__typename ... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{name}}}}} projectItems(first:10){nodes{project{number}}}}}}}', { o: owner, r: name, a: after });
+      const data = await this.client.graphql('query($o:String!,$r:String!,$a:String){repository(owner:$o,name:$r){issues(states:OPEN,first:100,after:$a){pageInfo{hasNextPage endCursor} nodes{number issueType{name} issueFieldValues(first:10){nodes{__typename ... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{name}}}}} projectItems(first:10){nodes{isArchived project{number}}}}}}}', { o: owner, r: name, a: after });
       const page = data?.repository?.issues;
       if (!page?.pageInfo) throw new Error(`open Issues of ${repository} unreadable`);
-      for (const n of page.nodes) rows.push({ number: n.number, type: n.issueType?.name ?? null, priority: n.issueFieldValues.nodes.find(v => v.field?.name === 'Priority')?.name ?? null, projectCount: n.projectItems.nodes.filter(i => i.project.number === this.project).length });
+      for (const n of page.nodes) rows.push({ number: n.number, type: n.issueType?.name ?? null, priority: n.issueFieldValues.nodes.find(v => v.field?.name === 'Priority')?.name ?? null, projectCount: liveItems(n) });
       if (!page.pageInfo.hasNextPage) return rows;
       after = page.pageInfo.endCursor;
     }
