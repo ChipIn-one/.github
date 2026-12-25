@@ -70,7 +70,7 @@ its Issue's Development section. No automation adds a PR to the Project (the for
 scheduled workflow are removed), and the conformance audit reports any PR card as
 `PROJECT_HAS_PULL_REQUESTS` drift ([conformance.md](conformance.md)).
 
-The built-in workflows (Project #5 → Workflows) are owner configuration, not code. GraphQL `organization.projectV2.workflows { name enabled }` returns only 7 of them; `Auto-add to project`, `Code changes requested`, `Code review approved` and `Auto-archive items` are not exposed, and the Status a workflow sets is not exposed for any of them, so those are checked by hand. The conformance check `PROJECT_HAS_PULL_REQUESTS` is the backstop for PR cards whatever the workflow settings. Required state:
+The built-in workflows (Project #5 → Workflows) are owner configuration, not code. GraphQL `organization.projectV2.workflows { name enabled }` returned 8 of them on 2026-12-25; `Auto-add to project`, `Code changes requested` and `Code review approved` are not exposed, and neither the filter of `Auto-archive items` nor the Status a workflow sets is read there, so those are checked by hand. The conformance check `PROJECT_HAS_PULL_REQUESTS` is the backstop for PR cards whatever the workflow settings. Required state:
 
 | Built-in workflow | State | Effect |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ The built-in workflows (Project #5 → Workflows) are owner configuration, not c
 | `Auto-add sub-issues to project` | on | a new sub-issue of a Project Issue becomes an item; it sets no Status itself; the new item is expected to get `Backlog` from `Item added to project` (not verifiable through the API) |
 | `Item added to project` | on | trigger type Issue only; sets `Status: Backlog` on a newly added Issue item. Intake also writes the initial Status, only while the item has none, so a requested `--status Todo` can be overtaken by this `Backlog` ([issue-intake.md](../../automation/issue-intake.md#initial-status---status-backlogtodo-218)) |
 | `Auto-add to project` | off | intake adds Issues with all fields; a repository-wide auto-add would also add PRs (not exposed by the API: checked by hand) |
-| `Auto-archive items` | on | filter `is:issue is:closed updated:<@today-1m`: a closed Issue without a change for a month leaves the board; the Issue itself does not change. An archived item counts as no item, and intake never adds a second one. An archived Issue that is **reopened** does not come back by itself: restore it by hand (Project #5 → menu → Archived items → Restore), then set its Status |
+| `Auto-archive items` | on | filter `is:issue is:closed updated:<@today-1m`: a closed Issue without a change for a month leaves the board; the Issue itself does not change. Nothing is deleted. Admission and intake do not count an archived item: for an Issue that has only an archived one they stop as blocked, and intake never adds a second one. An archived Issue that is **reopened** is not expected to come back by itself: restore it by hand (Project #5 → menu → Archived items → Restore), then check its Status, which can still be `Done`: set `In Progress`, or `Todo`/`Backlog` if work has not started |
 | `Auto-close issue` | off | closing stays with the completion engine and humans; `Done` must never close an Issue |
 | `Pull request merged` | off | it would set Status from PR merge state and act on PR items |
 | all others (for example `Code changes requested`, `Code review approved`) | off | the two named here are not exposed by the API: checked by hand |
