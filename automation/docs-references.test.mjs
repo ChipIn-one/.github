@@ -327,7 +327,7 @@ test("daily: a missing, unreadable or invalid config of an adopter fails without
     [undefined, { [path]: [403, { message: "private text" }] }, /cannot read the config \(HTTP 403\)/],
     [undefined, { [path]: [200, "<html>private text"] }, /cannot read the config \(unreadable answer\)/],
     [undefined, { [path]: [200, [{ name: "private text" }]] }, /is unreadable/],
-    ["{ private text", {}, /is not readable JSON/],
+    ["private text {", {}, /is not readable JSON/],
     [{ ...valid, "private text": 1 }, {}, /is invalid/],
     [{ ...valid, exceptions: [{ document: "private text", name: "private text", reason: "" }] }, {}, /is invalid/],
     [{ ...valid, otherRepositories: [{ repository: "Else/api", names: ["a.md"] }] }, {}, /is invalid/],
@@ -341,6 +341,16 @@ test("daily: a missing, unreadable or invalid config of an adopter fails without
     assert.match(lines[0], expected);
     assert.doesNotMatch(lines[0], /private.text|secret-token|Else/);
   }
+});
+
+test("daily: a repository that cannot be compared is named with the config that lists it", async () => {
+  const other = { "Org/kb": { repository: "Org/kb", otherRepositories: [{ repository: "Org/typo", names: ["a.md"] }] } };
+  assert.deepEqual((await dailyWith(other)).lines, [`Document references: not checked: Org/typo: cannot read the file tree (HTTP 404), listed by Org/kb/${CONFIG_PATH}`]);
+  const broken = [200, { content: Buffer.from("private text {").toString("base64") }];
+  const { status, lines } = await dailyWith({}, { "Org/api/contents/package.json": broken });
+  assert.equal(status, 2);
+  assert.match(lines[0], /not checked: Org\/api: .*package\.json.*, listed by \.github\/docs-references\.json$/);
+  assert.doesNotMatch(lines[0], /private text/);
 });
 
 test("daily: the reason of an exception of an adopter is not in the output", async () => {

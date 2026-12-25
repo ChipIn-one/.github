@@ -475,9 +475,16 @@ export async function daily(config, client, log = () => {}) {
     for (const entry of otherRepositories) {
       const key = entry.repository.toLowerCase();
       const source = remote(client, entry.repository);
-      if (!read.has(key)) read.set(key, { tree: await remoteTree(source, entry.repository) });
-      const repository = read.get(key);
-      if (entry.names.some((name) => name.startsWith("npm run "))) repository.packages ??= await packageScripts(repository.tree, (file) => source.file("package.json", file));
+      let repository;
+      try {
+        if (!read.has(key)) read.set(key, { tree: await remoteTree(source, entry.repository) });
+        repository = read.get(key);
+        if (entry.names.some((name) => name.startsWith("npm run "))) repository.packages ??= await packageScripts(repository.tree, (file) => source.file("package.json", file));
+      } catch (error) {
+        if (!(error instanceof DocsReferencesError)) throw error;
+        const named = error.message.startsWith(`${entry.repository}: `) ? error.message : `${entry.repository}: ${error.message}`;
+        throw new DocsReferencesError(`${named}, listed by ${document}`);
+      }
       for (const name of entry.names) {
         names += 1;
         const script = /^npm run (.+)$/.exec(name)?.[1];

@@ -243,7 +243,6 @@ The config is `.github/docs-references.json`; an unknown key or an invalid value
   "repository": "ChipIn-one/<this repository>",
   "archives": ["docs/old/**"],
   "otherRepositories": [{ "repository": "ChipIn-one/<other>", "names": ["deploy.yml", "npm run dev"] }],
-  "adopters": [],
   "exceptions": [{ "document": "docs/a.md", "name": "docs/b.md", "reason": "why the text is right although the file is missing" }]
 }
 ```
@@ -256,7 +255,7 @@ or the file here answers for it. An entry that no document needs is an error, so
 `daily`, which reads the file tree of each other repository with `CHIPIN_DEV_READ_TOKEN` and fails when a listed name is
 gone, a tree is truncated or unreadable, the token is missing, or the config lists no name.
 
-`adopters`, used only in the config of `.github`, names the repositories that have a config of their own
+One more key, `adopters`, is used only in the config of `.github`. It names the repositories that have a config of their own
 (`["ChipIn-one/<repository>"]`). `daily` reads `.github/docs-references.json` on the default branch of each and compares its
 `otherRepositories` too; a wrong name is reported with the repository that lists it. A config that is missing, unreadable or
 invalid fails the run. The log is public and the config may be private, so the log does not say what is invalid: run `check`
