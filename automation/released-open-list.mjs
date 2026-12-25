@@ -5,6 +5,8 @@
 // their work is released, for a person to act on. It never decides, closes or moves another Issue: it runs after the
 // closing pass on that pass's results. completion.mjs supplies the production evidence and the reads of the sweep.
 
+import { LINKED_PULL_REQUEST_FIELDS, countedLinkedPullRequests } from "./known-accounts.mjs";
+
 export const RELEASED_OPEN_LIST_MARKER = "<!-- chipin-completion:released-open-list -->";
 export const RELEASED_OPEN_LIST_LABEL = "waits-owner";
 export const RELEASED_OPEN_LIST_TITLE = "Released but still open: Issues the completion sweep did not close";
@@ -49,7 +51,9 @@ const LIST_IDENTITY_QUERY = [
   "      number title body viewerDidAuthor labels(first: 100) { nodes { name } }",
   "      issueType { name }",
   "      projectItems(first: 1, includeArchived: true) { totalCount }",
-  "      closedByPullRequestsReferences(first: 1, includeClosedPrs: true) { totalCount }",
+  "      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {",
+  "        totalCount nodes { number " + LINKED_PULL_REQUEST_FIELDS + " }",
+  "      }",
   "    }",
   "  }",
   "}",
@@ -334,7 +338,11 @@ const comparable = (body) => String(body ?? "").replace(/\r\n?/gu, "\n").trimEnd
 /** The fresh list Issue, or an error when it is no longer only a list: it is never written over someone's work. */
 async function readListForWrite(client, { owner, repo, number }) {
   const node = (await client.graphql(LIST_IDENTITY_QUERY, { owner, repo, number }))?.repository?.issue;
-  const counts = [node?.projectItems?.totalCount, node?.closedByPullRequestsReferences?.totalCount];
+  const linked = node?.closedByPullRequestsReferences;
+  const counts = [
+    node?.projectItems?.totalCount,
+    Array.isArray(linked?.nodes) ? countedLinkedPullRequests(linked, owner + "/" + repo).totalCount : null,
+  ];
   if (node?.number !== number || !counts.every(Number.isInteger)) throw new Error("list Issue #" + number + " is unreadable");
   const list = releasedOpenListOf(node);
   const problems = [

@@ -11,6 +11,7 @@ import {
   evaluateIssueForCompletion,
   evaluateRequiredRelationships,
 } from "./frontend-production-completion-policy.mjs";
+import { LINKED_PULL_REQUEST_FIELDS, countedLinkedPullRequests } from "./known-accounts.mjs";
 import { releasedOpenListOf } from "./released-open-list.mjs";
 
 const OPEN_ISSUES_QUERY = [
@@ -35,9 +36,8 @@ const OPEN_ISSUES_QUERY = [
   "        closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {",
   "          totalCount",
   "          nodes {",
-  "            number url state mergedAt baseRefName headRefName headRefOid",
-  "            repository { nameWithOwner }",
-  "            headRepository { nameWithOwner }",
+  "            number url state baseRefName headRefName headRefOid",
+  "            " + LINKED_PULL_REQUEST_FIELDS,
   "            mergeCommit { oid }",
   "          }",
   "        }",
@@ -165,10 +165,14 @@ export function normalizeTimeline(connection) {
   return { readable: true, ...timeline };
 }
 
-function normalizeIssue(node) {
+function normalizeIssue(node, repository) {
   const timeline = normalizeTimeline(node.timelineItems);
   const reopenedAt = timeline.readable ? (timeline.reopenedAt.slice().sort().at(-1) ?? null) : null;
-  const development = node.closedByPullRequestsReferences ?? { totalCount: 0, nodes: [] };
+  const linked = node.closedByPullRequestsReferences;
+  const development = countedLinkedPullRequests(
+    { totalCount: Number(linked?.totalCount ?? 0), nodes: linked?.nodes ?? [] },
+    repository,
+  );
   const releasedOpenList = releasedOpenListOf(node);
 
   return {
@@ -182,8 +186,8 @@ function normalizeIssue(node) {
     reopenedAt,
     timeline,
     linkedBranchCount: Number(node.linkedBranches?.totalCount ?? 0),
-    linkedPullRequestTotalCount: Number(development.totalCount ?? 0),
-    linkedPullRequests: (development.nodes ?? []).filter(Boolean).map(normalizePullRequest),
+    linkedPullRequestTotalCount: development.totalCount,
+    linkedPullRequests: development.nodes.filter(Boolean).map(normalizePullRequest),
     // the engine's own list Issue (.github#387); the body of any other Issue is not kept here
     ...(releasedOpenList ? { releasedOpenList } : {}),
   };
@@ -207,7 +211,7 @@ async function readOpenFrontendIssuesOnce(client, repository) {
     }
 
     totalCount ??= connection.totalCount;
-    issues.push(...connection.nodes.filter(Boolean).map(normalizeIssue));
+    issues.push(...connection.nodes.filter(Boolean).map((node) => normalizeIssue(node, repository)));
 
     if (!connection.pageInfo.hasNextPage) break;
     if (!connection.pageInfo.endCursor) {

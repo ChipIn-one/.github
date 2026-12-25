@@ -8,7 +8,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS, projectReadBudget, readProjectItemsPage, rereadGrownList } from './github-metadata.mjs';
-import { isKnownAccount } from './known-accounts.mjs';
+import { LINKED_PULL_REQUEST_FIELDS, countedLinkedPullRequests, isKnownAccount } from './known-accounts.mjs';
 import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
 import { ReleaseBlocked, githubStore, planRelease, sortedVersionTags } from './release.mjs';
@@ -598,8 +598,12 @@ export function checkIntake(profile, issues) {
 }
 
 export function checkClosedWithOpenPrs(rows) {
-  if (!rows.length) return [];
-  return [finding('CLOSED_WITH_OPEN_PR', 'drift', `Closed Issues with open Development-linked PRs: ${rows.slice(0, 8).map(r => `#${r.number} → PR ${r.prs.map(n => `#${n}`).join('/')}`).join('; ')}.`, 'Reopen the Issue or merge/close the PR; close Issues only after the PR merged.')];
+  const open = rows.filter(r => r.prs.length);
+  const incomplete = rows.filter(r => r.incomplete);
+  const findings = [];
+  if (open.length) findings.push(finding('CLOSED_WITH_OPEN_PR', 'drift', `Closed Issues with open Development-linked PRs: ${open.slice(0, 8).map(r => `#${r.number} → PR ${r.prs.map(n => `#${n}`).join('/')}`).join('; ')}.`, 'Reopen the Issue or merge/close the PR; close Issues only after the PR merged.'));
+  if (incomplete.length) findings.push(finding('CLOSED_WITH_OPEN_PR_UNVERIFIABLE', 'note', `Closed Issues whose list of Development-linked PRs was read only in part: ${incomplete.map(r => `#${r.number}`).join(', ')}.`, 'Check the Development section of each Issue by hand.'));
+  return findings;
 }
 
 export function checkMergedPastRed(profile, rows) {
@@ -1065,10 +1069,17 @@ export class GitHubConformanceSource {
       after = page.pageInfo.endCursor;
     }
   }
+  // `incomplete`: the list of linked PRs was read only in part, so `prs` may miss some (a note, never a failed audit)
   async closedIssuesWithOpenPrs(repository) {
     const [owner, name] = repository.split('/');
-    const data = await this.client.graphql('query($o:String!,$r:String!){repository(owner:$o,name:$r){issues(states:CLOSED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number state}}}}}}', { o: owner, r: name });
-    return (data?.repository?.issues?.nodes ?? []).map(n => ({ number: n.number, prs: n.closedByPullRequestsReferences.nodes.filter(p => p.state === 'OPEN').map(p => p.number) })).filter(r => r.prs.length);
+    const data = await this.client.graphql(`query($o:String!,$r:String!){repository(owner:$o,name:$r){issues(states:CLOSED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number closedByPullRequestsReferences(first:100,includeClosedPrs:true){totalCount nodes{number state ${LINKED_PULL_REQUEST_FIELDS}}}}}}}`, { o: owner, r: name });
+    return (data?.repository?.issues?.nodes ?? []).map(n => {
+      const { totalCount, nodes } = n.closedByPullRequestsReferences ?? {};
+      const linked = countedLinkedPullRequests({ totalCount, nodes: nodes ?? [] }, repository);
+      const read = linked.nodes.filter(Boolean);
+      const prs = read.filter(p => p.state === 'OPEN').map(p => p.number);
+      return { number: n.number, prs, ...(linked.totalCount === read.length ? {} : { incomplete: true }) };
+    }).filter(r => r.prs.length || r.incomplete);
   }
   // Issues closed since `since` (CLOSED_BEFORE_PRODUCTION): the shared read of the completion engine
   // (readRecentlyClosedIssues), newest-updated first, at most CLOSED_SCAN_MAX_PAGES pages.

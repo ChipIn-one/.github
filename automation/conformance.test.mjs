@@ -1713,3 +1713,69 @@ test('public report: errors of private repositories and mixed findings of a publ
   assert.match(failed.repositories[1].error, /HTTP 502/);
   assert.match(renderSummary(shown), /chipin-frontend UNREADABLE\n- details withheld/);
 });
+
+test('GitHubConformanceSource: only linked pull requests that count are reported for closed Issues', async () => {
+  const own = { nameWithOwner: FE };
+  const row = (number, fields = {}) => ({ number, state: 'OPEN', mergedAt: null, author: { __typename: 'User', login: 'external-user' }, repository: own, headRepository: { nameWithOwner: 'external-user/copy' }, ...fields });
+  const many = Array.from({ length: 30 }, (_, index) => row(100 + index));
+  const { author, ...noAuthor } = row(6);
+  const issues = {
+    1: many,
+    2: [...many, row(5, { author: { __typename: 'User', login: 'syllik' }, headRepository: own })],
+    3: [row(7, { headRepository: own, author: { __typename: 'Bot', login: 'dependabot' } }), row(8, { author: null }), noAuthor],
+    4: [row(9, { state: 'MERGED', mergedAt: RECENT })],
+    5: [row(10, { author: { __typename: 'User', login: 'syllik' } }), row(11, { repository: { nameWithOwner: 'external-user/copy' } })],
+  };
+  const source = (hidden = {}) => new GitHubConformanceSource({ graphql: async query => {
+    const first = Number(/closedByPullRequestsReferences\(first:(\d+)/.exec(query)[1]);
+    for (const field of ['totalCount', 'author { __typename login }', 'mergedAt', ' repository { nameWithOwner }', 'headRepository { nameWithOwner }']) assert.ok(query.includes(field), field);
+    return { repository: { issues: { nodes: Object.entries(issues).map(([number, nodes]) => ({ number: Number(number), closedByPullRequestsReferences: { totalCount: nodes.length + (hidden[number] ?? 0), nodes: nodes.slice(0, first) } })) } } };
+  } });
+  assert.deepEqual(await source().closedIssuesWithOpenPrs(FE), [{ number: 2, prs: [5] }, { number: 3, prs: [7, 6] }, { number: 5, prs: [10] }]);
+  assert.deepEqual(await source({ 1: 1, 3: 1 }).closedIssuesWithOpenPrs(FE), [
+    { number: 1, prs: [], incomplete: true }, { number: 2, prs: [5] }, { number: 3, prs: [7, 6], incomplete: true }, { number: 5, prs: [10] },
+  ], 'a truncated list is marked and the other Issues are still checked');
+});
+
+test('CLOSED_WITH_OPEN_PR: a list of linked pull requests read in part is a note for its Issue only', async () => {
+  const own = { nameWithOwner: FE };
+  const open = number => ({ number, state: 'OPEN', mergedAt: null, author: { __typename: 'User', login: 'syllik' }, repository: own, headRepository: own });
+  const lists = { 1: { totalCount: 2, nodes: [open(5), null] }, 2: { totalCount: 1, nodes: [null] }, 3: { totalCount: 101, nodes: [open(6)] }, 4: null, 5: { totalCount: 1, nodes: [open(7)] }, 6: { totalCount: 0, nodes: [] } };
+  const source = new GitHubConformanceSource({ graphql: async () => ({ repository: { issues: {
+    nodes: Object.entries(lists).map(([number, closedByPullRequestsReferences]) => ({ number: Number(number), closedByPullRequestsReferences })) } } }) });
+  const rows = await source.closedIssuesWithOpenPrs(FE);
+  assert.deepEqual(rows, [{ number: 1, prs: [5], incomplete: true }, { number: 2, prs: [], incomplete: true },
+    { number: 3, prs: [6], incomplete: true }, { number: 4, prs: [], incomplete: true }, { number: 5, prs: [7] }]);
+
+  const { repositories: [result] } = await audit({ source: fakeSource({ closedIssuesWithOpenPrs: async () => rows }), repositories: [FE] });
+  assert.equal(result.status, 'DRIFT');
+  assert.match(result.findings.find(f => f.check === 'CLOSED_WITH_OPEN_PR').message, /: #1 → PR #5; #3 → PR #6; #5 → PR #7\.$/);
+  assert.match(result.notes.find(n => n.check === 'CLOSED_WITH_OPEN_PR_UNVERIFIABLE').message, /: #1, #2, #3, #4\.$/);
+  const { repositories: [noteOnly] } = await audit({ source: fakeSource({ closedIssuesWithOpenPrs: async () => [rows[1]] }), repositories: [FE] });
+  assert.equal(noteOnly.status, 'CONFORMANT');
+  assert.ok(checks(noteOnly.notes).includes('CLOSED_WITH_OPEN_PR_UNVERIFIABLE'));
+  assert.ok(!checks((await audit({ source: fakeSource(), repositories: [FE] })).repositories[0].notes).includes('CLOSED_WITH_OPEN_PR_UNVERIFIABLE'));
+});
+
+test('GitHubConformanceSource: the closed-Issue scan keeps only linked pull requests that count', async () => {
+  const own = { nameWithOwner: FE };
+  const row = (number, fields = {}) => ({ number, mergedAt: null, baseRefName: 'master', author: { __typename: 'User', login: 'external-user' }, repository: own, headRepository: { nameWithOwner: 'external-user/copy' }, mergeCommit: null, ...fields });
+  const nodes = [row(1), row(2, { headRepository: own, mergedAt: RECENT, mergeCommit: { oid: M1 }, author: { __typename: 'Bot', login: 'github-actions' } }), row(3, { mergedAt: RECENT })];
+  const scan = async (totalCount, list = nodes) => {
+    const { issues: [issue] } = await new GitHubConformanceSource({ graphql: async query => {
+      const fields = query.slice(query.indexOf('closedByPullRequestsReferences'));
+      for (const field of ['author { __typename login }', 'mergedAt', ' repository { nameWithOwner }', 'headRepository { nameWithOwner }']) assert.ok(fields.includes(field), field);
+      return { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [{ number: 9, closedAt: RECENT, stateReason: 'COMPLETED', closedByPullRequestsReferences: { totalCount, nodes: list } }] } } };
+    } }).recentlyClosedIssues(FE, SINCE);
+    return issue;
+  };
+  const complete = await scan(3);
+  assert.deepEqual(complete.linkedPullRequests.map(pr => pr.number), [2, 3]);
+  assert.equal(complete.linkageIncomplete, false);
+  assert.deepEqual(closedBeforeProductionCandidates(profile(FE), [complete], SINCE)[0].prs.map(pr => pr.number), [2]);
+  assert.equal((await scan(4)).linkageIncomplete, true, 'an incomplete list stays incomplete');
+  const withNull = await scan(4, [...nodes, null]);
+  assert.equal(withNull.linkageIncomplete, true, 'a null node makes the list incomplete');
+  assert.deepEqual(withNull.linkedPullRequests.map(pr => pr.number), [2, 3]);
+  assert.throws(() => closedBeforeProductionCandidates(profile(FE), [withNull], SINCE), 'a candidate with an incomplete list fails closed');
+});
