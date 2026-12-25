@@ -1,6 +1,6 @@
 // Names in backquotes in the documents: repository paths, workflow files and `npm run <name>` (.github#401).
 // `check` compares them with the tracked files of one checkout, without network or token. `daily` compares the names that
-// belong to other repositories with the file trees of those repositories. Rules and config: automation/README.md.
+// belong to other repositories with the file trees of those repositories, also for the configs of the `adopters` (.github#463). Rules and config: automation/README.md.
 //
 // A document is only text here: nothing from it is executed, and a name is looked up in the list of tracked files, never
 // opened, so it cannot lead outside the checkout. The output holds the document, line and name, never an API answer.
@@ -275,8 +275,15 @@ export function validateConfig(config) {
   };
   const list = (value, where) => (Array.isArray(value) ? value : fail(`${where} must be a list`));
   const unique = (values, where) => { if (new Set(values).size !== values.length) fail(`${where} repeats an entry`); };
-  keys(config, ["repository", "archives", "otherRepositories", "exceptions"], "the config");
+  keys(config, ["repository", "archives", "otherRepositories", "adopters", "exceptions"], "the config");
   if (!isText(config.repository) || !REPOSITORY.test(config.repository)) fail("repository must be owner/name");
+  const otherRepository = (value, where) => {
+    if (!isText(value) || !REPOSITORY.test(value)) fail(`${where}: repository must be owner/name`);
+    // the token of the daily run is never used outside the organization
+    if (value.split("/")[0] !== config.repository.split("/")[0]) fail(`${where}: the repository must have the same owner as ${config.repository}`);
+    if (value.toLowerCase() === config.repository.toLowerCase()) fail(`${where}: is this repository`);
+    return value;
+  };
   const archives = list(config.archives ?? [], "archives");
   if (!archives.every(isText)) fail("archives must hold path patterns");
   if (archives.some((glob) => !/[^*?/]/.test(glob.split("/")[0]))) fail("an archive pattern must start with a folder or file name");
@@ -284,10 +291,7 @@ export function validateConfig(config) {
   const otherRepositories = list(config.otherRepositories ?? [], "otherRepositories").map((entry, index) => {
     const where = `otherRepositories[${index}]`;
     keys(entry, ["repository", "names"], where);
-    if (!isText(entry.repository) || !REPOSITORY.test(entry.repository)) fail(`${where}: repository must be owner/name`);
-    // the token of the daily run is never used outside the organization
-    if (entry.repository.split("/")[0] !== config.repository.split("/")[0]) fail(`${where}: the repository must have the same owner as ${config.repository}`);
-    if (entry.repository.toLowerCase() === config.repository.toLowerCase()) fail(`${where}: is this repository`);
+    otherRepository(entry.repository, where);
     const names = list(entry.names, `${where}.names`);
     if (names.length === 0 || !names.every(isText)) fail(`${where}.names must hold names`);
     if (names.some((name) => name.startsWith("/") || name.split("/").includes(".."))) fail(`${where}.names must be paths inside that repository`);
@@ -295,6 +299,8 @@ export function validateConfig(config) {
     return { repository: entry.repository, names: [...names] };
   });
   unique(otherRepositories.map(({ repository }) => repository.toLowerCase()), "otherRepositories");
+  const adopters = list(config.adopters ?? [], "adopters").map((name, index) => otherRepository(name, `adopters[${index}]`));
+  unique(adopters.map((name) => name.toLowerCase()), "adopters");
   const exceptions = list(config.exceptions ?? [], "exceptions").map((entry, index) => {
     const where = `exceptions[${index}]`;
     keys(entry, ["document", "name", "reason"], where);
@@ -302,7 +308,7 @@ export function validateConfig(config) {
     return { ...entry };
   });
   unique(exceptions.map(({ document, name }) => `${document}\n${name}`), "exceptions");
-  return { repository: config.repository, archives: [...ARCHIVES, ...archives], otherRepositories, exceptions };
+  return { repository: config.repository, archives: [...ARCHIVES, ...archives], otherRepositories, adopters, exceptions };
 }
 
 /** The script names of the root package and of its workspaces, by package name and folder. `read` gives a file's text. */
@@ -426,33 +432,73 @@ function readFailure(error) {
   return / -> (\d{3})\b/.exec(message)?.[1].replace(/^/, "HTTP ") ?? /fetch failed \([A-Z_]+\)/.exec(message)?.[0] ?? "unreadable answer";
 }
 
-/** The daily check: every name listed for another repository still exists on its default branch. */
-export async function daily(config, client) {
+/** Reads one repository on its default branch; a failure names the repository and `what`, never the answer. */
+function remote(client, repository) {
+  const get = async (what, path) => {
+    try { return await client.request(`/repos/${repository}/${path}`); } catch (error) {
+      throw new DocsReferencesError(`${repository}: cannot read the ${what} (${readFailure(error)})`);
+    }
+  };
+  const file = async (what, path) => {
+    const content = (await get(what, `contents/${path.split("/").map(encodeURIComponent).join("/")}`))?.content;
+    if (typeof content !== "string") throw new DocsReferencesError(`${repository}: ${path} is unreadable`);
+    return Buffer.from(content, "base64").toString("utf8");
+  };
+  return { get, file };
+}
+
+async function remoteTree({ get }, repository) {
+  const answer = await get("file tree", "git/trees/HEAD?recursive=1");
+  if (answer?.truncated !== false) throw new DocsReferencesError(`${repository}: the file tree is truncated or incomplete, nothing was compared`);
+  if (!Array.isArray(answer.tree) || answer.tree.length === 0 || !answer.tree.every((item) => typeof item?.path === "string")) throw new DocsReferencesError(`${repository}: the file tree is unreadable`);
+  return new Tree(answer.tree.filter(({ type }) => type !== "tree").map(({ path }) => path));
+}
+
+/** The config of an adopter. It may be private, so an error does not say what is wrong in it: `check` there does. */
+async function adopterConfig(client, adopter) {
+  const text = await remote(client, adopter).file("config", CONFIG_PATH);
+  const fail = (message) => { throw new DocsReferencesError(`${adopter}: ${CONFIG_PATH} ${message}`); };
+  let config;
+  try { config = JSON.parse(text); } catch { fail("is not readable JSON"); }
+  try { config = validateConfig(config); } catch { fail("is invalid"); }
+  if (config.repository !== adopter) fail("is the config of another repository");
+  return config;
+}
+
+/** The daily check: every name that this config or one of an adopter lists for another repository still exists on its default branch. */
+export async function daily(config, client, log = () => {}) {
   if (config.otherRepositories.length === 0) throw new DocsReferencesError(`${CONFIG_PATH} lists no name of another repository, nothing was compared`);
   const problems = [];
+  const read = new Map(); // each repository is read once
   let names = 0;
-  for (const entry of config.otherRepositories) {
-    const get = async (what, path) => {
-      try { return await client.request(`/repos/${entry.repository}/${path}`); } catch (error) {
-        throw new DocsReferencesError(`${entry.repository}: cannot read the ${what} (${readFailure(error)})`);
+  const compare = async ({ otherRepositories }, document) => {
+    for (const entry of otherRepositories) {
+      const key = entry.repository.toLowerCase();
+      const source = remote(client, entry.repository);
+      let repository;
+      try {
+        if (!read.has(key)) read.set(key, { tree: await remoteTree(source, entry.repository) });
+        repository = read.get(key);
+        if (entry.names.some((name) => name.startsWith("npm run "))) repository.packages ??= await packageScripts(repository.tree, (file) => source.file("package.json", file));
+      } catch (error) {
+        if (!(error instanceof DocsReferencesError)) throw error;
+        const named = error.message.startsWith(`${entry.repository}: `) ? error.message : `${entry.repository}: ${error.message}`;
+        throw new DocsReferencesError(`${named}, listed by ${document}`);
       }
-    };
-    const answer = await get("file tree", "git/trees/HEAD?recursive=1");
-    if (answer?.truncated !== false) throw new DocsReferencesError(`${entry.repository}: the file tree is truncated or incomplete, nothing was compared`);
-    if (!Array.isArray(answer.tree) || answer.tree.length === 0 || !answer.tree.every((item) => typeof item?.path === "string")) throw new DocsReferencesError(`${entry.repository}: the file tree is unreadable`);
-    const tree = new Tree(answer.tree.filter(({ type }) => type !== "tree").map(({ path }) => path));
-    const packages = entry.names.some((name) => name.startsWith("npm run ")) ? await packageScripts(tree, async (file) => {
-      const content = (await get("package.json", `contents/${file.split("/").map(encodeURIComponent).join("/")}`))?.content;
-      if (typeof content !== "string") throw new DocsReferencesError(`${entry.repository}: ${file} is unreadable`);
-      return Buffer.from(content, "base64").toString("utf8");
-    }) : [];
-    for (const name of entry.names) {
-      names += 1;
-      const script = /^npm run (.+)$/.exec(name)?.[1];
-      if (!(script ? hasScript(packages, script) : tree.has(name))) problems.push({ document: CONFIG_PATH, name, text: `gone from ${entry.repository}` });
+      for (const name of entry.names) {
+        names += 1;
+        const script = /^npm run (.+)$/.exec(name)?.[1];
+        if (!(script ? hasScript(repository.packages, script) : repository.tree.has(name))) problems.push({ document, name, text: `gone from ${entry.repository}` });
+      }
     }
+  };
+  await compare(config, CONFIG_PATH);
+  for (const adopter of config.adopters) {
+    const before = names;
+    await compare(await adopterConfig(client, adopter), `${adopter}/${CONFIG_PATH}`);
+    log(`Document references: ${adopter} lists ${names - before} names of other repositories.`);
   }
-  return { names, repositories: config.otherRepositories.length, problems };
+  return { names, repositories: read.size, problems };
 }
 
 // A runner reads `::error::` at the start of a line and `##[error]` as commands; a document name may hold both.
@@ -471,7 +517,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env, lo
     if (mode === "check") result = await check(root, config);
     else {
       if (!client && !env.GITHUB_TOKEN) throw new DocsReferencesError("GITHUB_TOKEN is missing: the names of other repositories were not compared");
-      result = await daily(config, client ?? new GitHubClient(env.GITHUB_TOKEN));
+      result = await daily(config, client ?? new GitHubClient(env.GITHUB_TOKEN), log);
     }
     for (const problem of result.problems) log(problemLine(problem));
     const scope = mode === "check" ? `${result.documents} documents` : `${result.names} names of ${result.repositories} other repositories`;

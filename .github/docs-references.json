@@ -41,6 +41,7 @@
       ]
     }
   ],
+  "adopters": ["ChipIn-one/chipin-knowledge-base"],
   "exceptions": [
     {
       "document": "automation/pr-metadata.md",

@@ -210,10 +210,11 @@ test("an invalid config fails closed", async () => {
     { ...CONFIG, otherRepositories: {} }, { ...CONFIG, otherRepositories: [{ ...other, names: [] }] }, { ...CONFIG, otherRepositories: [{ ...other, names: ["a.yml", "a.yml"] }] },
     { ...CONFIG, otherRepositories: [{ ...other, names: ["../a.yml"] }] }, { ...CONFIG, otherRepositories: [other, other] }, { ...CONFIG, otherRepositories: [{ ...other, reason: "x" }] },
     { ...CONFIG, otherRepositories: [{ ...other, repository: "Else/api" }] }, { ...CONFIG, otherRepositories: [{ ...other, repository: "Org/.." }] }, { ...CONFIG, otherRepositories: [{ ...other, repository: "Org/App" }] },
+    { ...CONFIG, adopters: "Org/kb" }, { ...CONFIG, adopters: ["kb"] }, { ...CONFIG, adopters: [1] }, { ...CONFIG, adopters: ["Else/kb"] }, { ...CONFIG, adopters: ["Org/App"] }, { ...CONFIG, adopters: ["Org/kb", "Org/KB"] },
     { ...CONFIG, exceptions: [{ ...exception, reason: "" }] }, { ...CONFIG, exceptions: [{ ...exception, reason: "  " }] }, { ...CONFIG, exceptions: [{ document: "a.md", name: "b.md" }] }, { ...CONFIG, exceptions: [exception, exception] },
   ];
   for (const config of invalid) assert.throws(() => validateConfig(config), { name: "DocsReferencesError" }, JSON.stringify(config));
-  assert.doesNotThrow(() => validateConfig({ ...CONFIG, otherRepositories: [other], exceptions: [exception] }));
+  assert.doesNotThrow(() => validateConfig({ ...CONFIG, otherRepositories: [other], adopters: ["Org/kb"], exceptions: [exception] }));
   const run = async (files) => {
     const lines = [];
     return checkout({ ...FILES, ...files }, async (root) => ({ status: await main(["check", "--root", root], { env: {}, log: (line) => lines.push(line) }), lines }));
@@ -271,6 +272,96 @@ test("daily: a truncated or unreadable tree, an API error and a missing token fa
     assert.equal(missing.status, 2);
     assert.match(missing.text, /GITHUB_TOKEN is missing/);
   });
+});
+
+/** Runs `daily` for a config with the adopters; `configs` by adopter, `answers` by API path. Gives status, lines and API paths. */
+const dailyWith = (configs, answers = {}) => checkout({ [CONFIG_PATH]: JSON.stringify({ ...CONFIG, otherRepositories: OTHER.otherRepositories, adopters: Object.keys(configs) }) }, async (root) => {
+  const content = (value) => [200, { content: Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64") }];
+  const all = {
+    [`Org/api/${TREE}`]: [200, { truncated: false, tree: blobs("deploy.yml", "docs/api.md", "package.json") }],
+    "Org/api/contents/package.json": PACKAGE,
+    ...Object.fromEntries(Object.entries(configs).filter(([, value]) => value !== undefined).map(([name, value]) => [`${name}/contents/${CONFIG_PATH}`, content(value)])),
+    ...answers,
+  };
+  const calls = [];
+  const client = new GitHubClient("secret-token", async (url) => {
+    calls.push(url.replace("https://api.github.com/repos/", ""));
+    const [status, body] = all[calls.at(-1)] ?? [404, { message: "private text" }];
+    return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
+  }, { attempts: 1 });
+  const lines = [];
+  return { status: await main(["daily", "--root", root], { env: {}, log: (line) => lines.push(line), client }), lines, calls };
+});
+const listing = (repository, ...names) => ({ repository, otherRepositories: [{ repository: "Org/api", names }] });
+
+test("daily: the names of an adopter are compared too, and a problem says which repository lists the name", async () => {
+  assert.deepEqual((await dailyWith({ "Org/kb": listing("Org/kb", "docs/api.md", "npm run seed") })), {
+    status: 0,
+    lines: ["Document references: Org/kb lists 2 names of other repositories.", "Document references: 5 names of 1 other repositories, 0 problem(s)."],
+    calls: [`Org/api/${TREE}`, "Org/api/contents/package.json", `Org/kb/contents/${CONFIG_PATH}`],
+  });
+  const { status, lines } = await dailyWith({ "Org/kb": listing("Org/kb", "docs/gone.md", "npm run gone") });
+  assert.equal(status, 1);
+  assert.deepEqual(lines.slice(1, 3), [
+    `problem: Org/kb/${CONFIG_PATH}: \`docs/gone.md\`: gone from Org/api`, `problem: Org/kb/${CONFIG_PATH}: \`npm run gone\`: gone from Org/api`,
+  ]);
+});
+
+test("daily: each repository is read once, however many configs name it", async () => {
+  const { status, calls } = await dailyWith({ "Org/kb": listing("Org/kb", "npm run seed"), "Org/web": { repository: "Org/web", otherRepositories: [{ repository: "Org/API", names: ["npm run seed"] }] } });
+  assert.equal(status, 0);
+  assert.deepEqual(calls.filter((path) => /^Org\/api\//i.test(path)), [`Org/api/${TREE}`, "Org/api/contents/package.json"]);
+});
+
+test("daily: an adopter that lists no name is valid, and the run says so", async () => {
+  const { status, lines } = await dailyWith({ "Org/kb": { repository: "Org/kb", adopters: ["Org/unread"] } });
+  assert.equal(status, 0, "the adopters of an adopter are not read");
+  assert.equal(lines[0], "Document references: Org/kb lists 0 names of other repositories.");
+});
+
+test("daily: a missing, unreadable or invalid config of an adopter fails without its text", async () => {
+  const path = `Org/kb/contents/${CONFIG_PATH}`;
+  const valid = listing("Org/kb", "docs/api.md");
+  const failures = [
+    [undefined, {}, /cannot read the config \(HTTP 404\)/],
+    [undefined, { [path]: [403, { message: "private text" }] }, /cannot read the config \(HTTP 403\)/],
+    [undefined, { [path]: [200, "<html>private text"] }, /cannot read the config \(unreadable answer\)/],
+    [undefined, { [path]: [200, [{ name: "private text" }]] }, /is unreadable/],
+    ["private text {", {}, /is not readable JSON/],
+    [{ ...valid, "private text": 1 }, {}, /is invalid/],
+    [{ ...valid, exceptions: [{ document: "private text", name: "private text", reason: "" }] }, {}, /is invalid/],
+    [{ ...valid, otherRepositories: [{ repository: "Else/api", names: ["a.md"] }] }, {}, /is invalid/],
+    [{ repository: "Org/private-text" }, {}, /is the config of another repository/],
+  ];
+  for (const [config, answers, expected] of failures) {
+    const { status, lines } = await dailyWith({ "Org/kb": config }, answers);
+    assert.equal(status, 2, lines.join("\n"));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^Document references: not checked: Org\/kb: /);
+    assert.match(lines[0], expected);
+    assert.doesNotMatch(lines[0], /private.text|secret-token|Else/);
+  }
+});
+
+test("daily: a repository that cannot be compared is named with the config that lists it", async () => {
+  const other = { "Org/kb": { repository: "Org/kb", otherRepositories: [{ repository: "Org/typo", names: ["a.md"] }] } };
+  assert.deepEqual((await dailyWith(other)).lines, [`Document references: not checked: Org/typo: cannot read the file tree (HTTP 404), listed by Org/kb/${CONFIG_PATH}`]);
+  const broken = [200, { content: Buffer.from("private text {").toString("base64") }];
+  const { status, lines } = await dailyWith({}, { "Org/api/contents/package.json": broken });
+  assert.equal(status, 2);
+  assert.match(lines[0], /not checked: Org\/api: .*package\.json.*, listed by \.github\/docs-references\.json$/);
+  assert.doesNotMatch(lines[0], /private text/);
+});
+
+test("daily: the reason of an exception of an adopter is not in the output", async () => {
+  const config = { ...listing("Org/kb", "docs/gone.md"), exceptions: [{ document: "a.md", name: "b.md", reason: "private text" }] };
+  const { status, lines } = await dailyWith({ "Org/kb": config });
+  assert.equal(status, 1);
+  assert.doesNotMatch(lines.join("\n"), /private text|a\.md|b\.md/);
+});
+
+test("check does not read the adopters", async () => {
+  assert.deepEqual(await problemsOf("`docs/guide.md`", { config: { ...CONFIG, adopters: ["Org/kb"] } }), []);
 });
 
 test("a problem is one line that no runner reads as a command", () => {
