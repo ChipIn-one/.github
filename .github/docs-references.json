@@ -41,6 +41,7 @@
       ]
     }
   ],
+  "adopters": [],
   "exceptions": [
     {
       "document": "automation/pr-metadata.md",
