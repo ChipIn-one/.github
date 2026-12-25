@@ -411,22 +411,48 @@ const step = name => {
 const script = text => text.slice(text.indexOf('        run: |\n') + '        run: |\n'.length).replace(/^ {10}/gm, '');
 
 test('workflow: the message leaves the build step only as a file, and each secret is in one step', () => {
-  const [build, post] = [step('Build the message'), step('Post to Slack')];
-  assert.deepEqual([...workflow.matchAll(/secrets\.(\w+)/g)].map(([, name]) => name), ['CHIPIN_DEV_READ_TOKEN', 'SLACK_WEBHOOK_TODAY']);
+  const [due, build, post] = [step('Decide whether the summary is due'), step('Build the message'), step('Post to Slack')];
+  assert.deepEqual([...workflow.matchAll(/secrets\.(\w+)/g)].map(([, name]) => name), ['SLACK_WEBHOOK_TODAY', 'CHIPIN_DEV_READ_TOKEN', 'SLACK_WEBHOOK_TODAY']);
+  // the first one is only the answer to "is it set"
+  assert.match(workflow, /^ {6}HAS_WEBHOOK: \$\{\{ secrets\.SLACK_WEBHOOK_TODAY != '' \}\}/m);
+  assert.match(due, /GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(build, /secrets\.CHIPIN_DEV_READ_TOKEN/);
   assert.match(post, /secrets\.SLACK_WEBHOOK_TODAY/);
-  assert.match(post, /^ {8}if: github\.event_name == 'schedule' \|\| inputs\.post == true$/m);
   // the runner prints `with:` and `env:` values; outputs, summary and artifacts are public
   const code = workflow.replace(/^ *#.*$/gm, '');
-  assert.doesNotMatch(code, /slack-notify-action|GITHUB_STEP_SUMMARY|upload-artifact|steps\.|outputs|set -x|continue-on-error/);
+  assert.doesNotMatch(code, /slack-notify-action|GITHUB_STEP_SUMMARY|upload-artifact|steps\.(?!due\.outputs\.due\b)|(?<!steps\.due\.)outputs|set -x|continue-on-error/);
   assert.doesNotMatch(code, /SLACK_(?:TEXT|BLOCKS): /);
   const limit = Number(/^ {4}timeout-minutes: (\d+)/m.exec(workflow)[1]);
   const steps = [...workflow.matchAll(/^ {8}timeout-minutes: (\d+)/gm)].map(([, minutes]) => Number(minutes));
-  assert.equal(steps.length, 2);
-  assert.ok(steps[0] + steps[1] < limit);
+  assert.equal(steps.length, 3);
+  assert.ok(steps.reduce((sum, minutes) => sum + minutes, 0) < limit);
 });
 
-test('workflow: a missing webhook is a warning, a failed post is a failed run, and the message is never printed', () => {
+test('workflow: every hour, and a scheduled run builds and posts only when it is due (#455)', () => {
+  assert.match(workflow, /^ {2}schedule:\n {4}- cron: '37 \* \* \* \*'/m);
+  assert.match(workflow, /^permissions:\n {2}contents: read\n {2}actions: read(?: +#.*)?\n\n/m);
+  const condition = name => /^ {8}if: (.+)$/m.exec(step(name))[1];
+  const steps = ['Decide whether the summary is due', 'Build the message', 'Post to Slack', 'Warn about the missing webhook'];
+  /** The steps that run, by the conditions of the file: they are valid JavaScript with the same result. */
+  const running = (event, { due = '', post = null, webhook = true } = {}) => {
+    const holds = text => Function('github', 'inputs', 'env', 'steps', `return ${text}`)({ event_name: event }, { post }, { HAS_WEBHOOK: String(webhook) }, { due: { outputs: { due } } });
+    return steps.filter(name => holds(condition(name)));
+  };
+  const [decide, build, send, warn] = steps;
+  assert.deepEqual(running('schedule', { due: 'true' }), [decide, build, send]);
+  assert.deepEqual(running('schedule', { due: 'false' }), [decide]);
+  assert.deepEqual(running('schedule'), [decide]);
+  assert.deepEqual(running('workflow_dispatch', { post: true }), [build, send]);
+  assert.deepEqual(running('workflow_dispatch', { post: false }), [build]);
+  // without a webhook the post step is skipped, so the day does not count as posted
+  assert.deepEqual(running('schedule', { due: 'true', webhook: false }), [decide, build, warn]);
+  assert.deepEqual(running('schedule', { due: 'false', webhook: false }), [decide]);
+  assert.deepEqual(running('workflow_dispatch', { post: true, webhook: false }), [build, warn]);
+  assert.deepEqual(running('workflow_dispatch', { post: false, webhook: false }), [build]);
+  assert.match(step(warn), /run: echo "::warning title=Daily summary not posted::.*SLACK_WEBHOOK_TODAY/);
+});
+
+test('workflow: a post that was not sent is a failed run, and the message is never printed', () => {
   const temp = mkdtempSync(join(tmpdir(), 'chipin-439-'));
   try {
     const file = join(temp, 'daily-summary.json');
@@ -444,8 +470,8 @@ globalThis.fetch = async (url, { body }) => { writeFileSync(process.env.SENT, bo
     };
     const hook = 'https://hooks.slack.com/services/T/B/x';
     const missing = run('');
-    assert.equal(missing.status, 0, missing.stderr);
-    assert.match(missing.stdout, /^::warning title=Daily summary not posted::.*SLACK_WEBHOOK_TODAY/m);
+    assert.equal(missing.status, 1); // a green step means "posted"
+    assert.match(missing.stdout, /^::error title=Daily summary not posted::/m);
     const good = run(hook);
     assert.equal(good.status, 0, good.stderr);
     assert.deepEqual(JSON.parse(readFileSync(join(temp, 'sent-200'), 'utf8')), message);

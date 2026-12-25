@@ -10,7 +10,7 @@ Owner decision, 2026-11-14:
 - A standalone service is reconsidered only when one of two things happens:
   1. an event source outside GitHub cannot be wrapped in a workflow;
   2. Slack needs state: deduplication, digests or routing.
-- The daily summary in `#day-summary` ([#439](https://github.com/ChipIn-one/.github/issues/439)) is not such a digest: every run reads the current GitHub state and posts one new message, and nothing is kept between runs, so it is no reason for a service.
+- The daily summary in `#day-summary` ([#439](https://github.com/ChipIn-one/.github/issues/439)) is not such a digest: every run reads the current GitHub state and posts one new message, and nothing is kept between runs. The hourly schedule only looks in the GitHub runs of its own workflow for a post of the day ([#455](https://github.com/ChipIn-one/.github/issues/455)), so it is no reason for a service.
 - End-user notifications (push, email, Telegram) are out of scope. They are tracked in [chipin-frontend#222](https://github.com/ChipIn-one/chipin-frontend/issues/222).
 
 The repository `chipin-notifications` held the design of a standalone service that was never built. It is archived.
@@ -51,7 +51,7 @@ A secret name always means the same channel in every repository. A new kind of m
 | `chipin-frontend` | `release-qa-result.yml` | a QA result is posted or withdrawn on the QA Issue | `#releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-frontend` | `release-followup.yml`, job `notify` | production release or rollback announcement ([chipin-frontend#484](https://github.com/ChipIn-one/chipin-frontend/issues/484)) | `#releases` | `SLACK_WEBHOOK_FE_RELEASES` |
 | `chipin-backend` | `notify-deploy-failure.yml` ([chipin-backend#312](https://github.com/ChipIn-one/chipin-backend/issues/312)) | `Deploy Staging`, `Redeploy Staging` or `Deploy Production` fails or times out | `#ci` | `SLACK_WEBHOOK_CI` |
-| `.github` | `daily-summary.yml` ([#439](https://github.com/ChipIn-one/.github/issues/439)) | every day at about 10:07 (+07): per repository every P0 and up to three P1 that have not started, with their titles, then linked counts: other P1, open pull requests and those older than 7 days, P2, in progress, awaiting release, merged in 24 hours, minor bugs ([#445](https://github.com/ChipIn-one/.github/issues/445); what each emoji means: [automation/README.md](../../automation/README.md#daily-summary)). If any repository cannot be read, or Slack refuses the message, the run fails and `#ci` gets it. A manual run only builds the message unless its input `post` is on | `#day-summary` | `SLACK_WEBHOOK_TODAY` |
+| `.github` | `daily-summary.yml` ([#439](https://github.com/ChipIn-one/.github/issues/439)) | once a day, soon after 10:00 (+07): per repository every P0 and up to three P1 that have not started, with their titles, then linked counts: other P1, open pull requests and those older than 7 days, P2, in progress, awaiting release, merged in 24 hours, minor bugs ([#445](https://github.com/ChipIn-one/.github/issues/445); what each emoji means: [automation/README.md](../../automation/README.md#daily-summary)). If any repository cannot be read, or Slack refuses the message, the run fails and `#ci` gets it. The schedule tries every hour at minute 37, because GitHub starts it late or not at all: the first run after 10:00 (+07) posts, and the others end green without a post ([#455](https://github.com/ChipIn-one/.github/issues/455)). When the earlier runs cannot be read, the run posts nothing and fails. After a failure the next hour tries again, so `#ci` can get one message an hour until a try succeeds. A manual run only builds the message unless its input `post` is on; with it the run always posts, and that post counts for its day (+07), also when it was made before 10:00. It is also the way out when the earlier runs stay unreadable | `#day-summary` | `SLACK_WEBHOOK_TODAY` |
 
 There is no feed of successes. Only failures, QA handoffs and results, production releases and the daily summary post.
 
@@ -67,7 +67,7 @@ One source is not a workflow: the external health check of the backend, owned by
 - Each repository stores its own webhook secret.
 - `SLACK_WEBHOOK_CI` holds the `#ci` webhook, `SLACK_WEBHOOK_FE_RELEASES` the `#releases` webhook and `SLACK_WEBHOOK_TODAY` the `#day-summary` webhook. The same URL is stored in every repository that posts to that channel, always under the same secret name.
 - A webhook URL posts to exactly one channel, so pointing a secret at another channel means storing that channel's webhook URL; the workflows do not change.
-- A missing secret means the step is skipped. It is never a failure. In `.github`, `master-failures.yml` and `daily-summary.yml` then end with a warning on the run.
+- A missing secret means the step is skipped. It is never a failure. In `.github`, `master-failures.yml` and `daily-summary.yml` then end with a warning on the run. For the daily summary that day does not count as posted, so the next hour tries again.
 - The URL must come from `secrets.*`, never `vars.*`: variables are not secret and are not masked in logs.
 - The URL is never printed, echoed or written to a summary.
 

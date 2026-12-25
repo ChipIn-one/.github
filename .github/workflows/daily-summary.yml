@@ -10,9 +10,14 @@ name: Daily summary
 #
 # A repository that cannot be read fails the build, so nothing is posted; a failed post fails the run as well. Both reach
 # #ci through master-failures.yml. A missing webhook is only a warning.
+#
+# GitHub starts these schedules hours late and drops many, so the schedule tries every hour (#455). The first step decides
+# by the real time: before 10:00 (+07), or when the summary of the day is already in the channel, the run ends green and
+# posts nothing. Its record is the result of the step "Post to Slack" in earlier runs, so that name stays, and the step is
+# skipped, not green, when it sends nothing. Runs wait for each other, so two of them never decide at the same time.
 on:
   schedule:
-    - cron: '7 3 * * *'   # 10:07 in +07; GitHub delays runs at the full hour the most
+    - cron: '37 * * * *'   # GitHub delays runs at the full hour the most
   workflow_dispatch:
     inputs:
       post:
@@ -23,6 +28,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # the earlier runs of this workflow
 
 concurrency:
   group: chipin-daily-summary
@@ -33,6 +39,8 @@ jobs:
   summary:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    env:
+      HAS_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_TODAY != '' }}   # `if:` cannot read a secret
     steps:
       - name: Checkout trusted org workflow
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -43,15 +51,23 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
+      - name: Decide whether the summary is due
+        id: due
+        if: github.event_name == 'schedule'
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node automation/daily-summary-due.mjs
       - name: Build the message
-        timeout-minutes: 6   # both step timeouts together stay below the job: a hang is a failure, not `cancelled` (#397)
+        if: github.event_name != 'schedule' || steps.due.outputs.due == 'true'
+        timeout-minutes: 6   # all step timeouts together stay below the job: a hang is a failure, not `cancelled` (#397)
         env:
           GITHUB_TOKEN: ${{ secrets.CHIPIN_DEV_READ_TOKEN }}
         run: |
           set -euo pipefail
           node automation/daily-summary.mjs --output "$RUNNER_TEMP/daily-summary.json"
       - name: Post to Slack
-        if: github.event_name == 'schedule' || inputs.post == true
+        if: env.HAS_WEBHOOK == 'true' && (steps.due.outputs.due == 'true' || inputs.post == true)
         timeout-minutes: 2
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_TODAY }}
@@ -69,9 +85,10 @@ jobs:
           SLACK_TEXT="$text" SLACK_BLOCKS="$blocks" GITHUB_OUTPUT="$output" node automation/slack-notify-cli.mjs
           case "$(cat "$output")" in
             result=sent) ;;
-            result=skipped)
-              echo "::warning title=Daily summary not posted::The secret SLACK_WEBHOOK_TODAY is not set in this repository, so no Slack message was sent (docs/workflow/notifications.md)." ;;
             *)
-              echo "::error title=Daily summary not posted::Slack did not accept the message."
+              echo "::error title=Daily summary not posted::The message was not sent to Slack."
               exit 1 ;;
           esac
+      - name: Warn about the missing webhook
+        if: env.HAS_WEBHOOK != 'true' && (steps.due.outputs.due == 'true' || inputs.post == true)
+        run: echo "::warning title=Daily summary not posted::The secret SLACK_WEBHOOK_TODAY is not set in this repository, so no Slack message was sent (docs/workflow/notifications.md)."

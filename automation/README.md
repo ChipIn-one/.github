@@ -80,7 +80,16 @@ Every number is a link. The pull request counts lead to a search in the reposito
 
 It is all or nothing: a failed or incomplete read, a Status that the registry does not name, or a message that Slack would refuse (more than 50 blocks, a line over 3,000 characters, or a header over 150) ends with exit code 1 and no file. The log holds totals only, never a title or an Issue number; among them are the open P0 to P2 Issues without a Project Status, which the message leaves out. `.github/workflows/daily-summary.yml` runs it and posts the file; the channel and secret are in [notifications.md](../docs/workflow/notifications.md).
 
-Tests: `daily-summary.test.mjs`.
+`daily-summary-due.mjs` decides whether a scheduled run posts (.github#455). The schedule tries every hour, and the script uses the real time, not the planned one:
+
+- before 10:00 (+07) the summary is not due;
+- after that it is due until a run of the workflow has posted on the same day (+07). A run has posted when the step `Post to Slack` succeeded in any attempt, whatever started the run and however it ended; the end of that step gives the day. A scheduled post counts only from 10:00 (+07) on, because an earlier one is the late summary of the day before; a manual post counts for the whole day. A skipped step (message only, not due, no webhook) and a failed one do not count;
+- it reads the runs created in the last 7 days and opens those updated today or not finished. A post by a repeated run that is older than that is not seen;
+- a failed or incomplete read ends with exit code 1, and nothing is posted. A finished job whose post step has no result is such a read; a manual run with `post` on ends that state. A green run of another branch than `master` without the step is ignored.
+
+It uses the token of the job with `actions: read`. A manual run does not ask it. The record depends on the step name, so do not rename `Post to Slack`, and keep it skipped or red when nothing was sent.
+
+Tests: `daily-summary.test.mjs`, `daily-summary-due.test.mjs`.
 
 ## Issue intake
 
