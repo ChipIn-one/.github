@@ -782,8 +782,16 @@ function summarize(report) {
 // Drift Issues
 // ---------------------------------------------------------------------------
 
-export function renderIssue(result, owner) {
-  const drift = result.findings;
+// A finding of a public repository as a public text may show it.
+const visibleFinding = (f, registry) => (isPublishable(f, registry) ? f : { ...f, message: withheldError(f.message), remediation: WITHHELD });
+
+// A drift Issue is public whatever run writes it, so the visibility of the audited repository decides, not isPublicRun.
+export function renderIssue(result, owner, registry = loadRegistry()) {
+  const counts = new Map();
+  for (const { check } of result.findings) counts.set(check, (counts.get(check) ?? 0) + 1);
+  const drift = isPublicRepository(result.repository, registry)
+    ? result.findings.map(f => visibleFinding(f, registry)).map(f => `- [ ] ${f.check}: ${f.message} Remediation: ${f.remediation}`)
+    : [...counts].sort(([a], [b]) => (a < b ? -1 : 1)).map(([check, count]) => `- [ ] ${check}: ${count}`);
   return `${ISSUE_MARKER}${result.repository}
 
 ## Problem
@@ -796,7 +804,9 @@ export function renderIssue(result, owner) {
 
 ## Acceptance
 
-${drift.map(f => `- [ ] ${f.check}: ${f.message} Remediation: ${f.remediation}`).join('\n')}
+${drift.join('\n')}
+
+Full findings: run \`GITHUB_TOKEN=... node automation/conformance.mjs audit --repository ${result.repository} --output report.json\` locally with read access to the repository, Project #5 and ${SHARED}.
 
 ## References
 
@@ -830,7 +840,7 @@ export async function upsertIssues({ report, store, registry = loadRegistry(), a
     if (result.status === 'UNREADABLE') { entry.action = 'skipped-unreadable'; continue; }
     const owner = profile.owner ?? fallbackOwner;
     if (result.status === 'DRIFT') {
-      const body = renderIssue(result, owner);
+      const body = renderIssue(result, owner, registry);
       const stable = b => String(b).replace(/^- Audit time: .*$/m, '');
       if (!open) { entry.action = 'create'; if (apply) { const made = await store.create({ repository: result.repository, title: `Conformance drift: ${result.repository}`, body, owner }); entry.number = made.number; entry.action = 'created'; } }
       else if (stable(open.body) !== stable(body)) { entry.action = 'update'; if (apply) { await store.update(open.number, body); entry.action = 'updated'; } }
@@ -1185,11 +1195,12 @@ export class GitHubConformanceSource {
 // ---------------------------------------------------------------------------
 
 // The report a public run may show: status and counts for private repositories, and no error text or
-// reference to a private repository in the row of a public one. The full report goes only to `--full-report`, which the upsert step reads and nothing uploads.
+// reference to a private repository in the row of a public one, and the number of unregistered repositories. The full report goes only to `--full-report`, which the upsert step reads and nothing uploads.
 export function publicReport(report, registry = loadRegistry()) {
-  const visible = f => (isPublishable(f, registry) ? f : { ...f, message: withheldError(f.message), remediation: WITHHELD });
+  const visible = f => visibleFinding(f, registry);
   return {
     ...report,
+    unregistered: report.unregistered.length,
     ...(report.unregisteredError ? { unregisteredError: withheldError(report.unregisteredError) } : {}),
     repositories: report.repositories.map(r => (isPublicRepository(r.repository, registry)
       ? { ...r, findings: r.findings.map(visible), notes: r.notes.map(visible), ...(r.error ? { error: withheldError(r.error) } : {}) }
@@ -1202,7 +1213,8 @@ export function renderSummary(report) {
   for (const r of report.repositories) lines.push(`| ${r.repository} | ${r.status} | ${r.counts?.drift ?? r.findings.length} | ${r.counts?.notes ?? r.notes?.length ?? 0} |`);
   for (const r of report.repositories.filter(x => x.findings?.length)) lines.push('', `### ${r.repository}`, ...r.findings.map(f => `- **${f.check}** ${f.message}`));
   for (const r of report.repositories.filter(x => x.status === 'UNREADABLE')) lines.push('', `### ${r.repository} UNREADABLE`, `- ${r.error ?? WITHHELD}`);
-  if (report.unregistered.length) lines.push('', '### UNREGISTERED (no action)', ...report.unregistered.map(n => `- ${n}`));
+  const unregistered = report.unregistered.length ?? report.unregistered; // the public report holds the number
+  if (unregistered) lines.push('', `UNREGISTERED (no action): ${unregistered}`);
   return `${lines.join('\n')}\n`;
 }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -21,6 +21,8 @@ import {
   validateQueuedRequest,
   validateRequestEvent,
 } from './issue-intake-request.mjs';
+import { assertFreshReceipt } from './issue-admission.mjs';
+import { buildReconcilePlan, run as runIntake, verifyFinalState } from './issue-intake.mjs';
 import { knownAccounts } from './known-accounts.mjs';
 
 const OWNER_USER = { login: 'syllik', type: 'User' };
@@ -280,7 +282,7 @@ test('rendered success comment contains canonical read-back', () => {
     status: 'complete',
     blockers: [],
     request: {
-      target: 'ChipIn-one/chipin-frontend#308',
+      target: 'ChipIn-one/.github#308',
       issueType: 'Feature',
       priority: 'P2',
       severity: 'none',
@@ -476,6 +478,7 @@ test('a request still pending after MAX_PENDING_MS is reported BLOCKED and its c
     assert.match(summary.entries[0].blockers.join(' '), new RegExp(`still pending after ${ages.length} PENDING results over more than 3 hours`));
     assert.ok(late.calls.some((call) => call.includes('/issues/140 PATCH')), 'blocked: Issue is closed');
     assert.match(late.calls.find((call) => call.includes('/comments POST')), /BLOCKED/);
+    assert.match(late.calls.find((call) => call.includes('/comments POST')), new RegExp('- `Read-back still pending after ' + ages.length + ' PENDING results over more than 3 hours: details withheld'));
   }
 
   // a run that completes after earlier PENDING results closes the Issue normally
@@ -488,6 +491,7 @@ test('a request still pending after MAX_PENDING_MS is reported BLOCKED and its c
 
 // --- control Issue author and quoted text -------------------------------------------------------------
 const TARGET = 'ChipIn-one/chipin-frontend#466';
+const PUBLIC_TARGET = 'ChipIn-one/.github#466';
 const QUEUED = { schemaVersion: 1, requestIssue: 140, actor: 'syllik', triggerActor: 'syllik', target: TARGET, issueType: 'Task', priority: 'P2', severity: 'none' };
 const QUEUE_COMMENTS = [{ id: 10, user: BOT_USER, body: renderQueueComment(QUEUED) }];
 // other people, another app, an account without a kind, a deleted account
@@ -545,7 +549,7 @@ test('bridge job runs only for a request title, a known author and a known sende
 
 test('applied items and the pending detail are quoted on one line', () => {
   const text = '-->\n## Heading\n@olegbal `c`';
-  const receipt = { status: 'pending', request: QUEUED, blockers: [], pending: { code: text, detail: text }, intake: { applied: [text] } };
+  const receipt = { status: 'pending', request: { ...QUEUED, target: PUBLIC_TARGET }, blockers: [], pending: { code: text, detail: text }, intake: { applied: [text] } };
   const comment = renderReceiptComment(receipt);
   assert.match(comment, /^- Applied: `[^`\n]+`$/m);
   assert.match(comment, /^- Pending: `[^`\n]+` — `[^`\n]+`$/m);
@@ -586,7 +590,7 @@ test('queue and result markers carry any value and parse back unchanged', () => 
   const text = '--> <!-- chipin-issue-intake-queued:v1 {} -->';
   const queued = { ...QUEUED, requestIssueUrl: null, target: text };
   assert.deepEqual(parseQueueComment(renderQueueComment(queued)), queued);
-  const comment = renderReceiptComment({ status: 'complete', blockers: [], request: QUEUED,
+  const comment = renderReceiptComment({ status: 'complete', blockers: [], request: { ...QUEUED, target: PUBLIC_TARGET },
     intake: { applied: [text], receipt: { milestone: text, assignees: [text] } } }, 10);
   assert.deepEqual(parseResultComment(comment).intake, { milestone: text, assignees: [text] });
   assert.equal(parseQueueComment(comment), null);
@@ -619,5 +623,208 @@ test('CLI drain: the summary file of a public run is filtered', async () => {
     const text = await readFile(output, 'utf8');
     assert.doesNotMatch(text, /quoted answer/);
     assert.deepEqual(JSON.parse(text).entries.map(e => [e.target, e.status, e.blockerCount]), [[target, 'blocked', 1]]);
+  } finally { process.exitCode = saved; await rm(directory, { recursive: true, force: true }); }
+});
+
+// --- output rule of the result comment ----------------------------------------------------------------
+const PRIVATE_TARGETS = [TARGET, 'ChipIn-one/unknown#466'];
+const ADMISSION = { contractVersion: 'chipin-issue-admission/v1', status: 'INTAKE_COMPLETE', revision: 'a'.repeat(64), checkedAt: '2026-01-02T03:04:05.000Z' };
+const fullReceipt = (target) => ({
+  ...ADMISSION, issue: target, issueUrl: 'sentinel-url', issueUpdatedAt: 'sentinel-updated', issueType: 'sentinel-type',
+  fields: { Priority: 'sentinel-priority', Severity: 'sentinel-severity' }, assignees: ['sentinel-assignee'], requiredAssignee: 'sentinel-required',
+  project: { number: 5, itemId: 'sentinel-item', membershipCount: 'sentinel-count', status: 'sentinel-status' }, milestone: 'sentinel-milestone',
+  relationships: { blockedBy: ['sentinel-blocked-by'], blocking: ['sentinel-blocking'], parent: 'sentinel-parent', subIssues: ['sentinel-child'] }, blockers: [],
+});
+const resultOf = (target, over = {}) => ({ status: 'complete', request: { ...QUEUED, target }, blockers: [],
+  intake: { applied: ['sentinel-applied'], initialStatusNote: 'sentinel-note', receipt: fullReceipt(target) }, ...over });
+
+test('result comment: a completed intake of a non-public target holds the request and the admission payload only', () => {
+  for (const target of PRIVATE_TARGETS) {
+    const comment = renderReceiptComment(resultOf(target), 10);
+    assert.doesNotMatch(comment, /sentinel/);
+    for (const kept of ['**COMPLETE**', `Target: \`${target}\``, 'Requested: `Task` / `P2` / severity `none`',
+      `Admission: \`INTAKE_COMPLETE\`, revision \`${ADMISSION.revision}\`, read-back \`${ADMISSION.checkedAt}\``]) assert.ok(comment.includes(kept), kept);
+    const { intake, ...rest } = parseResultComment(comment);
+    assert.deepEqual(rest, { queueCommentId: 10, status: 'complete' });
+    assert.deepEqual(intake, { ...ADMISSION, issue: target });
+    assert.equal(assertFreshReceipt(intake, { issue: target, revision: ADMISSION.revision, now: Date.parse(ADMISSION.checkedAt) }), true);
+  }
+});
+
+test('result comment: a public target keeps the full read-back, and its marker follows the rule', () => {
+  const comment = renderReceiptComment(resultOf(PUBLIC_TARGET), 10);
+  for (const value of ['type', 'priority', 'severity', 'milestone', 'count', 'status', 'assignee', 'required', 'applied']) assert.ok(comment.includes('`sentinel-' + value), value);
+  assert.deepEqual(parseResultComment(comment).intake, fullReceipt(PUBLIC_TARGET));
+  const linked = resultOf(PUBLIC_TARGET);
+  linked.intake.receipt.relationships.blockedBy = [{ repository: 'ChipIn-one/chipin-backend', number: 77 }];
+  const filtered = renderReceiptComment(linked, 10);
+  assert.doesNotMatch(filtered, /chipin-backend/);
+  assert.deepEqual(parseResultComment(filtered).intake, { ...ADMISSION, issue: PUBLIC_TARGET });
+});
+
+test('result comment: a pending intake of a non-public target names only the known code', () => {
+  const pending = { code: 'PROJECT_STATUS_READBACK_PENDING', detail: 'sentinel-detail' };
+  for (const target of PRIVATE_TARGETS) {
+    const comment = renderReceiptComment(resultOf(target, { status: 'pending', pending }), 10);
+    assert.doesNotMatch(comment, /sentinel/);
+    assert.match(comment, /^- Pending: `PROJECT_STATUS_READBACK_PENDING`$/m);
+    assert.doesNotMatch(renderReceiptComment(resultOf(target, { status: 'pending', pending: { ...pending, code: 'sentinel-code' } })), /sentinel/);
+  }
+  assert.match(renderReceiptComment(resultOf(PUBLIC_TARGET, { status: 'pending', pending })), /Pending: `PROJECT_STATUS_READBACK_PENDING` — `sentinel-detail`/);
+});
+
+test('result comment: blockers of a non-public target keep the stable part, the rest is counted', () => {
+  const blockers = ['Issue body needs substantive ## outcome.', 'Priority already has human value sentinel-a; refusing to overwrite it with P2.',
+    'Issue read failed: GET /x -> 403: sentinel-b', 'sentinel-c', 'sentinel-d', 'sentinel-e -> 404: x'];
+  for (const target of PRIVATE_TARGETS) {
+    const comment = renderReceiptComment(resultOf(target, { status: 'blocked', blockers }), 10);
+    assert.doesNotMatch(comment, /sentinel/);
+    assert.deepEqual(comment.split('Blockers:\n')[1].split('\n\n')[0].split('\n'), [
+      '- `Issue body needs substantive ## outcome.`', '- `Priority already has human value: details withheld (public run)`',
+      '- `Issue read failed: details withheld (public run), HTTP 403`', '- `details withheld (public run): 2`', '- `details withheld (public run), HTTP 404: 1`']);
+    assert.equal(parseResultComment(comment).intake, null);
+  }
+  const shown = renderReceiptComment(resultOf(PUBLIC_TARGET, { status: 'blocked', blockers: ['sentinel-c', 'waits for ChipIn-one/chipin-backend#77', 'sentinel-e -> 404: x'] }));
+  assert.match(shown, /- `sentinel-c`/);
+  assert.doesNotMatch(shown, /Details:/);
+  assert.doesNotMatch(shown, /#77|sentinel-e/);
+});
+
+test('result comment: a request that fails validation says what to fix', () => {
+  const blocked = (target, over = {}) => {
+    const { blockers, request } = validateQueuedRequest(config, { ...QUEUED, target, ...over });
+    return renderReceiptComment({ status: 'blocked', blockers, request, intake: null }, 10);
+  };
+  assert.match(blocked(TARGET, { issueType: 'Bug' }), /- `Severity is required for Bug issues\.`/);
+  assert.doesNotMatch(blocked(TARGET, { issueType: 'Bug' }), /Details:/);
+  assert.match(blocked('ChipIn-one/chipin-knowledge-base#466'), /- `the target repository requires an explicitly selected --owner/);
+  assert.match(blocked('ChipIn-one/unknown#466'), /outside canonical ChipIn intake scope: the target repository\./);
+  for (const [target, longer] of [[PUBLIC_TARGET, `${PUBLIC_TARGET.split('#')[0]}-sentinel`], [TARGET, `${TARGET.split('#')[0]}.sentinel`], [TARGET, `${TARGET}77`]]) {
+    const text = renderReceiptComment(resultOf(target, { status: 'blocked', intake: null, blockers: [`waits for ${longer} here`] }), 10);
+    assert.doesNotMatch(text, /waits for/, `${longer} is another name`);
+  }
+  const failed = renderReceiptComment(resultOf(TARGET, { status: 'blocked', intake: null, blockers: ['Canonical intake execution failed: sentinel-answer'] }), 10);
+  assert.doesNotMatch(failed, /sentinel/);
+  assert.match(failed, /- `Canonical intake execution failed: details withheld \(public run\)`/);
+});
+
+test('result comment: drain posts the filtered comment, also in a local run', async () => {
+  const bodies = [];
+  const queueClient = {
+    listAll: async path => (path.endsWith('/comments') ? QUEUE_COMMENTS : [{ number: 140, title: '[issue-intake] ' + TARGET, html_url: 'u', user: OWNER_USER }]),
+    request: async (path, { method, body }) => { if (method === 'POST') bodies.push(body.body); return {}; },
+  };
+  const result = resultOf(TARGET).intake;
+  const summary = await drainQueue({ config, queueClient, writeToken: 'w', intakeRunner: async () => ({ ...result, issue: TARGET, action: 'complete', blockers: [] }) });
+  assert.equal(summary.outcome, 'complete');
+  assert.equal(bodies.length, 1);
+  assert.doesNotMatch(bodies[0], /sentinel/);
+  // a comment written with the full receipt still parses and still ends its request
+  const full = '<!-- chipin-issue-intake-result:v1\n' + JSON.stringify({ queueCommentId: 10, status: 'complete', intake: fullReceipt(TARGET) }) + '\n-->';
+  assert.deepEqual(parseResultComment(full).intake, fullReceipt(TARGET));
+  for (const body of [full, bodies[0]]) assert.deepEqual(pendingQueueItems({ number: 140, user: OWNER_USER }, [...QUEUE_COMMENTS, { id: 11, user: BOT_USER, body }]), []);
+});
+
+// The blockers below come from the intake itself, so a renamed one, or an entry missing in STABLE_BLOCKER, fails here.
+const WITHHELD_TAIL = ': details withheld (public run)';
+const DETAILS = /^Details: run the `plan reconcile` command of `automation\/issue-intake\.md` locally with read access to the target\.$/m;
+const blockedComment = (blockers) => renderReceiptComment(resultOf(TARGET, { status: 'blocked', blockers }), 10);
+const intakeConfig = { ...config, project: { ...config.project, statusValues: [...config.project.statusValues, 'Done'] } };
+const GOOD_BODY = '## Problem\nSomething concrete is wrong today.\n\n## Outcome\nSomething concrete works after it.\n\n## Acceptance\n- [ ] One result that can be checked.\n';
+const native = (issue = {}, fields = ['P2']) => ({
+  issue: { number: 466, repository_url: 'https://api.github.com/repos/ChipIn-one/chipin-frontend', node_id: 'N', updated_at: '2026-01-02T03:04:05Z', title: 'A title that is long enough',
+    body: GOOD_BODY, state: 'open', state_reason: null, assignees: [{ login: 'syllik' }], type: { name: 'Task' }, ...issue },
+  issueFieldValues: fields.map((value, index) => ({ issue_field_id: index + 1, value })), blockedBy: [], blocking: [], parent: null, subIssues: [], relationsReadable: true,
+});
+const item = (over = {}) => ({ id: 'I', repository: 'ChipIn-one/chipin-frontend', number: 466, archived: false, status: 'Backlog', ...over });
+const intakeProject = { id: 'P', items: [], fields: [
+  ...['Priority', 'Severity'].map((name, index) => ({ name, isIssueField: true, issueField: { fullDatabaseId: String(index + 1), name } })),
+  { id: 'S', name: 'Status', isIssueField: false, options: intakeConfig.project.statusValues.map(name => ({ id: name, name })) }] };
+
+test('result comment: real blockers of the plan and of the final read-back keep their stable part', () => {
+  const state = (over) => ({ config: intakeConfig, repository: 'ChipIn-one/chipin-frontend', number: 466, project: intakeProject,
+    classification: { issueType: 'Task', priority: 'P2', severity: null }, snapshot: native(), issueItems: [item()], ...over });
+  const plan = (over) => buildReconcilePlan(state(over)).blockers;
+  const final = (over) => verifyFinalState(state(over)).blockers;
+  const bug = { issueType: 'Bug', priority: 'P1', severity: 'Major' };
+  const sections = '## Problem\nx\n\n## Problem\nx\n\n## Outcome\nx\n\n## Outcome\nx\n\n## Acceptance\nWords without any list, long enough.\n\n## Acceptance\nWords without any list, long enough.\n\n## Dependencies\n\n## Dependencies\n\n## References\n\n## References\n';
+  const cases = [
+    [plan({ snapshot: native({ title: 'x', body: 'x' }) }), ['Durable Issue title is missing or placeholder.', 'Durable Issue body is missing or too short.', 'Issue body needs substantive ## acceptance.']],
+    [plan({ snapshot: native({ body: sections }) }), [...['problem', 'outcome', 'acceptance', 'dependencies', 'references'].map(name => `Repeated Issue section: ${name}.`),
+      'Issue body needs substantive ## problem.', 'Issue body needs substantive ## outcome.', 'Acceptance must contain verifiable checklist/list items.']],
+    [plan({ classification: bug, snapshot: native({}, ['P3', 'Minor']) }), ['Issue Type', 'Priority', 'Severity'].map(name => `${name} already has human value${WITHHELD_TAIL}`)],
+    [plan({ snapshot: native({ number: 1, state: 'closed', state_reason: 'not_planned' }) }),
+      ['identity is missing, mismatched or PR-shaped', 'is not open or closed/completed'].map(text => `Native Issue ${text}${WITHHELD_TAIL}`)],
+    [plan({ issueItems: [item(), item({ id: 'J' })] }), [`Project #5 has duplicate membership${WITHHELD_TAIL}`]],
+    [plan({ issueItems: [item({ archived: true })] }), [`Project #5 item of the target is archived${WITHHELD_TAIL}`]],
+    [plan({ issueItems: [item({ status: 'Done' })] }), [`Project Status Done is derived from Issue closed/completed${WITHHELD_TAIL}`]],
+    [final({ issueItems: [item({ status: 'Done' })] }), [`Read-back Project Status Done is derived from Issue closed/completed${WITHHELD_TAIL}`]],
+    [final({ snapshot: native({ state: 'closed', state_reason: 'not_planned', assignees: [] }) }),
+      [`Native Issue must be open for task admission${WITHHELD_TAIL}`, `Required native assignee${WITHHELD_TAIL}`]],
+    [final({ classification: bug, issueItems: [] }),
+      ['Issue Type', 'Priority', 'Severity', 'Project membership count', 'Project Status'].map(name => `Read-back ${name}${WITHHELD_TAIL}`)],
+  ];
+  for (const [blockers, expected] of cases) {
+    const comment = blockedComment(blockers);
+    const lines = comment.split('\n');
+    for (const line of expected) assert.ok(lines.includes('- `' + line + '`'), line + '\n' + comment);
+    assert.doesNotMatch(comment, /human value (?:P3|Minor|Task)|none live|observed Issue|2 items/);
+    if (expected.some(line => line.endsWith(WITHHELD_TAIL))) assert.match(comment, DETAILS);
+  }
+  assert.doesNotMatch(blockedComment(['Issue body needs substantive ## outcome.']), /Details:/, 'nothing is cut');
+});
+
+test('result comment: real failures of an intake run keep their stable part', async () => {
+  const fail = async () => { throw new Error('sentinel-answer'); };
+  // the read with this number gives another answer
+  const nth = (number, changed, usual) => { let reads = 0; return async () => ((reads += 1) === number ? changed() : usual); };
+  const attempt = async (over) => {
+    const saved = process.exitCode;
+    try {
+      return (await runIntake(buildIntakeArgs(QUEUED, 'out.json'), { CHIPIN_ISSUE_WRITE: '1' }, { config: intakeConfig, client: {}, writeFile: async () => {}, sleep: async () => {},
+        readGlobalContext: async () => ({ project: intakeProject, blockers: [] }), readProjectSnapshot: async () => intakeProject,
+        readIssueSnapshot: async () => native(), readIssueProjectItems: async () => [item()], ...over })).blockers;
+    } finally { process.exitCode = saved; }
+  };
+  assert.deepEqual(await attempt({}), []);
+  for (const [stable, over] of [
+    ['Global schema/project read failed', { readGlobalContext: fail }],
+    ['Issue read failed', { readIssueSnapshot: fail }],
+    ['Issue metadata write failed', { readIssueSnapshot: async () => native({ type: null }), writeIssueMetadata: fail }],
+    ['Native assignee write failed', { readIssueSnapshot: async () => native({ assignees: [] }), addAssignee: fail }],
+    ['Issue metadata read-back failed', { readIssueSnapshot: nth(2, fail, native()) }],
+    ['Project reconciliation failed', { readProjectSnapshot: fail }],
+    ['Final read-back failed', { readIssueSnapshot: nth(3, fail, native()) }],
+    ['STALE', { readIssueSnapshot: nth(4, () => native({ updated_at: '2026-01-02T04:04:05Z' }), native()) }],
+  ]) {
+    const comment = blockedComment(await attempt(over));
+    assert.ok(comment.split('\n').includes('- `' + stable + WITHHELD_TAIL + '`'), stable + '\n' + comment);
+    assert.doesNotMatch(comment, /sentinel/);
+    assert.match(comment, DETAILS);
+  }
+});
+
+test('result comment: an unexpected intake action is named only when it is one of our own', () => {
+  const comment = (action) => {
+    const blockers = [];
+    assert.equal(intakeStatus({ action }, TARGET, blockers), 'blocked');
+    return blockedComment(blockers);
+  };
+  for (const action of ['incomplete', 'write', 'noop', 'ready-to-create', 'pending-readback', 'complete', undefined]) {
+    assert.ok(comment(action).includes('- `Canonical intake returned action ' + (action ?? 'unreadable') + ', expected complete.`'), action);
+  }
+  assert.doesNotMatch(comment('sentinel-action'), /sentinel/);
+  assert.match(comment('sentinel-action'), DETAILS);
+});
+
+test('CLI apply and render: a failed bridge apply keeps its stable part', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bridge-'));
+  const [receipt, output] = ['receipt.json', 'comment.md'].map(name => join(directory, name));
+  const saved = process.exitCode;
+  try {
+    await writeFile(receipt, JSON.stringify({ request: QUEUED, blockers: [], intake: null }));
+    await main(['apply', '--request', join(directory, 'missing.json'), '--bridge-output', receipt, '--intake-output', join(directory, 'intake.json')]);
+    await main(['render', '--receipt', receipt, '--output', output]);
+    assert.ok((await readFile(output, 'utf8')).split('\n').includes('- `Bridge apply failed' + WITHHELD_TAIL + '`'));
   } finally { process.exitCode = saved; await rm(directory, { recursive: true, force: true }); }
 });

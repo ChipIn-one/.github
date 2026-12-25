@@ -15,9 +15,9 @@ GITHUB_TOKEN=... node automation/conformance.mjs upsert --report conformance-rep
 
 Per repository `conformance-<repo>.json` (`.github` is `conformance-dot-github.json`) plus the combined report and a job summary. Status: `CONFORMANT`, `DRIFT` (at least one `drift` finding) or
 `UNREADABLE` (a read failed; the audit job fails, nothing is opened, edited or closed for that repository). Findings are either `drift` (counts, drives the Issue) or `note` (reported only).
-Organization repositories that are not in the registry are listed once as `UNREGISTERED` in the summary (full runs only); no action is taken. Archived repositories are not listed.
+Organization repositories that are not in the registry are counted as `UNREGISTERED` in the summary (full runs only); no action is taken. A local report (`--output`) lists their names. Archived repositories are not listed.
 
-**Public output.** In a run of a public repository the summary and the artifacts hold the status and counts for private repositories and no error texts ([`public-output.mjs`](../../automation/public-output.mjs)). `--full-report <path>` writes the full report for `upsert`; the workflow never uploads it. For the details run the audit locally.
+**Public output.** In a run of a public repository the summary and the artifacts hold the status and counts for private repositories, the number of unregistered repositories and no error texts ([`public-output.mjs`](../../automation/public-output.mjs)). `--full-report <path>` writes the full report for `upsert`; the workflow never uploads it. For the details run the audit locally.
 
 Repositories are audited on their **integration branch** (`branches.integration`). Meta repositories (`kind: meta`) host the shared actions, so the caller checks do not apply to them until they adopt `pr-gate` (#153).
 
@@ -108,7 +108,7 @@ The routing checks are a **drift detector, not a security control**. They compar
 ## Drift Issues
 
 One Issue per non-conformant repository in `ChipIn-one/.github`: first line `Conformance: ChipIn-one/<repo>`, Type Task, assignee = the registry owner (a `docs` repository without an owner falls back to the owner of the
-`.github` record), Priority P2, Project #5 Status `Backlog`, no labels, body with `## Problem`, `## Outcome` and one `## Acceptance` checkbox per finding. A rerun with the same findings changes nothing
+`.github` record), Priority P2, Project #5 Status `Backlog`, no labels, body with `## Problem`, `## Outcome` and one `## Acceptance` checkbox per finding (for a repository that is not public: one per check id with the number of its findings; the `Full findings` line gives the local command that shows them). A rerun with the same findings changes nothing
 (the audit time alone never rewrites the Issue); changed findings update the body; at zero drift the Issue is closed as completed and its Project Status is set to `Done` (the derived mirror). A new drift
 episode after closure creates a new Issue; a second open Issue with the same marker is reported as a duplicate and never created.
 

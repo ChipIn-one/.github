@@ -3,6 +3,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  PENDING_READBACK_CODE,
+  PENDING_STATUS_READBACK_CODE,
   isSupportedIntakeRepository,
   parseIssueRef,
   run as runIntake,
@@ -12,7 +14,7 @@ import { assertFreshReceipt, requiredOwner } from './issue-admission.mjs';
 import { GitHubClient } from './github-metadata.mjs';
 import { inertJson, inertText } from './inert-text.mjs';
 import { ACTIONS_BOT, accountLogin } from './known-accounts.mjs';
-import { OwnError, WITHHELD, mayPublish, visibleErrorText } from './public-output.mjs';
+import { OwnError, WITHHELD, isPublicRepository, isPublishable, mayPublish, visibleErrorText, withheldError } from './public-output.mjs';
 
 const REQUEST_SCHEMA_VERSION = 1;
 const BRIDGE_SCHEMA_VERSION = 1;
@@ -424,7 +426,55 @@ function field(receipt, name) {
   return receipt?.intake?.receipt?.fields?.[name] ?? null;
 }
 
+// The constant start of the intake blockers that tell a requester what to fix; what follows it may hold read-back values.
+const STABLE_BLOCKER = new RegExp('^(?:' + [
+  'Durable Issue (?:title is missing or placeholder|body is missing or too short)',
+  'Repeated Issue section: (?:problem|outcome|acceptance|dependencies|references)',
+  'Issue body needs substantive ## (?:problem|outcome|acceptance)',
+  'Acceptance must contain verifiable checklist/list items',
+  '(?:Issue Type|Priority|Severity) already has human value',
+  'Native Issue (?:is not open or closed/completed|must be open for task admission|identity is missing, mismatched or PR-shaped)',
+  'Required native assignee',
+  'Project #5 has duplicate membership',
+  'Project #5 item of the target is archived',
+  '(?:Read-back )?Project Status Done is derived from Issue closed/completed',
+  'Canonical intake returned action (?:incomplete|write|noop|ready-to-create|pending-readback|complete|unreadable), expected complete',
+  'Read-back (?:Issue Type|Priority|Severity|Project membership count|Project Status)',
+  'Read-back still pending after \\d+ PENDING results over more than \\d+ hours',
+  'STALE',
+  '(?:Canonical intake execution|Bridge apply|Issue read|Global schema/project read|Issue metadata write|Native assignee write'
+    + '|Issue metadata read-back|Project reconciliation|Final read-back) failed',
+].join('|') + ')\\b');
+
+// The exact name inside a text, not the start of a longer one.
+const named = (name, more) => new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?!' + more + ')', 'g');
+
+/** Blocker lines for a result comment, which is public whatever run writes it; `cut` when a text was withheld or shortened. */
+function visibleBlockers(receipt, isPublic) {
+  const target = /^[\w.-]+\/[\w.-]+(?=#\d+$)/.exec(receipt?.request?.target ?? '');
+  const lines = [];
+  const withheld = new Map();
+  let cut = false;
+  for (const blocker of receipt?.blockers ?? []) {
+    const text = String(blocker);
+    // The target is part of the request, which is public, so it may be left out of the rule. Without an intake result the
+    // whole blocker is about the request.
+    const neutral = target ? text.replace(named(target.input, '\\d'), 'the target').replace(named(target[0], '[\\w.-]*[\\w-]'), 'the target repository') : text;
+    const shown = isPublic || !receipt.intake ? [text, neutral].find((value) => isPublishable(value)) : undefined;
+    const stable = STABLE_BLOCKER.exec(neutral)?.[0];
+    if (shown !== undefined || neutral === stable + '.') { lines.push(shown ?? neutral); continue; }
+    cut = true;
+    if (stable) lines.push(`${stable}: ${withheldError(text)}`);
+    else withheld.set(withheldError(text), (withheld.get(withheldError(text)) ?? 0) + 1);
+  }
+  return { lines: [...lines, ...[...withheld].map(([text, count]) => `${text}: ${count}`)], cut };
+}
+
+// What a connector reads from the result of a completed intake (issue-intake.md, "Connector bridge").
+const admissionOf = ({ contractVersion, status, issue, revision, checkedAt } = {}) => ({ contractVersion, status, issue, revision, checkedAt });
+
 export function renderReceiptComment(receipt, queueCommentId = null) {
+  const isPublic = isPublicRepository(String(receipt?.request?.target ?? '').split('#')[0]);
   const complete = receipt?.status === 'complete';
   const pending = receipt?.status === 'pending';
   const lines = [
@@ -438,21 +488,30 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
       `- Requested: ${inertText(receipt.request.issueType)} / ${inertText(receipt.request.priority)} / severity ${inertText(receipt.request.severity ?? 'none')}`,
     );
   }
-  if (receipt?.intake?.receipt) {
+  if (receipt?.intake?.receipt && isPublic) {
     lines.push(
       `- Read-back: Type ${inertText(receipt.intake.receipt.issueType ?? 'missing')}, Priority ${inertText(field(receipt, 'Priority') ?? 'missing')}, Severity ${inertText(field(receipt, 'Severity') ?? 'none')}, Milestone ${inertText(receipt.intake.receipt.milestone ?? 'none')}`,
       `- Project #5: membership ${inertText(receipt.intake.receipt.project?.membershipCount ?? 'unreadable')}, Status ${inertText(receipt.intake.receipt.project?.status ?? 'unreadable')}`,
       `- Native assignees: ${inertText((receipt.intake.receipt.assignees ?? []).join(', ') || 'unreadable')}, required ${inertText(receipt.intake.receipt.requiredAssignee ?? 'unreadable')}`,
+    );
+  }
+  if (receipt?.intake?.receipt) {
+    lines.push(
       `- Admission: ${inertText(receipt.intake.receipt.status ?? 'BLOCKED')}, revision ${inertText(receipt.intake.receipt.revision ?? 'unreadable')}, read-back ${inertText(receipt.intake.receipt.checkedAt ?? 'unreadable')}`,
     );
   }
-  if (receipt?.intake?.applied?.length) {
+  if (isPublic && receipt?.intake?.applied?.length) {
     lines.push(`- Applied: ${receipt.intake.applied.map((item) => inertText(item)).join(', ')}`);
   }
-  if (pending && receipt?.pending?.detail) lines.push(`- Pending: ${inertText(receipt.pending.code)} — ${inertText(receipt.pending.detail)}`);
+  if (pending && !isPublic && [PENDING_READBACK_CODE, PENDING_STATUS_READBACK_CODE].includes(receipt?.pending?.code)) {
+    lines.push(`- Pending: ${inertText(receipt.pending.code)}`);
+  }
+  if (pending && isPublic && receipt?.pending?.detail) lines.push(`- Pending: ${inertText(receipt.pending.code)} — ${inertText(receipt.pending.detail)}`);
   if (receipt?.blockers?.length) {
     lines.push('', 'Blockers:');
-    for (const blocker of receipt.blockers) lines.push(`- ${inertText(blocker)}`);
+    const visible = visibleBlockers(receipt, isPublic);
+    for (const blocker of visible.lines) lines.push(`- ${inertText(blocker)}`);
+    if (visible.cut && !isPublic) lines.push('', 'Details: run the `plan reconcile` command of `automation/issue-intake.md` locally with read access to the target.');
   }
   lines.push('', complete
     ? 'Raw connector issue creation has been completed through the canonical intake path.'
@@ -463,7 +522,7 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
     lines.push(
       '',
       '<!-- ' + RESULT_MARKER,
-      inertJson({ queueCommentId, status: complete ? 'complete' : pending ? 'pending' : 'blocked', intake: complete ? receipt.intake?.receipt : null }),
+      inertJson({ queueCommentId, status: complete ? 'complete' : pending ? 'pending' : 'blocked', intake: complete ? (isPublic && isPublishable(receipt.intake?.receipt) ? receipt.intake?.receipt : admissionOf(receipt.intake?.receipt)) : null }),
       '-->',
     );
   }

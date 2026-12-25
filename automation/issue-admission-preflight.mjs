@@ -8,7 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { GitHubClient } from './github-metadata.mjs';
 import { parseAdmissionIssue, readAdmission, requiresExplicitOwner } from './issue-admission.mjs';
 import { GhReadClient, PreflightError, safeAdmissionDiagnostics, retryTransient, selectDirectTransport } from './issue-admission-transport.mjs';
-import { createAdmissionEnvelope } from './issue-admission-evidence.mjs';
+import { createAdmissionEnvelope, evidenceReceipt } from './issue-admission-evidence.mjs';
+import { mayPublish } from './public-output.mjs';
 
 export function parsePreflightArgs(argv) {
   const params = {};
@@ -88,7 +89,7 @@ export async function runPreflight(argv, env = process.env, overrides = {}) {
       capability: 'full native Issue/org schema/relationships/Project #5 canonical read',
       remedy: JSON.stringify(safeAdmissionDiagnostics(result.blockers, route.principal, route.transport)) });
   }
-  const receipt = result.receipt;
+  const receipt = mayPublish(o.repository, result.receipt, { env }) ? result.receipt : evidenceReceipt(result.receipt);
   const output = producer ? createAdmissionEnvelope({ receipt, requestId: o['request-id'], ...producer }) : receipt;
   if (o.output) await (overrides.saveOutput ?? writeFile)(resolve(o.output), JSON.stringify(output, null, 2) + '\n', { mode: 0o600 });
   else if (!producer) process.stdout.write(JSON.stringify(receipt, null, 2) + '\n');
