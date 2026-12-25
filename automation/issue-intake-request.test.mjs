@@ -699,6 +699,10 @@ test('result comment: a request that fails validation says what to fix', () => {
   assert.doesNotMatch(blocked(TARGET, { issueType: 'Bug' }), /Details:/);
   assert.match(blocked('ChipIn-one/chipin-knowledge-base#466'), /- `the target repository requires an explicitly selected --owner/);
   assert.match(blocked('ChipIn-one/unknown#466'), /outside canonical ChipIn intake scope: the target repository\./);
+  for (const [target, longer] of [[PUBLIC_TARGET, `${PUBLIC_TARGET.split('#')[0]}-sentinel`], [TARGET, `${TARGET.split('#')[0]}.sentinel`], [TARGET, `${TARGET}77`]]) {
+    const text = renderReceiptComment(resultOf(target, { status: 'blocked', intake: null, blockers: [`waits for ${longer} here`] }), 10);
+    assert.doesNotMatch(text, /waits for/, `${longer} is another name`);
+  }
   const failed = renderReceiptComment(resultOf(TARGET, { status: 'blocked', intake: null, blockers: ['Canonical intake execution failed: sentinel-answer'] }), 10);
   assert.doesNotMatch(failed, /sentinel/);
   assert.match(failed, /- `Canonical intake execution failed: details withheld \(public run\)`/);

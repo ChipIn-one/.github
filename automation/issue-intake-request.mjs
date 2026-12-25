@@ -446,6 +446,9 @@ const STABLE_BLOCKER = new RegExp('^(?:' + [
     + '|Issue metadata read-back|Project reconciliation|Final read-back) failed',
 ].join('|') + ')\\b');
 
+// The exact name inside a text, not the start of a longer one.
+const named = (name, more) => new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?!' + more + ')', 'g');
+
 /** Blocker lines for a result comment, which is public whatever run writes it; `cut` when a text was withheld or shortened. */
 function visibleBlockers(receipt, isPublic) {
   const target = /^[\w.-]+\/[\w.-]+(?=#\d+$)/.exec(receipt?.request?.target ?? '');
@@ -456,7 +459,7 @@ function visibleBlockers(receipt, isPublic) {
     const text = String(blocker);
     // The target is part of the request, which is public, so it may be left out of the rule. Without an intake result the
     // whole blocker is about the request.
-    const neutral = target ? text.replaceAll(target.input, 'the target').replaceAll(target[0], 'the target repository') : text;
+    const neutral = target ? text.replace(named(target.input, '\\d'), 'the target').replace(named(target[0], '[\\w.-]*[\\w-]'), 'the target repository') : text;
     const shown = isPublic || !receipt.intake ? [text, neutral].find((value) => isPublishable(value)) : undefined;
     const stable = STABLE_BLOCKER.exec(neutral)?.[0];
     if (shown !== undefined || neutral === stable + '.') { lines.push(shown ?? neutral); continue; }
