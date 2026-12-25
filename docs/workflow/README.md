@@ -80,9 +80,10 @@ The built-in workflows (Project #5 → Workflows) are owner configuration, not c
 | `Auto-add sub-issues to project` | on | a new sub-issue of a Project Issue becomes an item; it sets no Status itself; the new item is expected to get `Backlog` from `Item added to project` (not verifiable through the API) |
 | `Item added to project` | on | trigger type Issue only; sets `Status: Backlog` on a newly added Issue item. Intake also writes the initial Status, only while the item has none, so a requested `--status Todo` can be overtaken by this `Backlog` ([issue-intake.md](../../automation/issue-intake.md#initial-status---status-backlogtodo-218)) |
 | `Auto-add to project` | off | intake adds Issues with all fields; a repository-wide auto-add would also add PRs (not exposed by the API: checked by hand) |
+| `Auto-archive items` | on | filter `is:issue is:closed updated:<@today-1m`: a closed Issue without a change for a month leaves the board; the Issue itself does not change. An archived item counts as no item, and intake never adds a second one. An archived Issue that is **reopened** does not come back by itself: restore it by hand (Project #5 → menu → Archived items → Restore), then set its Status |
 | `Auto-close issue` | off | closing stays with the completion engine and humans; `Done` must never close an Issue |
 | `Pull request merged` | off | it would set Status from PR merge state and act on PR items |
-| all others (for example `Code changes requested`, `Code review approved`, `Auto-archive items`) | off | the three named here are not exposed by the API: checked by hand |
+| all others (for example `Code changes requested`, `Code review approved`) | off | the two named here are not exposed by the API: checked by hand |
 
 Interaction to know: `Pull request linked to issue` does not check the current Status. Unlike the custom #218 writer
 (`Backlog`/`Todo` only, never backwards), it also moves an Issue from `Awaiting release` back to `In Progress` when a follow-up
