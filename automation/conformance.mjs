@@ -8,7 +8,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitHubClient, LONG_SCAN_RETRY_BUDGET_MS, projectReadBudget, readProjectItemsPage, rereadGrownList } from './github-metadata.mjs';
-import { isKnownAccount } from './known-accounts.mjs';
+import { LINKED_PULL_REQUEST_FIELDS, countedLinkedPullRequests, isKnownAccount } from './known-accounts.mjs';
 import { WITHHELD, isPublicRepository, isPublicRun, isPublishable, visibleErrorText, withheldError } from './public-output.mjs';
 import { getRepositoryProfile, loadRegistry, parseYamlSubset } from './registry.mjs';
 import { ReleaseBlocked, githubStore, planRelease, sortedVersionTags } from './release.mjs';
@@ -1067,8 +1067,12 @@ export class GitHubConformanceSource {
   }
   async closedIssuesWithOpenPrs(repository) {
     const [owner, name] = repository.split('/');
-    const data = await this.client.graphql('query($o:String!,$r:String!){repository(owner:$o,name:$r){issues(states:CLOSED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number state}}}}}}', { o: owner, r: name });
-    return (data?.repository?.issues?.nodes ?? []).map(n => ({ number: n.number, prs: n.closedByPullRequestsReferences.nodes.filter(p => p.state === 'OPEN').map(p => p.number) })).filter(r => r.prs.length);
+    const data = await this.client.graphql(`query($o:String!,$r:String!){repository(owner:$o,name:$r){issues(states:CLOSED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number closedByPullRequestsReferences(first:100,includeClosedPrs:true){totalCount nodes{number state ${LINKED_PULL_REQUEST_FIELDS}}}}}}}`, { o: owner, r: name });
+    return (data?.repository?.issues?.nodes ?? []).map(n => {
+      const linked = countedLinkedPullRequests(n.closedByPullRequestsReferences, repository);
+      if (linked.totalCount !== linked.nodes.length) throw new Error(`Development-linked PRs of ${repository}#${n.number} are incomplete: read ${linked.nodes.length} of ${linked.totalCount}`);
+      return { number: n.number, prs: linked.nodes.filter(p => p.state === 'OPEN').map(p => p.number) };
+    }).filter(r => r.prs.length);
   }
   // Issues closed since `since` (CLOSED_BEFORE_PRODUCTION): the shared read of the completion engine
   // (readRecentlyClosedIssues), newest-updated first, at most CLOSED_SCAN_MAX_PAGES pages.

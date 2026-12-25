@@ -3789,3 +3789,74 @@ test("awaiting release: a Design-line rewrite keeps the candidate eligible, a co
   assert.equal((await evaluateAwaitingReleaseCandidate(candidate(OUTCOME_CHANGED), { repository: FE })).code,
     "scope-changed-after-implementation");
 });
+
+// --- which linked pull requests count (.github#457) ---------------------------------------------------
+const LINKED_RELEASE = {
+  number: 20, merged_at: "2026-10-02T10:00:00Z", base: { ref: "main" }, html_url: "https://github.com/ChipIn-one/chipin-frontend/pull/20",
+  head: { ref: "dev", sha: RECEIPT_SHA, repo: { full_name: FE } },
+};
+// one Issue per strategy that closes with its own merged PR
+const LINKED_STRATEGIES = {
+  "integration-merge": { repository: ORG, node: () => candidateNode(), client: (nodes) => fakeClient({ nodes }), registry: async () => loadRegistry() },
+  "deployment-receipt": { repository: FE, node: () => receiptNode(), client: (nodes) => receiptClient({ nodes }), registry: receiptRegistry },
+  "production-merge": {
+    repository: FE, node: () => feCandidateNode(), registry: async () => legacyFrontendRegistry(),
+    client: (nodes) => {
+      const client = projectClient({ nodes });
+      const { listAll } = client;
+      client.listAll = async (path) => (path.includes("/pulls?state=closed&base=main") ? [LINKED_RELEASE] : listAll(path));
+      return client;
+    },
+  },
+};
+
+for (const [strategy, setup] of Object.entries(LINKED_STRATEGIES)) {
+  test(strategy + ": only the linked pull requests that count decide", async () => {
+    const { repository } = setup;
+    const decide = async (extra, { hidden = 0, own = true } = {}) => {
+      const node = setup.node();
+      const connection = node.closedByPullRequestsReferences;
+      const nodes = [...(own ? connection.nodes : []), ...extra];
+      const client = setup.client([{ ...node, closedByPullRequestsReferences: { totalCount: nodes.length + hidden, nodes } }]);
+      const receipt = await runCompletion(client, { repository, registry: await setup.registry(), reconcileProjectStatus: false });
+      assert.equal(receipt.strategy, strategy);
+      const { decision } = receipt.results[0];
+      assert.equal(mutations(client).length, decision.action === "closed" ? 1 : 0);
+      return decision;
+    };
+    const other = (fields = {}) => ({
+      number: 77, url: "https://github.com/" + repository + "/pull/77", state: "OPEN", baseRefName: "master", headRefName: "topic",
+      headRefOid: "3".repeat(40), mergeCommit: null, mergedAt: null, author: { __typename: "User", login: "external-user" },
+      repository: { nameWithOwner: repository }, headRepository: { nameWithOwner: "external-user/copy" }, ...fields,
+    });
+    const elsewhere = { repository: { nameWithOwner: "external-user/copy" } };
+    const sameRepository = { headRepository: { nameWithOwner: repository } };
+
+    assert.equal((await decide([])).action, "closed", "the fixture closes");
+    for (const [label, extra] of Object.entries({
+      open: other(), closed: other({ state: "CLOSED" }), "deleted author and head": other({ author: null, headRepository: null }),
+      "another repository": other(elsewhere), "merged in another repository": other({ ...elsewhere, state: "MERGED", mergedAt: "2026-10-01T10:00:00Z" }),
+    })) assert.equal((await decide([extra])).action, "closed", label);
+
+    const { author, ...noAuthor } = other();
+    const { headRepository, ...noHead } = other();
+    for (const [label, extra] of Object.entries({
+      "merged here": other({ state: "MERGED", mergedAt: "2026-10-01T10:00:00Z", mergeCommit: { oid: MERGE } }),
+      "known author": other({ author: { __typename: "User", login: "syllik" } }),
+      Dependabot: other({ ...sameRepository, author: { __typename: "Bot", login: "dependabot" } }),
+      "same repository": other(sameRepository),
+      "no author field": noAuthor,
+      "no head repository field": noHead,
+    })) {
+      const decision = await decide([extra]);
+      assert.equal(decision.action, "leave-open", label);
+      assert.match(decision.detail, /#77/u, label);
+    }
+
+    const incomplete = await decide([other(), other({ number: 78 })], { hidden: 1 });
+    assert.equal(incomplete.code, "ambiguous-development");
+    assert.match(incomplete.detail, /read 1 of 2 linked PR/u);
+    assert.equal((await decide([null])).code, "ambiguous-development", "a row without data is not left out");
+    assert.equal((await decide([other()], { own: false })).code, "missing-development");
+  });
+}

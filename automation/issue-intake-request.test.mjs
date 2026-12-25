@@ -133,6 +133,12 @@ test('untrusted author fails closed', () => {
   assert.match(result.blockers.join('\n'), /not trusted/);
 });
 
+test('an unknown request author is refused when the trigger actor is trusted', () => {
+  const result = validateRequestEvent({ event: event({ actor: 'external-user', sender: 'syllik' }), config });
+  assert.equal(result.valid, false);
+  assert.deepEqual(result.blockers, ['Request author external-user is not trusted for canonical intake.']);
+});
+
 test('untrusted edit/reopen trigger actor fails closed even when original author is trusted', () => {
   const result = validateRequestEvent({
     event: event({ actor: 'syllik', sender: 'external-collaborator' }),
@@ -497,6 +503,15 @@ test('a queued request counts only on a control Issue of a trusted requester', (
   }
   for (const user of OTHER_AUTHORS) assert.deepEqual(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS), []);
   assert.deepEqual([...TRUSTED_ACTORS].sort(), ['github-actions[bot]', 'syllik']);
+});
+
+test('queue and result comments count only from the queue comment author', () => {
+  const issue = { number: 140, user: OWNER_USER };
+  const user = { login: 'external-user', type: 'User' };
+  assert.deepEqual(pendingQueueItems(issue, [{ ...QUEUE_COMMENTS[0], user }]), [], 'a queue comment');
+  const result = renderReceiptComment({ status: 'complete', blockers: [], request: QUEUED, intake: null }, 10);
+  assert.deepEqual(pendingQueueItems(issue, [...QUEUE_COMMENTS, { id: 11, user: BOT_USER, body: result }]), []);
+  assert.deepEqual(pendingQueueItems(issue, [...QUEUE_COMMENTS, { id: 11, user, body: result }]).map(entry => entry.id), [10], 'a result comment');
 });
 
 test('drain leaves a control Issue of any other author untouched', async () => {

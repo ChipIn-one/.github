@@ -1713,3 +1713,24 @@ test('public report: errors of private repositories and mixed findings of a publ
   assert.match(failed.repositories[1].error, /HTTP 502/);
   assert.match(renderSummary(shown), /chipin-frontend UNREADABLE\n- details withheld/);
 });
+
+test('GitHubConformanceSource: only linked pull requests that count are reported for closed Issues', async () => {
+  const own = { nameWithOwner: FE };
+  const row = (number, fields = {}) => ({ number, state: 'OPEN', mergedAt: null, author: { __typename: 'User', login: 'external-user' }, repository: own, headRepository: { nameWithOwner: 'external-user/copy' }, ...fields });
+  const many = Array.from({ length: 30 }, (_, index) => row(100 + index));
+  const { author, ...noAuthor } = row(6);
+  const issues = {
+    1: many,
+    2: [...many, row(5, { author: { __typename: 'User', login: 'syllik' }, headRepository: own })],
+    3: [row(7, { headRepository: own, author: { __typename: 'Bot', login: 'dependabot' } }), row(8, { author: null }), noAuthor],
+    4: [row(9, { state: 'MERGED', mergedAt: RECENT })],
+    5: [row(10, { author: { __typename: 'User', login: 'syllik' } }), row(11, { repository: { nameWithOwner: 'external-user/copy' } })],
+  };
+  const source = (hidden = 0) => new GitHubConformanceSource({ graphql: async query => {
+    const first = Number(/closedByPullRequestsReferences\(first:(\d+)/.exec(query)[1]);
+    for (const field of ['totalCount', 'mergedAt', 'author {', 'headRepository {', ' repository {']) assert.ok(query.includes(field), field);
+    return { repository: { issues: { nodes: Object.entries(issues).map(([number, nodes]) => ({ number: Number(number), closedByPullRequestsReferences: { totalCount: nodes.length + hidden, nodes: nodes.slice(0, first) } })) } } };
+  } });
+  assert.deepEqual(await source().closedIssuesWithOpenPrs(FE), [{ number: 2, prs: [5] }, { number: 3, prs: [7, 6] }, { number: 5, prs: [10] }]);
+  await assert.rejects(source(1).closedIssuesWithOpenPrs(FE), /#1 are incomplete: read 0 of 1/);
+});

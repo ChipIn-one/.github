@@ -331,6 +331,16 @@ test("a list Issue with a linked PR, an Issue Type or a Project item is not writ
   }
 });
 
+test("a linked PR that does not count does not stop the write of the list", async () => {
+  const other = { ...pr(102), state: "OPEN", mergedAt: null, author: { __typename: "User", login: "external-user" }, headRepository: { nameWithOwner: "external-user/copy" } };
+  const client = frontend({ 1: { status: "Awaiting release" }, [LIST]: oldList({ prs: [other] }) });
+  assert.equal((await run(client)).releasedOpenList.failed, null);
+  assert.deepEqual(client.writes(), [PATCH_LIST]);
+  const both = frontend({ 1: { status: "Awaiting release" }, [LIST]: oldList({ prs: [other, pr(101)] }) });
+  assert.match((await run(both)).releasedOpenList.failed, /linked pull request/u);
+  assert.deepEqual(both.writes(), []);
+});
+
 test("titles are inert and a long list fits an Issue body", () => {
   assert.equal(inertTitle("a `b` @user\n#12 <!-- release-qa -->"), "`a 'b' @user #12 <! -- release-qa -->`");
   assert.equal(inertTitle("\u202e "), "`(no title)`");
