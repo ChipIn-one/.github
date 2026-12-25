@@ -70,6 +70,9 @@ jobs:
     needs: wait
     if: ${{ !cancelled() && (github.event_name != 'workflow_run' || (needs.wait.result == 'success' && needs.wait.outputs.open == 'true')) }}
     runs-on: ubuntu-latest
+    environment:
+      name: ci-master
+      deployment: false
     timeout-minutes: 30   # several lagging requests x up to 4 minutes each
     concurrency:
       group: canonical-issue-intake-writes

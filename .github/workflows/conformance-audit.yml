@@ -33,6 +33,9 @@ concurrency:
 jobs:
   audit:
     runs-on: ubuntu-24.04
+    environment:
+      name: ci-master
+      deployment: false
     timeout-minutes: 20
     env:
       APPLY: ${{ (github.event_name == 'workflow_dispatch' && inputs.apply == true) || (github.event_name == 'schedule' && vars.CONFORMANCE_AUDIT_APPLY == 'true') }}

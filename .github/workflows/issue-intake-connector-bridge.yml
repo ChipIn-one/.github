@@ -88,6 +88,9 @@ jobs:
     needs: validate
     if: needs.validate.result == 'success'
     runs-on: ubuntu-latest
+    environment:
+      name: ci-master
+      deployment: false
     timeout-minutes: 30   # one lagging request can wait up to 4 minutes for the Project read-back (#182)
     concurrency:
       group: canonical-issue-intake-writes

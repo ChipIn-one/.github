@@ -27,6 +27,9 @@ jobs:
   close-completed-issues:
     name: Close Issues completed on the integration branch
     runs-on: ubuntu-latest
+    environment:
+      name: ci-master
+      deployment: false
     timeout-minutes: 10
     steps:
       - name: Checkout

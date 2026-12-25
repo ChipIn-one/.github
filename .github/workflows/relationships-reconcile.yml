@@ -61,6 +61,9 @@ jobs:
     needs: settle
     if: ${{ !cancelled() && (github.event_name != 'workflow_run' || needs.settle.result == 'success') }}
     runs-on: ubuntu-24.04
+    environment:
+      name: ci-master
+      deployment: false
     timeout-minutes: 18
     concurrency:
       group: chipin-relationships-reconcile
