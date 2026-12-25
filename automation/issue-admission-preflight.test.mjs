@@ -137,9 +137,9 @@ const extra = { issueUrl: 'sentinel-url', issueUpdatedAt: 'sentinel-updated', is
   assignees: ['sentinel-assignee'], requiredAssignee: 'sentinel-required', milestone: 'sentinel-milestone', other: 'sentinel-other' };
 const requestId = 'some-long-request-key';
 const producer = { producer: 'syllik', sourceSha: 'c'.repeat(40), readerBlobSha: 'd'.repeat(40), configSha256: 'e'.repeat(64), runId: 12, runAttempt: 1 };
-async function produce(target, env, { args = ['--producer', 'actions', '--request-id', requestId, '--output', 'e.json'] } = {}) {
+async function produce(target, env, { over = {}, args = ['--producer', 'actions', '--request-id', requestId, '--output', 'e.json'] } = {}) {
   let saved = null;
-  const full = { ...receipt, ...extra, issue: target, checkedAt: new Date().toISOString(), project: { ...receipt.project, other: 'sentinel-project' } };
+  const full = { ...receipt, ...extra, issue: target, checkedAt: new Date().toISOString(), project: { ...receipt.project, other: 'sentinel-project' }, ...over };
   await runPreflight(['--issue', target, ...args], { GITHUB_TOKEN: 'approved', ...env }, {
     loadConfig: async () => configBytes, makeTokenClient: () => ({}), producerContext: () => producer,
     reader: async () => ({ blockers: [], receipt: full }), saveOutput: async (path, text) => { saved = text; },
@@ -175,6 +175,12 @@ test('envelope of a public repository or of a private run stays whole; an unknow
     assert.equal((await verify(JSON.parse(text), target)).revision, revision);
   }
   await assert.rejects(produce('ChipIn-one/unknown#153', PUBLIC_RUN), { code: 'INVALID_REQUEST' });
+});
+test('envelope of a public repository whose receipt refers to a non-public one holds the verified fields only', async () => {
+  const own = 'ChipIn-one/.github#153';
+  const { text } = await produce(own, PUBLIC_RUN, { over: { milestone: 'after ChipIn-one/chipin-backend#77' } });
+  assert.doesNotMatch(text, /chipin-backend|sentinel/);
+  assert.equal((await verify(JSON.parse(text), own)).revision, revision);
 });
 test('stdout: nothing with a producer, else the receipt under the same rule', async t => {
   const printed = async (env, args) => {

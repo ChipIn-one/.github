@@ -1223,7 +1223,7 @@ test('drift Issue: the order of findings does not matter for a non-public reposi
   await upsertIssues({ report, store, apply: true });
   const reversed = { ...report, repositories: report.repositories.map(r => ({ ...r, findings: [...r.findings].reverse() })) };
   assert.ok((await upsertIssues({ report: reversed, store, apply: true })).actions.every(a => a.action === 'unchanged'));
-  const [, command] = /Full findings: run `GITHUB_TOKEN=\.\.\. node automation\/conformance\.mjs ([^`]+)` locally/.exec(store.issues[0].body);
+  const [, command] = /Full findings: run `GITHUB_TOKEN=\.\.\. node automation\/conformance\.mjs ([^`]+)` locally with read access to the repository, Project #5 and ChipIn-one\/\.github\./.exec(store.issues[0].body);
   const written = new Map();
   const saved = process.exitCode;
   try { await main(command.split(' '), {}, { source: fakeSource(), writeFile: async (path, text) => written.set(path, text) }); } finally { process.exitCode = saved; }

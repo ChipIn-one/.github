@@ -24,7 +24,7 @@ Native tags and GitHub Releases for ChipIn repositories. Owner decisions of 2026
 | `.github` | `semver-by-impact` | `integration-merge` | A merge to `master` that changes `automation/`, reusable workflows or the registry produces the tag and Release; documentation-only merges (`none`) create nothing. |
 | `chipin-android`, `chipin-ios` | `none` | — | No release yet; the record changes before the first one ([#428](https://github.com/ChipIn-one/.github/issues/428), [#433](https://github.com/ChipIn-one/.github/issues/433)). |
 | `chipin-knowledge-base` | `none` | — | Documents: no versions, no releases. |
-| `chipin-backend-python`, `slack-rofls` | — | — | Outside the standard (owner decision); reported as `UNREGISTERED`. |
+| Not in the registry | — | — | Outside the standard (owner decision); counted as `UNREGISTERED`. |
 
 Registry rules: `none` has no trigger; `semver-by-impact` uses `promotion-merge` (needs `branches.promotion`) or `integration-merge`; `deploy-tag` uses `production-deploy` (needs `deploymentProfile: production`); `tagPrefix` is 0-8 lowercase letters; `tagProtection` is optional, only `ruleset`, and not for `none`.
 

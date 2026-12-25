@@ -127,7 +127,7 @@ per-environment `productionEvidence` ([#337](https://github.com/ChipIn-one/.gith
 `capabilities.completion: automatic` with `completionRunner: org-sweep` since [#217](https://github.com/ChipIn-one/.github/issues/217): by owner decision the frontend has no completion caller of its own; the org sweep `.github/workflows/frontend-production-completion.yml` (on the frontend release dispatch within minutes, otherwise `.github` pushes and a throttled schedule, about three times a day in December 2026; [#228](https://github.com/ChipIn-one/.github/issues/228)) closes FE Issues on a valid `Workers Production – chipin-app` receipt (written by `release-after-promote.yml` after a release) and writes `Awaiting release`. FE PRs are routed `feature -> master` only; the dev/main record is kept in tests as the rollback target of the cutover window. Rollback is a `git revert` of the whole #216 commit, not an edit of the record alone (the tests assert the live record); revert #217 first (engine off, `completionRunner` dropped).
 
 Repositories outside the registry are not managed by the standard. The conformance audit counts organization repositories that are not registered
-(currently `slack-rofls` and `chipin-backend-python`, excluded by owner decision) as `UNREGISTERED` and takes no action.
+(excluded by owner decision) as `UNREGISTERED` and takes no action.
 
 Consumers that used to hardcode repository names read the registry: the Development-link allowlist, task-identity pattern and integration-branch check
 (`development-link.mjs`), the milestone allowlist (`create-milestone.mjs`), and the PR-metadata owner, branches (PR routes) and Project number (`pr-metadata.mjs`).

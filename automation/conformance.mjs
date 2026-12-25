@@ -806,7 +806,7 @@ export function renderIssue(result, owner, registry = loadRegistry()) {
 
 ${drift.join('\n')}
 
-Full findings: run \`GITHUB_TOKEN=... node automation/conformance.mjs audit --repository ${result.repository} --output report.json\` locally with read access to the repository.
+Full findings: run \`GITHUB_TOKEN=... node automation/conformance.mjs audit --repository ${result.repository} --output report.json\` locally with read access to the repository, Project #5 and ${SHARED}.
 
 ## References
 

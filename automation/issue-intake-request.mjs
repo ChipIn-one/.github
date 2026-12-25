@@ -436,29 +436,35 @@ const STABLE_BLOCKER = new RegExp('^(?:' + [
   'Native Issue (?:is not open or closed/completed|must be open for task admission|identity is missing, mismatched or PR-shaped)',
   'Required native assignee',
   'Project #5 has duplicate membership',
+  'Project #5 item of the target is archived',
+  '(?:Read-back )?Project Status Done is derived from Issue closed/completed',
+  'Canonical intake returned action (?:incomplete|write|noop|ready-to-create|pending-readback|complete|unreadable), expected complete',
   'Read-back (?:Issue Type|Priority|Severity|Project membership count|Project Status)',
   'Read-back still pending after \\d+ PENDING results over more than \\d+ hours',
   'STALE',
   '(?:Canonical intake execution|Bridge apply|Issue read|Global schema/project read|Issue metadata write|Native assignee write'
-    + '|Issue metadata read-back|Project reconciliation|Final read-back|Relationships) failed',
+    + '|Issue metadata read-back|Project reconciliation|Final read-back) failed',
 ].join('|') + ')\\b');
 
-/** Blocker lines for a result comment, which is public whatever run writes it. */
+/** Blocker lines for a result comment, which is public whatever run writes it; `cut` when a text was withheld or shortened. */
 function visibleBlockers(receipt, isPublic) {
   const target = /^[\w.-]+\/[\w.-]+(?=#\d+$)/.exec(receipt?.request?.target ?? '');
   const lines = [];
   const withheld = new Map();
+  let cut = false;
   for (const blocker of receipt?.blockers ?? []) {
     const text = String(blocker);
-    // Without an intake result a blocker is about the request itself, which is public, so its target may be left out of the rule.
-    const neutral = target && !receipt.intake ? text.replaceAll(target.input, 'the target').replaceAll(target[0], 'the target repository') : text;
+    // The target is part of the request, which is public, so it may be left out of the rule. Without an intake result the
+    // whole blocker is about the request.
+    const neutral = target ? text.replaceAll(target.input, 'the target').replaceAll(target[0], 'the target repository') : text;
     const shown = isPublic || !receipt.intake ? [text, neutral].find((value) => isPublishable(value)) : undefined;
-    const stable = STABLE_BLOCKER.exec(text)?.[0];
-    if (shown !== undefined) lines.push(shown);
-    else if (stable) lines.push(text === stable + '.' ? text : `${stable}: ${withheldError(text)}`);
+    const stable = STABLE_BLOCKER.exec(neutral)?.[0];
+    if (shown !== undefined || neutral === stable + '.') { lines.push(shown ?? neutral); continue; }
+    cut = true;
+    if (stable) lines.push(`${stable}: ${withheldError(text)}`);
     else withheld.set(withheldError(text), (withheld.get(withheldError(text)) ?? 0) + 1);
   }
-  return [...lines, ...[...withheld].map(([text, count]) => `${text}: ${count}`)];
+  return { lines: [...lines, ...[...withheld].map(([text, count]) => `${text}: ${count}`)], cut };
 }
 
 // What a connector reads from the result of a completed intake (issue-intake.md, "Connector bridge").
@@ -500,7 +506,9 @@ export function renderReceiptComment(receipt, queueCommentId = null) {
   if (pending && isPublic && receipt?.pending?.detail) lines.push(`- Pending: ${inertText(receipt.pending.code)} — ${inertText(receipt.pending.detail)}`);
   if (receipt?.blockers?.length) {
     lines.push('', 'Blockers:');
-    for (const blocker of visibleBlockers(receipt, isPublic)) lines.push(`- ${inertText(blocker)}`);
+    const visible = visibleBlockers(receipt, isPublic);
+    for (const blocker of visible.lines) lines.push(`- ${inertText(blocker)}`);
+    if (visible.cut && !isPublic) lines.push('', 'Details: run the `plan reconcile` command of `automation/issue-intake.md` locally with read access to the target.');
   }
   lines.push('', complete
     ? 'Raw connector issue creation has been completed through the canonical intake path.'
