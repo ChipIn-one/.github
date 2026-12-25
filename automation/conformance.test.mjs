@@ -1761,11 +1761,11 @@ test('GitHubConformanceSource: the closed-Issue scan keeps only linked pull requ
   const own = { nameWithOwner: FE };
   const row = (number, fields = {}) => ({ number, mergedAt: null, baseRefName: 'master', author: { __typename: 'User', login: 'external-user' }, repository: own, headRepository: { nameWithOwner: 'external-user/copy' }, mergeCommit: null, ...fields });
   const nodes = [row(1), row(2, { headRepository: own, mergedAt: RECENT, mergeCommit: { oid: M1 }, author: { __typename: 'Bot', login: 'github-actions' } }), row(3, { mergedAt: RECENT })];
-  const scan = async totalCount => {
+  const scan = async (totalCount, list = nodes) => {
     const { issues: [issue] } = await new GitHubConformanceSource({ graphql: async query => {
-      const list = query.slice(query.indexOf('closedByPullRequestsReferences'));
-      for (const field of ['author { __typename login }', 'mergedAt', ' repository { nameWithOwner }', 'headRepository { nameWithOwner }']) assert.ok(list.includes(field), field);
-      return { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [{ number: 9, closedAt: RECENT, stateReason: 'COMPLETED', closedByPullRequestsReferences: { totalCount, nodes } }] } } };
+      const fields = query.slice(query.indexOf('closedByPullRequestsReferences'));
+      for (const field of ['author { __typename login }', 'mergedAt', ' repository { nameWithOwner }', 'headRepository { nameWithOwner }']) assert.ok(fields.includes(field), field);
+      return { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [{ number: 9, closedAt: RECENT, stateReason: 'COMPLETED', closedByPullRequestsReferences: { totalCount, nodes: list } }] } } };
     } }).recentlyClosedIssues(FE, SINCE);
     return issue;
   };
@@ -1774,4 +1774,8 @@ test('GitHubConformanceSource: the closed-Issue scan keeps only linked pull requ
   assert.equal(complete.linkageIncomplete, false);
   assert.deepEqual(closedBeforeProductionCandidates(profile(FE), [complete], SINCE)[0].prs.map(pr => pr.number), [2]);
   assert.equal((await scan(4)).linkageIncomplete, true, 'an incomplete list stays incomplete');
+  const withNull = await scan(4, [...nodes, null]);
+  assert.equal(withNull.linkageIncomplete, true, 'a null node makes the list incomplete');
+  assert.deepEqual(withNull.linkedPullRequests.map(pr => pr.number), [2, 3]);
+  assert.throws(() => closedBeforeProductionCandidates(profile(FE), [withNull], SINCE), 'a candidate with an incomplete list fails closed');
 });

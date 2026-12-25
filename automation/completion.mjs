@@ -1840,6 +1840,7 @@ export async function readRecentlyClosedIssues(client, repository, since, {
         throw new Error("Development-linked PRs of " + repository + "#" + node.number + " are unreadable");
       }
       const linked = countedLinkedPullRequests(node.closedByPullRequestsReferences, repository);
+      const read = linked.nodes.filter(Boolean);
       const closed = node.timelineItems?.nodes?.at(-1);
       const closer = closed?.closer;
       issues.push({
@@ -1848,8 +1849,8 @@ export async function readRecentlyClosedIssues(client, repository, since, {
         stateReason: node.stateReason,
         closedBy: closed?.actor?.login ?? null,
         closedViaPullRequest: closer?.__typename === "PullRequest" ? closer.number : null,
-        linkageIncomplete: linked.totalCount !== linked.nodes.length,
-        linkedPullRequests: linked.nodes.map((pr) => ({
+        linkageIncomplete: linked.totalCount !== read.length,
+        linkedPullRequests: read.map((pr) => ({
           number: pr.number,
           repository: pr.repository?.nameWithOwner ?? null,
           headRepository: pr.headRepository?.nameWithOwner ?? null,
