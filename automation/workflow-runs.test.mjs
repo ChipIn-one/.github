@@ -166,10 +166,15 @@ test('the write token is read only by jobs of the environment ci-master, which a
     const reads = (part) => part.split('secrets.CHIPIN_ISSUE_WRITE_TOKEN').length - 1;
     // none outside a job: a value at the top of the workflow would not come from the environment
     assert.equal(reads(text), all.reduce((sum, [, body]) => sum + reads(body), 0), file);
+    // no other spelling: brackets, lower case, all secrets at once
+    const code = text.replace(/^\s*#.*$/gm, '');
+    assert.equal(code.match(/chipin_issue_write_token/gi)?.length ?? 0, reads(code), file);
+    assert.doesNotMatch(code, /secrets\s*\[|\(\s*secrets\s*[,)]|secrets:\s*inherit/i, file);
     for (const [id, body] of all) {
       // no deployment record for each run
       const expected = reads(body) > 0 ? ['name: ci-master', 'deployment: false'] : [];
       assert.deepEqual(under(body, /^ {4}environment:/), expected, `${file} ${id}`);
+      assert.equal(/^ {4}environment:/m.test(body), expected.length > 0, `${file} ${id}`);
     }
   }
 });

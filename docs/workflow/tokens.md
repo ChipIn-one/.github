@@ -20,7 +20,7 @@ The full list of organization secrets could not be read, only those that each re
 
 The two `CHIPIN_ISSUE_WRITE_TOKEN` rows may hold the same token or two tokens; the owner records which in the Token column. One token with the union of both rows is acceptable; then every copy is updated together on renewal.
 
-The environment `ci-master` accepts only the branch `master`, and a job gets its secrets only when it names the environment. So a workflow that writes is dispatched on `master` only; on another branch the job fails at once.
+The environment `ci-master` accepts only the branch `master`, and a job gets its secrets only when it names the environment. So a workflow with such a job is dispatched on `master` only, also with `apply=false`; on another branch the job fails at once.
 
 `GITHUB_TOKEN` (release workflows) and the `token` input of the reusable `release.yml` are the built-in job token and are not inventoried.
 
