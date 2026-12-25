@@ -6,7 +6,7 @@ import { completionFailures, completionOptionsFromEnv, formatCompletionSummary, 
 import { loadRegistry } from "./registry.mjs";
 import {
   RELEASED_OPEN_LIST_LABEL, RELEASED_OPEN_LIST_MARKER, RELEASED_OPEN_LIST_TITLE, TEMPORARY_REFUSALS, inertTitle, publicErrorText,
-  renderReleasedOpenList, selectReleasedOpenIssues,
+  renderReleasedOpenList, selectReleasedOpenIssues, writeReleasedOpenList,
 } from "./released-open-list.mjs";
 
 const FE = "ChipIn-one/chipin-frontend";
@@ -359,4 +359,18 @@ test("only the frontend org sweep switches the list on", async () => {
   assert.match(await read("../.github/workflows/frontend-production-completion.yml"), /^ {4}timeout-minutes: 20$/mu);
   assert.doesNotMatch(await read("../.github/workflows/integration-completion.yml"), /RELEASED_OPEN_LIST/u);
   assert.doesNotMatch(await read("./completion-action/action.yml"), /RELEASED_OPEN_LIST/u);
+});
+
+test("the list identity query reads every field the linked pull request rule needs", async () => {
+  let query;
+  const client = { graphql: async (text) => {
+    query = text;
+    return {};
+  } };
+  await assert.rejects(writeReleasedOpenList(client, { repository: FE, rows: [], openLists: [{ number: LIST, titled: true, body: "", labels: [] }] }), /unreadable/u);
+  assert.match(query, /query CompletionReleasedOpenListIdentity/u);
+  const list = query.slice(query.indexOf("closedByPullRequestsReferences"));
+  for (const field of ["author { __typename login }", "mergedAt", " repository { nameWithOwner }", "headRepository { nameWithOwner }"]) {
+    assert.ok(list.includes(field), field);
+  }
 });

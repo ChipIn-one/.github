@@ -28,10 +28,10 @@ export const LINKED_PULL_REQUEST_FIELDS = 'author { __typename login } mergedAt 
 
 /**
  * Whether a linked pull request (a GraphQL node with LINKED_PULL_REQUEST_FIELDS) counts for an Issue of `issueRepository`.
- * Our repositories are those of the owner of `issueRepository`. A pull request counts when its author is a known account,
+ * Our repositories are those of the owner of `issueRepository`. A pull request counts when its author is a registry `owner`,
  * when its branch is in the same repository of ours that it belongs to, or when it is merged into a repository of ours.
  * A node with a missing or malformed field counts too, so the caller judges it. Null is a value: a deleted author is not
- * a known account and a deleted head repository is another repository.
+ * a registry `owner` and a deleted head repository is another repository.
  */
 export function linkedPullRequestCounts(node, issueRepository, registry) {
   const name = repository => (typeof repository?.nameWithOwner === 'string' ? repository.nameWithOwner : null);
@@ -40,7 +40,7 @@ export function linkedPullRequestCounts(node, issueRepository, registry) {
   if (!repository || mergedAt === undefined) return true;
   if (headRepository !== null && !name(headRepository)) return true;
   if (author !== null && (typeof author?.login !== 'string' || typeof author.__typename !== 'string')) return true;
-  if (isKnownAccount(author, registry)) return true;
+  if (author?.__typename !== 'Bot' && isKnownAccount(author, registry)) return true;
   if (!repository.startsWith(`${issueRepository.split('/')[0]}/`)) return false;
   return name(headRepository) === repository || mergedAt !== null;
 }

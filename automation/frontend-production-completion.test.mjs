@@ -14,6 +14,7 @@ import {
   compareContainsCommit,
   normalizeTimeline,
   readIssueBodyRevisions,
+  readOpenFrontendIssues,
   readProductionReleases,
   readRequiredRelationships,
   readScopeHistory,
@@ -1339,4 +1340,16 @@ test("production-merge: a Design-line rewrite after the merge does not block, an
   const item = await evaluateIssueForCompletion(edited(DESIGN_REWRITTEN.replace("1280.\r\n", "1280.\r\n- [ ] More.\r\n")), options);
   assert.equal(item.code, "scope-changed-after-implementation");
   assert.match(item.detail, /text edited at 2026-10-03T10:00:00Z/u);
+});
+
+test("the open-Issue query reads every field the linked pull request rule needs", async () => {
+  let query;
+  await readOpenFrontendIssues({ graphql: async (text) => {
+    query = text;
+    return { repository: { issues: { totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } };
+  } }, repository);
+  const list = query.slice(query.indexOf("closedByPullRequestsReferences"));
+  for (const field of ["author { __typename login }", "mergedAt", " repository { nameWithOwner }", "headRepository { nameWithOwner }"]) {
+    assert.ok(list.includes(field), field);
+  }
 });

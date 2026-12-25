@@ -61,6 +61,7 @@ import {
   resolveScopeFreshnessFloor,
   unreconciledDeclaredBlockers,
 } from "./frontend-production-completion-policy.mjs";
+import { LINKED_PULL_REQUEST_FIELDS, countedLinkedPullRequests } from "./known-accounts.mjs";
 import { publicErrorText, readListRows, selectReleasedOpenIssues, writeReleasedOpenList } from "./released-open-list.mjs";
 
 export const COMPLETION_CONTRACT = "chipin-completion/v1";
@@ -1815,8 +1816,8 @@ const RECENTLY_CLOSED_QUERY = "query($o:String!,$r:String!,$s:DateTime!,$n:Int!,
   + "issues(states:CLOSED,first:$n,after:$a,orderBy:{field:UPDATED_AT,direction:DESC},filterBy:{since:$s}){"
   + "pageInfo{hasNextPage endCursor} nodes{number closedAt stateReason "
   + "timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{actor{login} closer{__typename ... on PullRequest{number}}}}} "
-  + "closedByPullRequestsReferences(first:50,includeClosedPrs:true){totalCount nodes{number mergedAt baseRefName "
-  + "repository{nameWithOwner} headRepository{nameWithOwner} mergeCommit{oid}}}}}}}";
+  + "closedByPullRequestsReferences(first:50,includeClosedPrs:true){totalCount nodes{number baseRefName mergeCommit{oid} "
+  + LINKED_PULL_REQUEST_FIELDS + "}}}}}}";
 
 /**
  * Issues of `repository` closed since `since`: filterBy.since keeps Issues updated since then, which includes every
@@ -1835,10 +1836,10 @@ export async function readRecentlyClosedIssues(client, repository, since, {
     const connection = data?.repository?.issues;
     if (!connection?.pageInfo || !Array.isArray(connection.nodes)) throw new Error("closed Issues of " + repository + " unreadable");
     for (const node of connection.nodes) {
-      const linked = node.closedByPullRequestsReferences;
-      if (!linked || !Array.isArray(linked.nodes)) {
+      if (!Array.isArray(node.closedByPullRequestsReferences?.nodes)) {
         throw new Error("Development-linked PRs of " + repository + "#" + node.number + " are unreadable");
       }
+      const linked = countedLinkedPullRequests(node.closedByPullRequestsReferences, repository);
       const closed = node.timelineItems?.nodes?.at(-1);
       const closer = closed?.closer;
       issues.push({
