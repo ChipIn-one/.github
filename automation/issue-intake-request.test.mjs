@@ -21,6 +21,7 @@ import {
   validateQueuedRequest,
   validateRequestEvent,
 } from './issue-intake-request.mjs';
+import { assertFreshReceipt } from './issue-admission.mjs';
 import { knownAccounts } from './known-accounts.mjs';
 
 const OWNER_USER = { login: 'syllik', type: 'User' };
@@ -280,7 +281,7 @@ test('rendered success comment contains canonical read-back', () => {
     status: 'complete',
     blockers: [],
     request: {
-      target: 'ChipIn-one/chipin-frontend#308',
+      target: 'ChipIn-one/.github#308',
       issueType: 'Feature',
       priority: 'P2',
       severity: 'none',
@@ -488,6 +489,7 @@ test('a request still pending after MAX_PENDING_MS is reported BLOCKED and its c
 
 // --- control Issue author and quoted text -------------------------------------------------------------
 const TARGET = 'ChipIn-one/chipin-frontend#466';
+const PUBLIC_TARGET = 'ChipIn-one/.github#466';
 const QUEUED = { schemaVersion: 1, requestIssue: 140, actor: 'syllik', triggerActor: 'syllik', target: TARGET, issueType: 'Task', priority: 'P2', severity: 'none' };
 const QUEUE_COMMENTS = [{ id: 10, user: BOT_USER, body: renderQueueComment(QUEUED) }];
 // other people, another app, an account without a kind, a deleted account
@@ -545,7 +547,7 @@ test('bridge job runs only for a request title, a known author and a known sende
 
 test('applied items and the pending detail are quoted on one line', () => {
   const text = '-->\n## Heading\n@olegbal `c`';
-  const receipt = { status: 'pending', request: QUEUED, blockers: [], pending: { code: text, detail: text }, intake: { applied: [text] } };
+  const receipt = { status: 'pending', request: { ...QUEUED, target: PUBLIC_TARGET }, blockers: [], pending: { code: text, detail: text }, intake: { applied: [text] } };
   const comment = renderReceiptComment(receipt);
   assert.match(comment, /^- Applied: `[^`\n]+`$/m);
   assert.match(comment, /^- Pending: `[^`\n]+` — `[^`\n]+`$/m);
@@ -586,7 +588,7 @@ test('queue and result markers carry any value and parse back unchanged', () => 
   const text = '--> <!-- chipin-issue-intake-queued:v1 {} -->';
   const queued = { ...QUEUED, requestIssueUrl: null, target: text };
   assert.deepEqual(parseQueueComment(renderQueueComment(queued)), queued);
-  const comment = renderReceiptComment({ status: 'complete', blockers: [], request: QUEUED,
+  const comment = renderReceiptComment({ status: 'complete', blockers: [], request: { ...QUEUED, target: PUBLIC_TARGET },
     intake: { applied: [text], receipt: { milestone: text, assignees: [text] } } }, 10);
   assert.deepEqual(parseResultComment(comment).intake, { milestone: text, assignees: [text] });
   assert.equal(parseQueueComment(comment), null);
@@ -620,4 +622,97 @@ test('CLI drain: the summary file of a public run is filtered', async () => {
     assert.doesNotMatch(text, /quoted answer/);
     assert.deepEqual(JSON.parse(text).entries.map(e => [e.target, e.status, e.blockerCount]), [[target, 'blocked', 1]]);
   } finally { process.exitCode = saved; await rm(directory, { recursive: true, force: true }); }
+});
+
+// --- output rule of the result comment ----------------------------------------------------------------
+const PRIVATE_TARGETS = [TARGET, 'ChipIn-one/unknown#466'];
+const ADMISSION = { contractVersion: 'chipin-issue-admission/v1', status: 'INTAKE_COMPLETE', revision: 'a'.repeat(64), checkedAt: '2026-01-02T03:04:05.000Z' };
+const fullReceipt = (target) => ({
+  ...ADMISSION, issue: target, issueUrl: 'sentinel-url', issueUpdatedAt: 'sentinel-updated', issueType: 'sentinel-type',
+  fields: { Priority: 'sentinel-priority', Severity: 'sentinel-severity' }, assignees: ['sentinel-assignee'], requiredAssignee: 'sentinel-required',
+  project: { number: 5, itemId: 'sentinel-item', membershipCount: 'sentinel-count', status: 'sentinel-status' }, milestone: 'sentinel-milestone',
+  relationships: { blockedBy: ['sentinel-blocked-by'], blocking: ['sentinel-blocking'], parent: 'sentinel-parent', subIssues: ['sentinel-child'] }, blockers: [],
+});
+const resultOf = (target, over = {}) => ({ status: 'complete', request: { ...QUEUED, target }, blockers: [],
+  intake: { applied: ['sentinel-applied'], initialStatusNote: 'sentinel-note', receipt: fullReceipt(target) }, ...over });
+
+test('result comment: a completed intake of a non-public target holds the request and the admission payload only', () => {
+  for (const target of PRIVATE_TARGETS) {
+    const comment = renderReceiptComment(resultOf(target), 10);
+    assert.doesNotMatch(comment, /sentinel/);
+    for (const kept of ['**COMPLETE**', `Target: \`${target}\``, 'Requested: `Task` / `P2` / severity `none`',
+      `Admission: \`INTAKE_COMPLETE\`, revision \`${ADMISSION.revision}\`, read-back \`${ADMISSION.checkedAt}\``]) assert.ok(comment.includes(kept), kept);
+    const { intake, ...rest } = parseResultComment(comment);
+    assert.deepEqual(rest, { queueCommentId: 10, status: 'complete' });
+    assert.deepEqual(intake, { ...ADMISSION, issue: target });
+    assert.equal(assertFreshReceipt(intake, { issue: target, revision: ADMISSION.revision, now: Date.parse(ADMISSION.checkedAt) }), true);
+  }
+});
+
+test('result comment: a public target keeps the full read-back, and its marker follows the rule', () => {
+  const comment = renderReceiptComment(resultOf(PUBLIC_TARGET), 10);
+  for (const value of ['type', 'priority', 'severity', 'milestone', 'count', 'status', 'assignee', 'required', 'applied']) assert.ok(comment.includes('`sentinel-' + value), value);
+  assert.deepEqual(parseResultComment(comment).intake, fullReceipt(PUBLIC_TARGET));
+  const linked = resultOf(PUBLIC_TARGET);
+  linked.intake.receipt.relationships.blockedBy = [{ repository: 'ChipIn-one/chipin-backend', number: 77 }];
+  const filtered = renderReceiptComment(linked, 10);
+  assert.doesNotMatch(filtered, /chipin-backend/);
+  assert.deepEqual(parseResultComment(filtered).intake, { ...ADMISSION, issue: PUBLIC_TARGET });
+});
+
+test('result comment: a pending intake of a non-public target names only the known code', () => {
+  const pending = { code: 'PROJECT_STATUS_READBACK_PENDING', detail: 'sentinel-detail' };
+  for (const target of PRIVATE_TARGETS) {
+    const comment = renderReceiptComment(resultOf(target, { status: 'pending', pending }), 10);
+    assert.doesNotMatch(comment, /sentinel/);
+    assert.match(comment, /^- Pending: `PROJECT_STATUS_READBACK_PENDING`$/m);
+    assert.doesNotMatch(renderReceiptComment(resultOf(target, { status: 'pending', pending: { ...pending, code: 'sentinel-code' } })), /sentinel/);
+  }
+  assert.match(renderReceiptComment(resultOf(PUBLIC_TARGET, { status: 'pending', pending })), /Pending: `PROJECT_STATUS_READBACK_PENDING` — `sentinel-detail`/);
+});
+
+test('result comment: blockers of a non-public target keep the stable part, the rest is counted', () => {
+  const blockers = ['Issue body needs substantive ## outcome.', 'Priority already has human value sentinel-a; refusing to overwrite it with P2.',
+    'Issue read failed: GET /x -> 403: sentinel-b', 'sentinel-c', 'sentinel-d', 'sentinel-e -> 404: x'];
+  for (const target of PRIVATE_TARGETS) {
+    const comment = renderReceiptComment(resultOf(target, { status: 'blocked', blockers }), 10);
+    assert.doesNotMatch(comment, /sentinel/);
+    assert.deepEqual(comment.split('Blockers:\n')[1].split('\n\n')[0].split('\n'), [
+      '- `Issue body needs substantive ## outcome.`', '- `Priority already has human value: details withheld (public run)`',
+      '- `Issue read failed: details withheld (public run), HTTP 403`', '- `details withheld (public run): 2`', '- `details withheld (public run), HTTP 404: 1`']);
+    assert.equal(parseResultComment(comment).intake, null);
+  }
+  const shown = renderReceiptComment(resultOf(PUBLIC_TARGET, { status: 'blocked', blockers: ['sentinel-c', 'waits for ChipIn-one/chipin-backend#77', 'sentinel-e -> 404: x'] }));
+  assert.match(shown, /- `sentinel-c`/);
+  assert.doesNotMatch(shown, /#77|sentinel-e/);
+});
+
+test('result comment: a request that fails validation says what to fix', () => {
+  const blocked = (target, over = {}) => {
+    const { blockers, request } = validateQueuedRequest(config, { ...QUEUED, target, ...over });
+    return renderReceiptComment({ status: 'blocked', blockers, request, intake: null }, 10);
+  };
+  assert.match(blocked(TARGET, { issueType: 'Bug' }), /- `Severity is required for Bug issues\.`/);
+  assert.match(blocked('ChipIn-one/chipin-knowledge-base#466'), /- `the target repository requires an explicitly selected --owner/);
+  assert.match(blocked('ChipIn-one/unknown#466'), /outside canonical ChipIn intake scope: the target repository\./);
+  const failed = renderReceiptComment(resultOf(TARGET, { status: 'blocked', intake: null, blockers: ['Canonical intake execution failed: sentinel-answer'] }), 10);
+  assert.doesNotMatch(failed, /sentinel/);
+  assert.match(failed, /- `Canonical intake execution failed: details withheld \(public run\)`/);
+});
+
+test('result comment: drain posts the filtered comment, also in a local run', async () => {
+  const bodies = [];
+  const queueClient = {
+    listAll: async path => (path.endsWith('/comments') ? QUEUE_COMMENTS : [{ number: 140, title: '[issue-intake] ' + TARGET, html_url: 'u', user: OWNER_USER }]),
+    request: async (path, { method, body }) => { if (method === 'POST') bodies.push(body.body); return {}; },
+  };
+  const result = resultOf(TARGET).intake;
+  const summary = await drainQueue({ config, queueClient, writeToken: 'w', intakeRunner: async () => ({ ...result, issue: TARGET, action: 'complete', blockers: [] }) });
+  assert.equal(summary.outcome, 'complete');
+  assert.equal(bodies.length, 1);
+  assert.doesNotMatch(bodies[0], /sentinel/);
+  // a comment written with the full receipt still parses and still ends its request
+  const full = '<!-- chipin-issue-intake-result:v1\n' + JSON.stringify({ queueCommentId: 10, status: 'complete', intake: fullReceipt(TARGET) }) + '\n-->';
+  assert.deepEqual(parseResultComment(full).intake, fullReceipt(TARGET));
+  for (const body of [full, bodies[0]]) assert.deepEqual(pendingQueueItems({ number: 140, user: OWNER_USER }, [...QUEUE_COMMENTS, { id: 11, user: BOT_USER, body }]), []);
 });

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runPreflight, parsePreflightArgs } from './issue-admission-preflight.mjs';
+import { verifyAdmissionEvidence } from './issue-admission-evidence.mjs';
 import { GitHubClient } from './github-metadata.mjs';
 const issue = 'ChipIn-one/chipin-frontend#153';
 const revision = 'b'.repeat(64);
@@ -129,4 +130,62 @@ test('genuine invalid metadata is blocked without mutation or retry', async () =
       receipt: { ...receipt, status: 'BLOCKED' } }; },
   }), { code: 'ADMISSION_BLOCKED' });
   assert.equal(count, 1);
+});
+
+// --- output rule of the envelope and of stdout -------------------------------------------------------------
+const extra = { issueUrl: 'sentinel-url', issueUpdatedAt: 'sentinel-updated', issueType: 'sentinel-type', fields: { Priority: 'sentinel-priority', Severity: 'sentinel-severity' },
+  assignees: ['sentinel-assignee'], requiredAssignee: 'sentinel-required', milestone: 'sentinel-milestone', other: 'sentinel-other' };
+const requestId = 'some-long-request-key';
+const producer = { producer: 'syllik', sourceSha: 'c'.repeat(40), readerBlobSha: 'd'.repeat(40), configSha256: 'e'.repeat(64), runId: 12, runAttempt: 1 };
+async function produce(target, env, { args = ['--producer', 'actions', '--request-id', requestId, '--output', 'e.json'] } = {}) {
+  let saved = null;
+  const full = { ...receipt, ...extra, issue: target, checkedAt: new Date().toISOString(), project: { ...receipt.project, other: 'sentinel-project' } };
+  await runPreflight(['--issue', target, ...args], { GITHUB_TOKEN: 'approved', ...env }, {
+    loadConfig: async () => configBytes, makeTokenClient: () => ({}), producerContext: () => producer,
+    reader: async () => ({ blockers: [], receipt: full }), saveOutput: async (path, text) => { saved = text; },
+  });
+  return { text: saved, full };
+}
+const verify = (envelope, expectedIssue, expectedRevision = revision) => verifyAdmissionEvidence({
+  envelope, expectedIssue, expectedRevision, expectedRequestId: requestId, expectedProducer: 'syllik',
+  expectedSourceSha: producer.sourceSha, expectedReaderBlobSha: producer.readerBlobSha, expectedConfigSha256: producer.configSha256,
+  run: { id: 12, run_attempt: 1, repository: { full_name: 'ChipIn-one/.github' }, path: '.github/workflows/issue-admission-preflight.yml', event: 'repository_dispatch',
+    head_branch: 'master', head_sha: producer.sourceSha, status: 'completed', conclusion: 'success', actor: { login: 'syllik' }, triggering_actor: { login: 'syllik' } },
+  artifact: { id: 7, workflow_run: { id: 12 }, name: `chipin-admission-12-1-${requestId}`, expired: false, digest: `sha256:${'f'.repeat(64)}` },
+  archiveSha256: 'f'.repeat(64), recordConsumed: async () => true });
+const PUBLIC_RUN = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'ChipIn-one/.github' };
+
+test('envelope of a public run about a non-public repository holds the verified fields only, and the consumer verifies it', async () => {
+  for (const GITHUB_REPOSITORY of ['ChipIn-one/.github', 'ChipIn-one/unknown']) {
+    const { text, full } = await produce(issue, { ...PUBLIC_RUN, GITHUB_REPOSITORY });
+    assert.doesNotMatch(text, /sentinel/);
+    const envelope = JSON.parse(text);
+    assert.deepEqual(envelope.receipt, { contractVersion: full.contractVersion, status: 'INTAKE_COMPLETE', issue, revision, checkedAt: full.checkedAt, blockers: [], project: receipt.project });
+    assert.equal((await verify(envelope, issue)).revision, revision);
+    await assert.rejects(verify(envelope, issue, '0'.repeat(64)), { code: 'UNTRUSTED_EVIDENCE' });
+    envelope.receipt.project.status = 'Backlog';
+    await assert.rejects(verify(envelope, issue), { code: 'UNTRUSTED_EVIDENCE' }, 'the digest covers what is left');
+  }
+});
+test('envelope of a public repository or of a private run stays whole; an unknown repository gives none', async () => {
+  const own = 'ChipIn-one/.github#153';
+  for (const [target, env] of [[own, PUBLIC_RUN], [issue, { ...PUBLIC_RUN, GITHUB_REPOSITORY: 'ChipIn-one/chipin-frontend' }]]) {
+    const { text, full } = await produce(target, env);
+    assert.deepEqual(JSON.parse(text).receipt, full);
+    assert.equal((await verify(JSON.parse(text), target)).revision, revision);
+  }
+  await assert.rejects(produce('ChipIn-one/unknown#153', PUBLIC_RUN), { code: 'INVALID_REQUEST' });
+});
+test('stdout: nothing with a producer, else the receipt under the same rule', async t => {
+  const printed = async (env, args) => {
+    let out = '';
+    const write = t.mock.method(process.stdout, 'write', text => { out += text; return true; });
+    try { await produce(issue, env, { args }); } finally { write.mock.restore(); }
+    return out;
+  };
+  assert.equal(await printed(PUBLIC_RUN), '');
+  const shown = await printed(PUBLIC_RUN, []);
+  assert.doesNotMatch(shown, /sentinel/);
+  assert.match(shown, /INTAKE_COMPLETE/);
+  assert.match(await printed({}, []), /sentinel-milestone/);
 });

@@ -31,6 +31,12 @@ export function assertCanonicalReceipt(receipt, { issue, revision, now = Date.no
   return true;
 }
 
+/** The part of a receipt that `assertCanonicalReceipt` verifies: all that public evidence about a non-public repository holds. */
+export function evidenceReceipt({ contractVersion, status, issue, revision, checkedAt, blockers, project }) {
+  return { contractVersion, status, issue, revision, checkedAt, blockers,
+    project: { number: project?.number, itemId: project?.itemId, membershipCount: project?.membershipCount, status: project?.status } };
+}
+
 export function createAdmissionEnvelope({ receipt, requestId, producer, sourceSha, readerBlobSha, configSha256,
   runId, runAttempt, checkedAt = receipt?.checkedAt }) {
   if (!REQUEST.test(requestId) || !SHA40.test(sourceSha) || !SHA40.test(readerBlobSha) ||

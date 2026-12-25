@@ -734,7 +734,12 @@ test('audit: .github and FE conform; BE, KB, Android and iOS (both without workf
   assert.ok(checks(by(KB).findings).includes('DEPENDABOT_MISSING'));
   assert.deepEqual(report.unregistered, ['ChipIn-one/chipin-backend-python'], 'an archived repository is not listed (.github#442)');
   assert.deepEqual(report.summary, { repositories: 6, conformant: 2, drift: 4, unreadable: 0, unregistered: 1 });
-  assert.match(renderSummary(report), /UNREGISTERED \(no action\)\n- ChipIn-one\/chipin-backend-python/);
+  for (const shown of [report, publicReport(report)]) {
+    assert.match(renderSummary(shown), /\nUNREGISTERED \(no action\): 1\n/);
+    assert.doesNotMatch(renderSummary(shown), /chipin-backend-python/);
+  }
+  assert.equal(publicReport(report).unregistered, 1);
+  assert.doesNotMatch(JSON.stringify(publicReport(report)), /chipin-backend-python/, 'the public report holds the number');
 });
 
 test('audit: a record with every capability off conforms, with notes only', async () => {
@@ -1194,6 +1199,38 @@ test('drift Issue: changed findings update the body; unreadable never touches an
   const dup = await upsertIssues({ report, store, apply: false });
   assert.deepEqual(dup.duplicates, [{ repository: BE, number: 999 }]);
   assert.equal(renderIssue(report.repositories.find(r => r.repository === BE), 'olegbal').includes('owner: olegbal'), true);
+});
+
+test('drift Issue: findings of a public repository, check names with counts for any other', async () => {
+  const f = (check, message, remediation = 'sentinel-remedy') => ({ check, severity: 'drift', message, remediation });
+  const findings = [f('Z_CHECK', 'sentinel-one'), f('A_CHECK', 'sentinel-two'), f('Z_CHECK', 'sentinel-three')];
+  for (const repository of [BE, 'ChipIn-one/unknown']) {
+    const body = renderIssue({ repository, findings, notes: [f('NOTE', 'sentinel-note')], checkedAt: 'now' }, 'owner-login');
+    assert.doesNotMatch(body, /sentinel|NOTE/);
+    assert.match(body, /## Acceptance\n\n- \[ \] A_CHECK: 1\n- \[ \] Z_CHECK: 2\n\nFull findings: /);
+    assert.match(body, /owner: owner-login/);
+  }
+  const body = renderIssue({ repository: META, findings: [...findings, f('Q_CHECK', `waits for ${FE}#7 sentinel-link`, 'hidden-remedy'), f('E_CHECK', 'GET /x -> 502: sentinel-answer', 'hidden-remedy')], checkedAt: 'now' }, 'owner-login');
+  assert.match(body, /- \[ \] Z_CHECK: sentinel-one Remediation: sentinel-remedy\n- \[ \] A_CHECK: sentinel-two/);
+  assert.doesNotMatch(body, /#7|sentinel-link|sentinel-answer|hidden-remedy/);
+  assert.match(body, /Q_CHECK: details withheld \(public run\) Remediation: details withheld/);
+  assert.match(body, /E_CHECK: details withheld \(public run\), HTTP 502/);
+});
+
+test('drift Issue: the order of findings does not matter for a non-public repository, and its command prints the full findings', async () => {
+  const report = await audit({ source: fakeSource() });
+  const store = new FakeStore();
+  await upsertIssues({ report, store, apply: true });
+  const reversed = { ...report, repositories: report.repositories.map(r => ({ ...r, findings: [...r.findings].reverse() })) };
+  assert.ok((await upsertIssues({ report: reversed, store, apply: true })).actions.every(a => a.action === 'unchanged'));
+  const [, command] = /Full findings: run `GITHUB_TOKEN=\.\.\. node automation\/conformance\.mjs ([^`]+)` locally/.exec(store.issues[0].body);
+  const written = new Map();
+  const saved = process.exitCode;
+  try { await main(command.split(' '), {}, { source: fakeSource(), writeFile: async (path, text) => written.set(path, text) }); } finally { process.exitCode = saved; }
+  const [row, ...others] = JSON.parse(written.get('report.json')).repositories;
+  assert.equal(row.repository, BE);
+  assert.equal(others.length, 0);
+  assert.ok(row.findings.length && row.findings.every(finding => finding.message && finding.remediation));
 });
 
 // --- GitHub-backed source and store over a fake client ---------------------------------------------------------
