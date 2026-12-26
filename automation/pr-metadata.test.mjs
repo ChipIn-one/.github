@@ -387,10 +387,10 @@ const qa=shippedConfig.qaPolicy;
 // with its scripts/release-qa/ui-paths.mjs. These tests cover what the shipped policy does.
 test("the shipped QA policy counts the frontend app, its shared packages and its build inputs",()=>{
   for (const path of ["apps/app/src/App.tsx","apps/app/src/i18n/locales/en/common.json","apps/app/public/robots.txt",
-    "packages/i18n-content/common/en.json","packages/tokens/tokens.css","apps/app/cloudflare/worker.ts",
+    "packages/i18n-content/common/en.json","packages/tokens/tokens.css","packages/money/src/decimal.ts","apps/app/cloudflare/worker.ts",
     "apps/app/index.html","apps/app/wrangler.jsonc","apps/app/vite.config.ts","apps/app/scripts/private-spa-navigation.ts"])
     assert.equal(isUiAffectingPath(path,qa),true,path);
-  for (const path of ["apps/app/src/test/setup.ts","docs/help.md",".github/workflows/frontend-ci.yml","package.json",
+  for (const path of ["apps/app/src/test/setup.ts","packages/money/src/decimal.test.ts","docs/help.md",".github/workflows/frontend-ci.yml","package.json",
     "apps/app/package.json","apps/site/src/pages/index.astro","scripts/release-qa/core.mjs","apps/app/srcx/a.ts","",null])
     assert.equal(isUiAffectingPath(path,qa),false,String(path));
 });
