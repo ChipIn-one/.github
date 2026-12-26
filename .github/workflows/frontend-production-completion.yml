@@ -47,6 +47,9 @@ jobs:
   close-completed-issues:
     name: Reconcile frontend completion and Awaiting release
     runs-on: ubuntu-latest
+    environment:
+      name: ci-master
+      deployment: false
     # a release run closes dozens of Issues (v1.12.0: 9m58s) and writes the released-but-open list at its very end
     timeout-minutes: 20
     steps:

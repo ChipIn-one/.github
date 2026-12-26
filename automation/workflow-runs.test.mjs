@@ -160,6 +160,25 @@ test('a job that writes ends a hang as a failure, not as cancelled', () => {
   }
 });
 
+test('the write token is read only by jobs of the environment ci-master, which accepts only master', () => {
+  for (const { file, text } of workflows) {
+    const all = jobs(text);
+    const reads = (part) => part.split('secrets.CHIPIN_ISSUE_WRITE_TOKEN').length - 1;
+    // none outside a job: a value at the top of the workflow would not come from the environment
+    assert.equal(reads(text), all.reduce((sum, [, body]) => sum + reads(body), 0), file);
+    // no other spelling: brackets, lower case, all secrets at once
+    const code = text.replace(/^\s*#.*$/gm, '');
+    assert.equal(code.match(/chipin_issue_write_token/gi)?.length ?? 0, reads(code), file);
+    assert.doesNotMatch(code, /secrets\s*(\[|\.\s*\*)|[(,]\s*secrets\s*[,)]|secrets:\s*inherit/i, file);
+    for (const [id, body] of all) {
+      // no deployment record for each run
+      const expected = reads(body) > 0 ? ['name: ci-master', 'deployment: false'] : [];
+      assert.deepEqual(under(body, /^ {4}environment:/), expected, `${file} ${id}`);
+      assert.equal(/^ {4}environment:/m.test(body), expected.length > 0, `${file} ${id}`);
+    }
+  }
+});
+
 test('a job that sleeps has time to end', () => {
   const sleeping = workflows.flatMap(({ file, text }) => jobs(text).map(([id, body]) => [`${file} ${id}`, body])).filter(([, body]) => /\bsleep \d/.test(body));
   assert.deepEqual(sleeping.map(([where]) => where), ['issue-intake-drain-retry.yml wait', 'relationships-reconcile.yml settle']);
