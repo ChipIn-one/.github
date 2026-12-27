@@ -6,7 +6,7 @@ Organisation-wide defaults and GitHub coordination tooling for `ChipIn-one`.
 | --- | --- |
 | `.github/ISSUE_TEMPLATE/` | shared Issue Forms: bug, enhancement, docs, tests, research, qa-bug |
 | `.github/workflows/issue-metadata-finalize.yml` | manual UI finalizer for canonical issue metadata and Project #5 membership/Status |
-| `.github/workflows/secret-scan.yml` | gitleaks with `.gitleaks.toml` on every pull request, every push to `master` and weekly on the whole history; a placeholder gets an exact-value entry in `.gitleaks.toml`, a real secret is revoked first |
+| `.gitleaks.toml` | rules for gitleaks in a pre-commit hook: a secret is stopped before the push |
 | `github-issue-schema.md` | canonical task metadata model |
 | `workflow-registry.yaml` | machine-readable registry of repositories in the ChipIn workflow standard |
 | `docs/workflow/` | [ChipIn Workflow Standard v1](docs/workflow/README.md): registry, pins, relationships, conformance, onboarding |
