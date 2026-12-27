@@ -34,6 +34,7 @@ on:
       - Native Development link
       - Relationships reconcile
       - Release on master
+      - Secret scan
     types:
       - completed
     # The head branch of the run. A fork can also call its branch master, so the job checks the event too.
