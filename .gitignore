@@ -1,0 +1,53 @@
+# Secrets and private data: never in git. Only example files with empty or fake values are tracked.
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+id_rsa*
+id_ed25519*
+.netrc
+.git-credentials
+credentials.json
+service-account*.json
+google-services.json
+GoogleService-Info.plist
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+# Data that may hold users or sessions
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.har
+storage-state*.json
+playwright-report/
+test-results/
+
+# Local agent and editor files
+.claude/settings.local.json
+.mcp.json
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Build output and logs
+node_modules/
+dist/
+build/
+coverage/
+*.log
+.DS_Store
