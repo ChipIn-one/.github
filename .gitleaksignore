@@ -1,3 +1,0 @@
-# Placeholders of the docs and tests that were in the history on 2026-12-27, checked one by one by shape: none is a real key.
-# commit:file:rule:line. Do not add a new line here: use an exact value in .gitleaks.toml.
-94dec996c4d3c56aac1c78de2473d234da941a29:automation/README.md:generic-api-key:52
