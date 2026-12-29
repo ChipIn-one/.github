@@ -28,6 +28,8 @@ This is the only statement of the rule (product owner, 2026-12-29); other files 
 - Money or data would break in a way that nobody notices or can repair.
 - It is a matter of security.
 
+An acceptance point, a regression, or a bug in normal use is not a rare case.
+
 Any other finding about a rare case becomes one line in the review summary or in an Issue that is already open: no code, no new Issue, no question to the owner, and it does not block the pull request.
 
 ## Never
