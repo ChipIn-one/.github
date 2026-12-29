@@ -75,7 +75,7 @@ repositories:
   - repository: ChipIn-one/chipin-android
     kind: code                          # native Android client (Kotlin); registered before its first code (#428)
     visibility: private
-    owner: olegbal
+    owner: syllik
     branches: { default: master, integration: master }
     deploymentProfile: none
     completion: integration-merge       # the Issue closes after its linked PR merged into master; needs the repository caller (docs/workflow/completion.md)

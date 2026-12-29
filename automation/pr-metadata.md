@@ -13,7 +13,7 @@ From the registry record: the PR routes (`branches`), the owner (`owner`, used a
 | Field | Meaning | Backend, Android and iOS |
 | --- | --- | --- |
 | `project` | the registry Project number | `5` |
-| `ownerPolicy` | `allowIssueOwner` (must be `true`), `allowAuthorFallback` | author fallback off; owner `olegbal` from the registry |
+| `ownerPolicy` | `allowIssueOwner` (must be `true`), `allowAuthorFallback` | author fallback off; owner from the registry: `olegbal` for the backend and iOS, `syllik` for Android |
 | `reviewerPolicy` | reviewers for `implementation` and `release` PRs | none |
 | `qaPolicy` | optional; the paths that need [QA steps](#qa-steps-for-ui-affecting-prs--268) | absent, so no QA check |
 | `knowledgeBaseLine` | optional; only `false` turns the [Knowledge base line](#knowledge-base-line--390) off | `true` |
@@ -34,7 +34,7 @@ The referenced implementation PRs must be merged into dev; their Task identities
 
 ## Ownership and review
 
-Existing PR assignees and requested human/team reviewers are retained. For an otherwise unassigned implementation PR, precisely one Issue assignee is an acceptable owner; otherwise use the implementationOwner, the registry `owner` (`syllik` for the frontend, as required by #53, `olegbal` for the backend, `chipin-android` and `chipin-ios`), when present in multiple native Issue assignees. Additional human Issue owners are preserved; ambiguous owners lacking approved selection block. The approved releaseOwner is the registry `owner` too; do not infer PR authors or replace human-selected assignees. Author fallback is opt-in and disabled. GitHub assignability is checked before adding an assignee.
+Existing PR assignees and requested human/team reviewers are retained. For an otherwise unassigned implementation PR, precisely one Issue assignee is an acceptable owner; otherwise use the implementationOwner, the registry `owner` (`syllik` for the frontend, as required by #53, and for `chipin-android`, `olegbal` for the backend and `chipin-ios`), when present in multiple native Issue assignees. Additional human Issue owners are preserved; ambiguous owners lacking approved selection block. The approved releaseOwner is the registry `owner` too; do not infer PR authors or replace human-selected assignees. Author fallback is opt-in and disabled. GitHub assignability is checked before adding an assignee.
 
 Requested reviewers use a **separate approved list**, currently empty by design because there is only one maintainer. Never self-request or fabricate a reviewer. If a distinct reviewer is later explicitly approved, validate collaborator write-or-higher permission. A review request is permitted only after **all** required checks of the target branch are successful on the exact PR head SHA and current base revision.
 

@@ -132,7 +132,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
   });
   // .github#428: registered before its first code, so no deployment and no release yet; the ruleset came first
   assert.deepEqual(getRepositoryProfile(ANDROID), {
-    repository: ANDROID, kind: 'code', visibility: 'private', owner: 'olegbal',
+    repository: ANDROID, kind: 'code', visibility: 'private', owner: 'syllik',
     branches: { default: 'master', integration: 'master', promotion: null },
     deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['admission', 'secret-scan'], requireUpToDateBranch: true,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
@@ -140,7 +140,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
       relationships: 'required', completion: 'automatic', milestones: 'off',
       dependabot: 'required', agentRouting: 'required' },
   });
-  // .github#433: the same model as chipin-android
+  // .github#433: the same model as chipin-android, another owner
   assert.deepEqual(getRepositoryProfile(IOS), {
     repository: IOS, kind: 'code', visibility: 'private', owner: 'olegbal',
     branches: { default: 'master', integration: 'master', promotion: null },

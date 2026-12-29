@@ -1186,7 +1186,7 @@ test('drift Issue: marker, shape, owner fallback for KB, no duplicates on rerun,
   assert.equal(store.calls.length, 0, 'plan writes nothing');
   const first = await upsertIssues({ report, store, apply: true });
   assert.deepEqual(first.actions.filter(a => a.action === 'created').length, 4);
-  assert.deepEqual(store.calls.map(c => c.slice(0, 3)), [['create', BE, 'olegbal'], ['create', ANDROID, 'olegbal'], ['create', IOS, 'olegbal'], ['create', KB, 'syllik']], 'KB has no registry owner: falls back to the .github owner');
+  assert.deepEqual(store.calls.map(c => c.slice(0, 3)), [['create', BE, 'olegbal'], ['create', ANDROID, 'syllik'], ['create', IOS, 'olegbal'], ['create', KB, 'syllik']], 'KB has no registry owner: falls back to the .github owner');
   assert.equal(parseMarker(store.issues[0].body), BE);
   assert.match(store.issues[0].body, /^Conformance: ChipIn-one\/chipin-backend\n\n## Problem/);
   assert.match(store.issues[0].body, /## Acceptance\n\n- \[ \] /);
