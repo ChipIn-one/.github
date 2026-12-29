@@ -4,7 +4,7 @@ This tooling completes or reconciles canonical ChipIn issue metadata for every r
 
 - `ChipIn-one/chipin-frontend` (owner `syllik`)
 - `ChipIn-one/chipin-backend` (owner `olegbal`)
-- `ChipIn-one/chipin-android` (owner `olegbal`)
+- `ChipIn-one/chipin-android` (owner `syllik`)
 - `ChipIn-one/chipin-ios` (owner `olegbal`)
 - `ChipIn-one/chipin-knowledge-base` (explicit `--owner`)
 - `ChipIn-one/.github` (owner `syllik`)
@@ -115,7 +115,7 @@ The short procedure for an agent that creates a ChipIn Issue from a local sessio
 
    | Issue Type | Organization Issue Field `Priority` | Organization Issue Field `Severity` | Owner (native assignee) | Project #5 |
    | --- | --- | --- | --- | --- |
-   | `Task` | required, `P0`–`P3` | none | registry `owner`: FE and `.github` `syllik`, BE `olegbal`, KB an explicit `--owner` | exactly one item with a Status |
+   | `Task` | required, `P0`–`P3` | none | registry `owner`: FE, Android and `.github` `syllik`, BE and iOS `olegbal`, KB an explicit `--owner` | exactly one item with a Status |
    | `Feature` | required, `P0`–`P3` | none | same | same |
    | `Bug` | required, `P0`–`P3` | required, `Critical`, `Major` or `Minor` | same | same |
 
