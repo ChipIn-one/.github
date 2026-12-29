@@ -20,6 +20,16 @@ This is the only statement of the rule; other files link here. `ChipIn-one/chipi
 - **Reconcile.** After the implementation merges, a linked knowledge-base PR drops the `planned` marker and matches the text to the verified behaviour. The implementation task opens it, or its handoff names the follow-up Issue that will.
 - **Review.** The Reviewer checks the decision against the diff. A missing line, or `not needed` on a diff that changes behaviour, domain language, or the contract, is a finding.
 
+## Rare cases
+
+This is the only statement of the rule (product owner, 2026-12-29); other files link here. Write code and tests for a rare case only when at least one of these is true:
+
+- A real person met it: Sentry or feedback shows it.
+- Money or data would break in a way that nobody notices or can repair.
+- It is a matter of security.
+
+Any other finding about a rare case becomes one line in the review summary or in an Issue that is already open: no code, no new Issue, no question to the owner, and it does not block the pull request.
+
 ## Never
 
 - Never store secrets, credentials, tokens, environment-file content, or conversation dumps in files, PR bodies, or Issue bodies, including the canon and task artifacts.
