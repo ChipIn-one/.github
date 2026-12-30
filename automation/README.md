@@ -9,7 +9,7 @@ Project #5 `Status` uses `Backlog`, `Todo`, `In Progress`, `Awaiting release`, a
 ## Repository registry
 
 `registry.mjs` loads and validates `../workflow-registry.yaml` (see [docs/workflow](../docs/workflow/README.md)): repository kind, owner, branches, protection and capabilities.
-`development-link.mjs`, `create-milestone.mjs` and `pr-metadata.mjs` read repository allowlists, integration branches and owners from it; `registry.test.mjs` guards the admission and intake modules that still carry their own literals against drift.
+`development-link.mjs` and `pr-metadata.mjs` read repository allowlists, integration branches and owners from it; `registry.test.mjs` guards the admission and intake modules that still carry their own literals against drift.
 Validate locally with `node automation/registry.mjs --validate`; `automation-tests` runs it on every pull request.
 
 ## Native relationships
@@ -163,65 +163,9 @@ grants `issues: write`, `pull-requests: read`, and `contents: read`; missing tas
 native mutation/read-back problem still fails eligible same-repository reconciliation instead of
 substituting a textual link.
 
-## Repository-local milestone creation
+## Metadata schema configuration
 
-`create-milestone.mjs` is a shared repository-scoped control-Issue reconciler exposed by
-`automation/create-milestone-action/action.yml`.
-The allowlist contains **FE and BE only**; KB remains specification/documentation
-and does not receive a product-release milestone caller. The FE and BE callers each
-grant only `contents: read` and `issues: write`, and pass the local `GITHUB_TOKEN`;
-no shared PAT, webhook, Project API, or alternate release metadata is needed.
-
-Control Issues use `[create-milestone] <title>` and mandatory `Description:`
-with optional `Due date: YYYY-MM-DD`. Both the original Issue author and
-the triggering GitHub actor must have write/maintain/admin permission.
-Ordinary Issues are ignored. Closed and open
-milestones both participate in deduplication, and existing release objects are
-never reopened or changed. Callers serialize competing requests through
-`concurrency.queue: max`, and the reconciler re-reads conflicts and writes an
-updatable bot receipt with milestone URL and number. Errors leave the Issue open.
-
-Each repository must merge its caller workflow to its own **default branch**
-before an Issue event can invoke it. See
-[create-milestone-action/README.md](./create-milestone-action/README.md) and
-`create-milestone.test.mjs`. A live canary is independent of Project #5
-membership reconciliation and Release-scope retirement.
-
-## Historical metadata migration
-
-`metadata-migration.mjs` implements the completed task #6 / backend #117 migration as historical, auditable evidence. Active intake imports `github-metadata.mjs` directly; the historical mapping is not canonical schema.
-
-- Active Organization Issue Field IDs (Priority/Severity) and Issue Type IDs are pinned in `metadata-migration.config.json`. The retired Release scope definition and old backend mapping live only under `historicalMigration` so the old run can be reproduced without making that field active authority.
-- Shared schema verification checks only active fields. Historical migration adapts its explicitly historical configuration before reproducing old #117 checks.
-- Issue Type, Project membership, native dependencies/parent/sub-issues, and Project Status are read independently.
-- canonical writes are re-read before any legacy cleanup.
-- inaccessible or inconsistent structured state fails closed.
-- `apply` requires both `--activate issue-117` and `CHIPIN_METADATA_APPLY=1`; CI never supplies either.
-- a state file checkpoints completed issues for resumable operator runs.
-
-See [metadata-migration.md](./metadata-migration.md) for the prepared diff, permissions, and activation procedure.
-
-## Knowledge-base documentation validation
-
-`.github/workflows/kb-docs-validation.yml` is the trusted external host for the existing
-`ChipIn-one/chipin-knowledge-base/infra/check-docs.py` validator. It does not copy or reimplement
-validator logic.
-
-- the workflow resolves `chipin-knowledge-base@master` to an immutable SHA with the existing
-  `CHIPIN_DEV_READ_TOKEN`, then checks out that exact revision without persisting the credentials;
-- Python 3.13 installs the KB-pinned `infra/requirements-docs.txt`, then runs both validator
-  `--self-test` and the full `--base master` check;
-- an artifact receipt records target/check-out SHA, validator and dependency blob SHAs, runtime
-  versions, both check outcomes, and an overall complete/incomplete result;
-- the log shows only the outcomes; for the details run the validator locally in the KB
-  repository;
-- missing credentials, unresolved/mismatched provenance, dependency setup failure, or either
-  validator failure fail closed;
-- the host runs on this repository's PRs and pushes, on a daily schedule, and by manual dispatch.
-
-This is an external current-master validation host, not a cross-repository PR status check. Native
-GitHub Actions events cannot attach this repository's job as a required check to a private KB pull
-request without separate cross-repository check-run/dispatch infrastructure.
+`metadata-migration.config.json` keeps its old name, but it is the active schema: the Organization Issue Field IDs (Priority/Severity) and Issue Type IDs are pinned there. The retired Release scope definition and the old backend #117 mapping stay only under `historicalMigration` and have no authority. Shared schema verification checks only the active fields.
 
 ## Names in documents (#401)
 
@@ -297,16 +241,15 @@ All scripts that create a `GitHubClient` (`github-metadata.mjs`) share its handl
 - **Errors:** a network error reads `GET /path: fetch failed (ECONNRESET)`, has that constant as `code` and the original as
   `cause`; a public log shows the constant only. `read failed after N attempts` marks a read the client gave up on.
 - **Exceptions:** `issue-admission-preflight.mjs` creates its client with one attempt, because its own bounded retry (30 s,
-  code `RETRY_EXHAUSTED`) covers the token and the `gh` transport. `create-milestone.mjs` and
-  `issue-admission-human-orchestrator.mjs` have their own `fetch` without a retry.
+  code `RETRY_EXHAUSTED`) covers the token and the `gh` transport.
 
 A paginated GraphQL list that grew while it was read (more entries than the first `totalCount`) is read again up to two
 times: Project #5 items and the open Issues of the completion sweep. A short list still fails.
 
 ## Project #5 items reads (#221)
 
-Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion
-and the metadata migration; the conformance PR scan) goes through
+Every Project #5 items reader (`readProjectSnapshot` in `github-metadata.mjs`, used by completion;
+the conformance PR scan) goes through
 `readProjectItemsPage`:
 
 - GitHub intermittently answers a Project items page, first page or cursor page alike, with HTTP
@@ -343,7 +286,7 @@ one more full read. The local preflight reads the status and ETag from `gh api -
 node --test automation/*.test.mjs
 ```
 
-The tests include issue-intake retry and fail-closed coverage, migration safety/idempotency coverage, and a consistency check for all supported shared Issue Forms.
+The tests include issue-intake retry and fail-closed coverage and a consistency check for all supported shared Issue Forms.
 
 
 ## Fail-closed Issue admission
@@ -354,6 +297,4 @@ Versioned read-only `issue-admission.mjs` validates a fresh exact Issue revision
 
 Use `node automation/issue-admission-preflight.mjs --issue ChipIn-one/chipin-frontend#153` before any PR exists. It preserves canonical `readAdmission()` and uses explicit approved `GITHUB_TOKEN`, otherwise the existing authenticated `gh api` session (including GraphQL pagination); it never extracts tokens. KB uses `--owner <login>`. Only read-only REST GET/GraphQL query is allowed. Policy/auth failures do not become a metadata bypass.
 
-Connector-only continuation is provided by the dedicated trusted `.github/workflows/issue-admission-preflight.yml` producer and `issue-admission-consumer.mjs`. A separately authorized trusted orchestrator dispatches `chipin-admission-preflight-v1`, with issue/request-id/optional revision using its own pre-existing GitHub dispatch authority; this is not an Executor action. GitHub authenticates the principal, the workflow checks `vars.CHIPIN_TRUSTED_PREFLIGHT_ACTOR`, runs only pinned trusted `master` code with `CHIPIN_DEV_READ_TOKEN`, and uploads a run-attempt-bound artifact. The consumer obtains the authenticated run and artifact IDs from that orchestrator, re-reads trusted branch, exact reader/config, run and artifact through approved GitHub reads, downloads ZIP bytes through the GitHub artifact interface and verifies hashes, issue/revision, source, actor, attempt, original freshness and durable single-use request correlation. First read may bind full revision only explicitly; later boundaries must provide their previously pinned revision and produce new evidence. No receipt is renewed by retimestamping; queue/upload/download must fit 120 seconds.
-
-This repository owns canonical reader/producer/verifier. Generic role and handoff routing is defined by the organization-owned canon in `docs/workflow/`, with a separately prepared target context. BE and KB are `access: managed` workspace records; `.github` is their declared read-only context dependency for this tooling. The connector/orchestrator integration and live recheck must be proven before #119 can close; isolated tests are not proof of deployed delivery.
+This repository owns the canonical reader. Generic role and handoff routing is defined by the organization-owned canon in `docs/workflow/`, with a separately prepared target context. BE and KB are `access: managed` workspace records; `.github` is their declared read-only context dependency for this tooling.

@@ -54,7 +54,6 @@ repositories:
       prMetadata: required
       relationships: required   # blocked-by gate in admission
       completion: automatic     # automatic | manual; engine on since #217 (Promote evidence checked in cutover step 7)
-      milestones: enabled
       dependabot: required
       agentRouting: required    # AGENTS.md routing block; + the file named by contextPath in docs/workflow/workspace.yaml, when declared (optional)
   - repository: ChipIn-one/chipin-backend
@@ -71,7 +70,7 @@ repositories:
       strategy: deploy-tag
       trigger: production-deploy
       tagPrefix: v                      # production SHA for conformance: productionEvidence above (#254)
-    capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: enabled, dependabot: required, agentRouting: required }
+    capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/chipin-android
     kind: code                          # native Android client (Kotlin); registered before its first code (#428)
     visibility: private
@@ -83,7 +82,7 @@ repositories:
     requiredChecks: [admission, secret-scan]
     requireUpToDateBranch: true
     release: { strategy: none }         # no release yet
-    capabilities: { admission: required, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
+    capabilities: { admission: required, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/chipin-ios
     kind: code                          # native iOS client (Swift 6, SwiftUI) (#433)
     visibility: private
@@ -94,7 +93,7 @@ repositories:
     protection: unavailable             # no ruleset and no required check yet (#433); builds and tests run on a Mac, never in GitHub Actions
     requiredChecks: []
     release: { strategy: none }         # no release yet
-    capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
+    capabilities: { admission: advisory, developmentLink: required, prMetadata: required, relationships: required, completion: automatic, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/chipin-knowledge-base
     kind: docs
     visibility: private
@@ -106,7 +105,7 @@ repositories:
     requiredChecks: [docs-check]        # chipin-knowledge-base .github/workflows/docs-check.yml
     requireUpToDateBranch: false
     release: { strategy: none }                                                        # documents: no versions, no releases
-    capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
+    capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, dependabot: required, agentRouting: required }
   - repository: ChipIn-one/.github
     kind: meta
     visibility: public
@@ -118,4 +117,4 @@ repositories:
     requiredChecks: [evaluate-fixtures]
     requireUpToDateBranch: true
     release: { strategy: semver-by-impact, trigger: integration-merge, tagPrefix: v }  # tag + GitHub Release after a merge that changes automation, workflows or the registry
-    capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, milestones: off, dependabot: required, agentRouting: required }
+    capabilities: { admission: advisory, developmentLink: required, prMetadata: off, relationships: required, completion: automatic, dependabot: required, agentRouting: required }

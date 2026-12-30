@@ -118,9 +118,9 @@ The file is read by a strict built-in YAML subset reader, so the repository need
 | `requiredChecks` | names of checks the integration branch must require for a merge; read only by the conformance audit. A listed check may exist on pull requests only (`design-approval`), so do not wait for this list on a merged commit |
 | `requireUpToDateBranch` | optional, `true` or `false` (default): the integration branch requires a branch to be up to date before it merges. `true` needs `requiredChecks` and a `protection` other than `unavailable`; read only by the conformance audit |
 | `release` | `strategy` (`semver-by-impact`, `deploy-tag`, `none`), `trigger` (`promotion-merge`, `integration-merge`, `production-deploy`; none for `none`), `tagPrefix` (default `v`); see [release.md](release.md). Optional: `tagProtection: ruleset`, a tag ruleset must forbid moving and deleting the release tags. Optional, `deploy-tag` only: `productionSource: { environment, creator, task }` (task optional), the GitHub Deployments whose newest receipt names the SHA running in production, for a record without `productionEvidence` (no live record uses it since [chipin-backend#184](https://github.com/ChipIn-one/chipin-backend/issues/184): the backend declares `productionEvidence` with `verifier: workflow-run`); read only by the conformance audit ([conformance.md](conformance.md#production-release-state)) |
-| `capabilities` | `admission` (required/advisory/off), `developmentLink` (required/advisory/off), `prMetadata`, `relationships`, `dependabot`, `agentRouting` (required/off), `completion` (automatic/manual), `milestones` (enabled/off) |
+| `capabilities` | `admission` (required/advisory/off), `developmentLink` (required/advisory/off), `prMetadata`, `relationships`, `dependabot`, `agentRouting` (required/off), `completion` (automatic/manual) |
 
-Defaults by `kind` apply to capabilities a record does not list: `code` — everything required/automatic/enabled; `docs` — no `prMetadata` and no `milestones`;
+Defaults by `kind` apply to capabilities a record does not list: `code` — everything required/automatic; `docs` — no `prMetadata`;
 `meta` — no `prMetadata`. A record overrides the default. A capability `completion: automatic` contradicts a top-level `completion: manual` and fails validation.
 
 `chipin-frontend` is on canonical `master` since [#216](https://github.com/ChipIn-one/.github/issues/216) (cutover [chipin-frontend#497](https://github.com/ChipIn-one/chipin-frontend/issues/497)): `branches: { default: master, integration: master }` (no promotion), `completion: deployment-receipt` with
@@ -131,8 +131,8 @@ Repositories outside the registry are not managed by the standard. The conforman
 (excluded by owner decision) as `UNREGISTERED` and takes no action.
 
 Consumers that used to hardcode repository names read the registry: the Development-link allowlist, task-identity pattern and integration-branch check
-(`development-link.mjs`), the milestone allowlist (`create-milestone.mjs`), and the PR-metadata owner, branches (PR routes) and Project number (`pr-metadata.mjs`).
-The admission/intake modules (`issue-admission.mjs`, `issue-admission-pr.mjs`, `issue-intake.mjs`, `issue-admission-preflight.mjs`, the evidence and human-orchestrator checks) read their scope from the registry too ([#183](https://github.com/ChipIn-one/.github/issues/183)): every repository with `admission` not `off`, owner from the record.
+(`development-link.mjs`), and the PR-metadata owner, branches (PR routes) and Project number (`pr-metadata.mjs`).
+The admission/intake modules (`issue-admission.mjs`, `issue-admission-pr.mjs`, `issue-intake.mjs`, `issue-admission-preflight.mjs`, the evidence checks) read their scope from the registry too ([#183](https://github.com/ChipIn-one/.github/issues/183)): every repository with `admission` not `off`, owner from the record.
 
 ## 3. Reusable workflows and callers
 
@@ -162,7 +162,7 @@ jobs:
 
 Existing frontend callers (`frontend-ci` admission step, `pr-metadata.yml`) are replaced gradually: `pr-gate` is added first,
 and after two green weeks the old callers are removed. The Development link caller of the frontend was removed early ([chipin-frontend#760](https://github.com/ChipIn-one/chipin-frontend/issues/760)): `pr-metadata-action` already reconciles the Development link, and two parallel writers raced on the same Issue revision. The required check name `frontend-ci` is kept (admission stays inside it until protection is switched).
-Composite actions remain the units of logic and tests; direct action calls from repositories stay allowed only for milestones and completion.
+Composite actions remain the units of logic and tests; direct action calls from repositories stay allowed only for completion.
 
 ## 4. Versioning and pins
 

@@ -29,7 +29,7 @@ const WITH_OFF = loadRegistry({ text: `${readFileSync(REGISTRY_PATH, 'utf8')}
     protection: unavailable
     requiredChecks: []
     release: { strategy: none }
-    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, milestones: off, dependabot: off, agentRouting: off }
+    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, dependabot: off, agentRouting: off }
 ` });
 const V1 = 'a'.repeat(40);
 const V11 = 'b'.repeat(40);
@@ -60,7 +60,7 @@ test('pins are extracted with action name, ref and version comment', () => {
 test('caller presence follows the registry capabilities', () => {
   const none = checkCallers(profile(BE), []);
   assert.deepEqual(checks(none), Array(none.length).fill('CALLER_MISSING'));
-  assert.equal(none.length, 5, 'admission, developmentLink, prMetadata, milestones and completion (deployment-receipt, chipin-backend#184) are missing for BE');
+  assert.equal(none.length, 4, 'admission, developmentLink, prMetadata and completion (deployment-receipt, chipin-backend#184) are missing for BE');
   const pins = extractPins([workflow(uses('issue-admission-action', V1), uses('development-link-action', V1), uses('create-milestone-action', V1))]);
   const be = checkCallers(profile(BE), pins);
   assert.equal(be.length, 2);
@@ -71,7 +71,7 @@ test('caller presence follows the registry capabilities', () => {
   assert.deepEqual(checkCallers(profile(BE), beComplete), [], 'BE with every caller incl. completion-action conforms');
   // a manual backend record (the pre-switch record) needs no completion caller
   const beManual = { ...profile(BE), completion: 'manual', capabilities: Object.freeze({ ...profile(BE).capabilities, completion: 'manual' }) };
-  assert.equal(checkCallers(beManual, []).length, 4, 'a manual BE record misses only admission, developmentLink, prMetadata and milestones');
+  assert.equal(checkCallers(beManual, []).length, 3, 'a manual BE record misses only admission, developmentLink and prMetadata');
   assert.deepEqual(checkCallers(profile(META), []), [], 'meta repositories host the actions');
   const kbPins = extractPins([workflow(uses('development-link-action', V1))]);
   const kb = checkCallers(profile(KB), kbPins);
@@ -109,10 +109,10 @@ test('caller presence follows the registry capabilities', () => {
   assert.deepEqual(checks(beOffLink), ['CALLER_MISSING'], 'with prMetadata off the action does not cover developmentLink');
   assert.match(beOffLink[0].message, /Capability developmentLink is required/);
   const gate = extractPins([{ path: 'p', text: `    uses: ChipIn-one/.github/.github/workflows/pr-gate.yml@${V1} # v1.0.0` }]);
-  assert.deepEqual(checks(checkCallers(beManual, gate)), ['CALLER_MISSING'], 'pr-gate covers admission, link and metadata; BE milestones still needed');
+  assert.deepEqual(checkCallers(beManual, gate), [], 'pr-gate covers admission, link and metadata');
   const gateLive = checkCallers(profile(BE), gate);
-  assert.deepEqual(checks(gateLive), ['CALLER_MISSING', 'CALLER_MISSING'], 'pr-gate does not cover the live BE milestones and completion callers');
-  assert.match(gateLive[1].message, /completion-action/);
+  assert.deepEqual(checks(gateLive), ['CALLER_MISSING'], 'pr-gate does not cover the live BE completion caller');
+  assert.match(gateLive[0].message, /completion-action/);
 });
 
 // a deployment-receipt record with the engine on and the default runner (a repository caller)
@@ -260,8 +260,7 @@ test('workflow triggers are read from the top-level on block only', () => {
 });
 
 test('capability-aware change filter ignores tests and docs', () => {
-  assert.equal(touchesCapability('create-milestone-action', ['automation/pr-metadata.mjs']), false);
-  assert.equal(touchesCapability('create-milestone-action', ['automation/create-milestone.mjs']), true);
+  assert.equal(touchesCapability('create-milestone-action', ['automation/create-milestone.mjs', 'automation/registry.mjs']), false, 'removed action (#403)');
   assert.equal(touchesCapability('issue-admission-action', ['automation/issue-admission.test.mjs', 'docs/x.md']), false);
   assert.equal(touchesCapability('development-link-action', ['automation/relationships.mjs']), true);
   for (const name of ['development-link-action', 'pr-metadata-action', 'completion-action']) assert.equal(touchesCapability(name, ['automation/public-output.mjs']), true, name);
@@ -300,7 +299,7 @@ test('pin freshness: current, stale, not-affecting, unpinned, no comment, mismat
   const run = async (lines, src = source()) => checkPins(profile(FE), extractPins([workflow(...lines)]), src, latest);
   assert.deepEqual(await run([uses('issue-admission-action', V11, 'v1.1.0')]), []);
   assert.deepEqual(checks(await run([uses('issue-admission-action', V1, 'v1.0.0')])), ['PIN_STALE']);
-  assert.deepEqual(checks(await run([uses('create-milestone-action', V1, 'v1.0.0')])), ['PIN_BEHIND'], 'newer tag does not touch milestones');
+  assert.deepEqual(checks(await run([uses('create-milestone-action', V1, 'v1.0.0')])), ['PIN_BEHIND'], 'no newer tag touches the removed action');
   assert.deepEqual(checks(await run([uses('issue-admission-action', 'main')])), ['PIN_NOT_SHA']);
   assert.deepEqual(checks(await run([uses('issue-admission-action', V11)])), ['PIN_NO_VERSION']);
   assert.deepEqual(checks(await run([uses('issue-admission-action', V11, 'v1.0.0')])), ['PIN_VERSION_MISMATCH']);

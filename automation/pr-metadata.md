@@ -105,6 +105,6 @@ What the missing link does not cover: the completion engine reads only native De
 
 This reconciler is not a replacement for canonical issue intake. The shared `automation/issue-intake.mjs` and its versioned fresh `INTAKE_COMPLETE` read-back remain sole admission authority. Org #53 is deployed in the shared org, FE dev and FE main. Each current task publication/handoff and release acceptance must fail closed without a fresh read-only gate; an Issue URL or a queued connector bridge event is not a valid receipt. The existing #381 Issue is a scoped pre-#53 bootstrap; do not bulk-fix historic tasks or silently manufacture receipts. The PR metadata adapter never writes Issue Type/Priority/Severity/Status.
 
-## Audit reproduction
+## Review cycle
 
-`node --test evidence/pr54-ci-gate-reproduction.test.mjs` reproduces and guards the former `frontend-ci=success` / required `main-ci=failure/pending` release reviewer bypass. The same cases run via `automation/pr-metadata.test.mjs`. Review cycle is bounded to one independent current-SHA review and no more than two correction batches; requested human reviewers and prior same-SHA reviews are never deleted or multiplied.
+Review cycle is bounded to one independent current-SHA review and no more than two correction batches; requested human reviewers and prior same-SHA reviews are never deleted or multiplied.

@@ -35,9 +35,7 @@
     {
       "repository": "ChipIn-one/chipin-knowledge-base",
       "names": [
-        "common/conventions/docs.md",
-        "infra/check-docs.py",
-        "infra/requirements-docs.txt"
+        "common/conventions/docs.md"
       ]
     }
   ],

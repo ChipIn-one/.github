@@ -246,18 +246,17 @@ export const CAPABILITY_VALUES = Object.freeze({
   prMetadata: ['required', 'off'],
   relationships: ['required', 'off'],
   completion: ['automatic', 'manual'],
-  milestones: ['enabled', 'off'],
   dependabot: ['required', 'off'],
   agentRouting: ['required', 'off'],
 });
 
 const CODE_DEFAULTS = Object.freeze({
   admission: 'required', developmentLink: 'required', prMetadata: 'required', relationships: 'required',
-  completion: 'automatic', milestones: 'enabled', dependabot: 'required', agentRouting: 'required',
+  completion: 'automatic', dependabot: 'required', agentRouting: 'required',
 });
 export const KIND_DEFAULTS = Object.freeze({
   code: CODE_DEFAULTS,
-  docs: Object.freeze({ ...CODE_DEFAULTS, prMetadata: 'off', milestones: 'off' }),
+  docs: Object.freeze({ ...CODE_DEFAULTS, prMetadata: 'off' }),
   meta: Object.freeze({ ...CODE_DEFAULTS, prMetadata: 'off' }),
 });
 

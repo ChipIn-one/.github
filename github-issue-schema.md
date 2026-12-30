@@ -121,4 +121,4 @@ Admission is a live, read-only `chipin-issue-admission/v1` verification using th
 
 The required native assignee is the registry `owner`: `syllik` for FE and Android, `olegbal` for BE and iOS; KB must supply an explicit owner in request/CLI and match a real GitHub assignee. Add only missing required owners, never remove other human owners. Human Type/Priority/Severity/Status and Milestone are preserved; conflicts block and require review. Project `Done` is a derived mirror of `closed/completed` only. Reader failure, duplicate items and revision change all block. Do not repair historical Issues en masse.
 
-`ChipIn-one/.github#53` is a **one-Issue governance bootstrap**, not a general exception or an `INTAKE_COMPLETE` substitute for FE/BE/KB work. The release-milestone control issue workflow is separately scoped to milestone creation; it does not authorize agent execution, publication or task completion.
+`ChipIn-one/.github#53` is a **one-Issue governance bootstrap**, not a general exception or an `INTAKE_COMPLETE` substitute for FE/BE/KB work.

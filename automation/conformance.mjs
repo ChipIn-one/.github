@@ -64,7 +64,8 @@ const TOUCHES = {
   'issue-admission-action': [/^automation\/issue-admission-action\//, ...ADMISSION_CORE],
   'development-link-action': [/^automation\/development-link(-action\/|\.mjs$)/, ...ADMISSION_CORE],
   'pr-metadata-action': [/^automation\/pr-metadata(-action\/|[a-z.-]*\.(mjs|json)$)/, /^automation\/development-link\.mjs$/, /^automation\/release\.mjs$/, ...ADMISSION_CORE],
-  'create-milestone-action': [/^automation\/create-milestone(-action\/|\.mjs$)/, /^automation\/registry\.mjs$/, /^workflow-registry\.yaml$/],
+  // removed action (.github#403): chipin-backend may still pin an old version, and no newer one touches it
+  'create-milestone-action': [],
   // the scope policy imports the relationship parser (#223) and the Issue section headings of issue-admission.mjs (#350)
   'frontend-production-completion-action': [/^automation\/frontend-production-completion[a-z-]*(\/|\.mjs$)/, ...ADMISSION_CORE],
   // the shared completion engine reuses the frontend readers (and so their imports) and the registry
@@ -99,7 +100,6 @@ const REQUIRED_USES = [
   ['developmentLink', p => ['development-link-action', 'pr-gate', ...(p.capabilities.prMetadata === 'required' ? ['pr-metadata-action'] : [])],
     p => p.capabilities.developmentLink !== 'off'],
   ['prMetadata', ['pr-metadata-action', 'pr-gate'], p => p.capabilities.prMetadata === 'required'],
-  ['milestones', ['create-milestone-action'], p => p.capabilities.milestones === 'enabled'],
   // the accepted caller follows the registry strategy (docs/workflow/completion.md); integration-merge and
   // deployment-receipt both use the shared completion-action (deployment-receipt triggers: checkCompletionCaller).
   // `completionRunner: org-sweep` (.github#217) needs no repository caller; checkCompletionSweep checks the org sweep.
