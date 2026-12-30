@@ -26,6 +26,16 @@ The environment `ci-master` accepts only the branch `master`, and a job gets its
 
 Two read tokens are kept on purpose: the organization secret holds the narrower one, so a product workflow never carries Administration or Actions read on every repository. `.github` is not selected for the organization secret and keeps `chipin-dev-readonly`, because the audit reads rules and protection with it.
 
+## The agents' App
+
+Agents open Issues, pull requests and comments as the GitHub App `deep-dark-billy` (author `deep-dark-billy[bot]`, owner `ChipIn-one`). It is installed on `.github` and `chipin-android`.
+
+- Read and write: Contents, Pull requests, Issues, Workflows, Actions, organization Projects.
+- Read-only: Checks, Commit statuses, Deployments, Metadata, organization Issue types and Issue fields.
+- It has no right to change settings, rulesets, members or secrets. No workflow uses it.
+
+Agents write their reviews with a limited token of `syllik`. Such an approval starts with `Agent review:`. It says that the review is done; it is not the product owner's consent to a merge.
+
 ## Other repository secrets
 
 Not tokens of the workflow standard; listed so the inventory is complete.
