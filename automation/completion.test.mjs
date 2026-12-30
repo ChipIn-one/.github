@@ -2118,7 +2118,7 @@ const BE_EVIDENCE_LINE = "    productionEvidence: { environment: production-rece
 
 // The live backend record is switched (chipin-backend#184): completion deployment-receipt with the workflow-run verifier.
 const BE_STRATEGY_LINE = /^    completion: deployment-receipt +# #156;[^\n]*\n/mu;
-const BE_CAPABILITY = /(prMetadata: required, relationships: required, )completion: automatic(, milestones: enabled, dependabot: required, agentRouting: required \})/u;
+const BE_CAPABILITY = /(prMetadata: required, relationships: required, )completion: automatic(, dependabot: required, agentRouting: required \})/u;
 async function backendReceiptRegistry() {
   const live = await readFile(new URL("../workflow-registry.yaml", import.meta.url), "utf8");
   assert.match(live, BE_STRATEGY_LINE, "the live backend record is completion: deployment-receipt");

@@ -14,7 +14,6 @@ existing caller workflows of `chipin-frontend` (on its canonical `master` since 
    - `prMetadata: required`: a caller of `issue-admission-action` and one of `pr-metadata-action`, which also writes the Development link (example: `chipin-frontend`).
    - `prMetadata: off`: a caller of `development-link-action`, which also checks the admission (example: `chipin-knowledge-base`).
    - Never both `pr-metadata-action` and `development-link-action`: two writers race on the same Issue revision ([pr-metadata.md](../../automation/pr-metadata.md)).
-   - `milestones: enabled`: also a caller of `create-milestone-action` (example: `chipin-frontend`).
 
    Set the integration branch
    from the registry and pin the tagged SHA with a version comment (`@<sha> # v1.x.y`). Admission, the Development link and PR metadata accept only the

@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { runPreflight, parsePreflightArgs } from './issue-admission-preflight.mjs';
 import { verifyAdmissionEvidence } from './issue-admission-evidence.mjs';
 import { GitHubClient } from './github-metadata.mjs';
@@ -24,12 +23,6 @@ test('missing shell token routes readAdmission through existing gh client', asyn
 test('producer mode requires trusted GitHub Actions context, no fallback', async () => {
   await assert.rejects(runPreflight(['--issue', issue, '--producer', 'actions', '--request-id', 'some-long-request-key'],
     { GITHUB_ACTIONS: 'true' }, { loadConfig: async () => configBytes }), { code: 'AUTH_UNAVAILABLE' });
-});
-test('trusted workflow forwards the KB owner from dispatch payload to canonical preflight', async () => {
-  const workflow = await readFile(new URL('../.github/workflows/issue-admission-preflight.yml', import.meta.url), 'utf8');
-  assert.match(workflow, /OWNER: \$\{\{ github\.event\.client_payload\.owner \}\}/);
-  assert.match(workflow, /args\+=\(--owner "\$OWNER"\)/);
-  assert.match(workflow, /github\.triggering_actor == vars\.CHIPIN_TRUSTED_PREFLIGHT_ACTOR/);
 });
 test('KB requires a validated selected owner; explicit FE/BE owner policy remains canonical', () => {
   assert.throws(() => parsePreflightArgs(['--issue', 'ChipIn-one/chipin-knowledge-base#35']), {code:'INVALID_REQUEST'});

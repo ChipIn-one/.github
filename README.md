@@ -10,7 +10,7 @@ Organisation-wide defaults and GitHub coordination tooling for `ChipIn-one`.
 | `github-issue-schema.md` | canonical task metadata model |
 | `workflow-registry.yaml` | machine-readable registry of repositories in the ChipIn workflow standard |
 | `docs/workflow/` | [ChipIn Workflow Standard v1](docs/workflow/README.md): registry, pins, relationships, conformance, onboarding |
-| `automation/` | fail-closed coordination, issue-intake, and metadata migration tooling |
+| `automation/` | fail-closed coordination and issue-intake tooling |
 
 ## Shared templates and repository overrides
 

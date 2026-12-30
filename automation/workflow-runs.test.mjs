@@ -50,11 +50,9 @@ const GROUPS = {
   'docs-references.yml': [['docs-references-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}', 'one', 'newer commit of the same pull request; a push has its own group, and a daily run compares the same names again']],
   'frontend-production-completion.yml': [['frontend-production-completion', 'one', 'full sweep']],
   'integration-completion.yml': [['integration-completion', 'one', 'full sweep']],
-  'issue-admission-preflight.yml': [["${{ github.actor == 'github-actions[bot]' && format('chipin-human-admission-{0}-{1}-{2}', github.event.client_payload.orchestrator_run_id, github.event.client_payload.orchestrator_run_attempt, github.event.client_payload.request_id) || format('chipin-external-admission-{0}', github.run_id) }}", 'one', 'one group per request']],
   'issue-intake-connector-bridge.yml': [[WRITERS, 'max']],
   'issue-intake-drain-retry.yml': [['issue-intake-drain-retry-wait', 'one', 'the later run sees the same open control Issues'], [WRITERS, 'max']],
   'issue-metadata-finalize.yml': [[WRITERS, 'max']],
-  'kb-docs-validation.yml': [['kb-docs-validation', 'max']],
   'native-development-link.yml': [['native-development-link-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pull_request_number }}', 'one', 'newer state of the same pull request']],
   'relationships-reconcile.yml': [['chipin-relationships-settle', 'one', 'every scan covers all repositories'], ['chipin-relationships-reconcile', 'max']],
   'release-on-master.yml': [['release-${{ github.repository }}', 'one', 'the newer run releases everything since the previous tag']],
@@ -87,8 +85,6 @@ const failures = byFile('master-failures.yml');
 const REPORTED = ['push', 'schedule', 'workflow_dispatch', 'repository_dispatch', 'workflow_run', 'issues'];
 const NOT_REPORTED = {
   'Master failures': 'it would report itself',
-  'Trusted issue admission preflight': 'read-only; red means "not admitted" and the requester reads the result',
-  'Human issue admission orchestrator': 'read-only; the person who started it by hand waits for the result',
 };
 
 test('a failure of every workflow that runs without a pull request reaches Slack or has a written exception', () => {
@@ -201,7 +197,7 @@ test('workflows that start each other cannot run in a circle', () => {
   for (const workflow of workflows) {
     assert.ok(depth(workflow.name) <= 3, `${workflow.name}: GitHub follows workflow_run three levels only`);
     for (const name of startedBy(workflow)) assert.ok(names.has(name), `${workflow.file}: no workflow is named ${name}`);
-    // the only workflow that starts another one by hand is the orchestrator (one repository_dispatch)
+    // no workflow starts another one by hand
     assert.doesNotMatch(workflow.text, /gh workflow run|gh run rerun|\/dispatches/, workflow.file);
   }
   const intake = ['Issue metadata finalizer', 'Connector issue intake bridge'];

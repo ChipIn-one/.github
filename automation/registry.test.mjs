@@ -36,7 +36,7 @@ const WITH_OFF = loadRegistry({ text: `${readFileSync(REGISTRY_PATH, 'utf8')}
     protection: unavailable
     requiredChecks: []
     release: { strategy: none }
-    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, milestones: off, dependabot: off, agentRouting: off }
+    capabilities: { admission: off, developmentLink: off, prMetadata: off, relationships: off, completion: manual, dependabot: off, agentRouting: off }
 ` });
 
 const record = (overrides = {}) => ({
@@ -112,7 +112,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     requireUpToDateBranch: false,
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v', tagProtection: 'ruleset' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
-      relationships: 'required', completion: 'automatic', milestones: 'enabled',
+      relationships: 'required', completion: 'automatic',
       dependabot: 'required', agentRouting: 'required' },
   });
   // chipin-backend#184 (step A3): engine on, receipt of record-receipt verified against its Deploy Production run;
@@ -127,7 +127,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     requiredChecks: ['Unit and integration tests'], requireUpToDateBranch: false,
     release: { strategy: 'deploy-tag', trigger: 'production-deploy', tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'required',
-      relationships: 'required', completion: 'automatic', milestones: 'enabled',
+      relationships: 'required', completion: 'automatic',
       dependabot: 'required', agentRouting: 'required' },
   });
   // .github#428: registered before its first code, so no deployment and no release yet; the ruleset came first
@@ -137,7 +137,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['admission', 'secret-scan'], requireUpToDateBranch: true,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'required', developmentLink: 'required', prMetadata: 'required',
-      relationships: 'required', completion: 'automatic', milestones: 'off',
+      relationships: 'required', completion: 'automatic',
       dependabot: 'required', agentRouting: 'required' },
   });
   // .github#433: the same model as chipin-android, another owner
@@ -147,7 +147,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [], requireUpToDateBranch: false,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'required',
-      relationships: 'required', completion: 'automatic', milestones: 'off',
+      relationships: 'required', completion: 'automatic',
       dependabot: 'required', agentRouting: 'required' },
   });
   assert.deepEqual(getRepositoryProfile(KB), {
@@ -156,7 +156,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     deploymentProfile: 'none', completion: 'integration-merge', completionRunner: 'repository', protection: 'ruleset', requiredChecks: ['docs-check'], requireUpToDateBranch: false,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'off',
-      relationships: 'required', completion: 'automatic', milestones: 'off',
+      relationships: 'required', completion: 'automatic',
       dependabot: 'required', agentRouting: 'required' },
   });
   assert.deepEqual(getRepositoryProfile(META), {
@@ -166,7 +166,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     requiredChecks: ['evaluate-fixtures'], requireUpToDateBranch: true,
     release: { strategy: 'semver-by-impact', trigger: 'integration-merge', tagPrefix: 'v' },
     capabilities: { admission: 'advisory', developmentLink: 'required', prMetadata: 'off',
-      relationships: 'required', completion: 'automatic', milestones: 'off',
+      relationships: 'required', completion: 'automatic',
       dependabot: 'required', agentRouting: 'required' },
   });
   // every capability off, no release, protection unavailable without checks: valid, only in the fixture
@@ -176,7 +176,7 @@ test('workflow-registry.yaml matches the approved standard exactly', () => {
     deploymentProfile: 'none', completion: 'manual', completionRunner: 'repository', protection: 'unavailable', requiredChecks: [], requireUpToDateBranch: false,
     release: { strategy: 'none', trigger: null, tagPrefix: 'v' },
     capabilities: { admission: 'off', developmentLink: 'off', prMetadata: 'off',
-      relationships: 'off', completion: 'manual', milestones: 'off',
+      relationships: 'off', completion: 'manual',
       dependabot: 'off', agentRouting: 'off' },
   });
   // Owner decision 2026-10-21: these two stay outside the standard.
@@ -382,16 +382,13 @@ test('capabilities default by kind and the record overrides the default', () => 
     record({ repository: 'ChipIn-one/a' }),
     record({ repository: 'ChipIn-one/b', kind: 'docs' }),
     record({ repository: 'ChipIn-one/c', kind: 'meta' }),
-    record({ repository: 'ChipIn-one/d', capabilities: { admission: 'advisory', milestones: 'off' } }),
+    record({ repository: 'ChipIn-one/d', capabilities: { admission: 'advisory' } }),
   ])).repositories;
   assert.deepEqual(code.capabilities, KIND_DEFAULTS.code);
   assert.equal(docs.capabilities.prMetadata, 'off');
-  assert.equal(docs.capabilities.milestones, 'off');
   assert.equal(docs.capabilities.admission, 'required');
   assert.equal(meta.capabilities.prMetadata, 'off');
-  assert.equal(meta.capabilities.milestones, 'enabled');
   assert.equal(override.capabilities.admission, 'advisory');
-  assert.equal(override.capabilities.milestones, 'off');
   assert.equal(override.capabilities.prMetadata, 'required');
 });
 
@@ -402,7 +399,6 @@ test('loadRegistry reports an unreadable file as a registry error', () => {
 test('listRepositories filters by kind and capability', () => {
   assert.deepEqual(listRepositories({ kinds: ['code', 'docs'], capability: 'developmentLink' }), [FE, BE, ANDROID, IOS, KB]);
   assert.deepEqual(listRepositories({ kinds: ['code', 'docs', 'meta'], capability: 'developmentLink' }), [FE, BE, ANDROID, IOS, KB, META]);
-  assert.deepEqual(listRepositories({ capability: 'milestones', values: ['enabled'] }), [FE, BE]);
   assert.deepEqual(listRepositories({ capability: 'prMetadata' }), [FE, BE, ANDROID, IOS]);
   assert.deepEqual(listRepositories({ capability: 'admission', values: ['advisory'] }), [BE, IOS, KB, META]);
   assert.deepEqual(listRepositories({ kinds: ['meta'] }), [META]);

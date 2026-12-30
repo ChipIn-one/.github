@@ -2,7 +2,6 @@
 
 - Repository: `ChipIn-one/.github`.
 - Purpose: shared GitHub issue schema/forms and organization-level Project coordination mechanics.
-- This repository hosts read-only automated validation of the current knowledge-base documentation revision; validator logic and KB content remain owned by `ChipIn-one/chipin-knowledge-base`.
 - Integration branch: `master`.
 - This repository owns the shared ChipIn AI workflow canon in `docs/workflow/` (entry point `FLOW.md`; roles, routing, Issue admission semantics, `workspace.yaml`) and the managed `ai-workflow:agents-routing` block that FE/BE/KB/Android/iOS copy into their `AGENTS.md`.
 - This repository does not own repository-specific code review, build/test/deploy workflows, product behavior, API semantics, or repository-specific technical rules.

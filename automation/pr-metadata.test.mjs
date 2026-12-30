@@ -159,9 +159,6 @@ test("native single-Issue contract detects stale identity and missing read-back"
   assert.equal(await assertSingleNativeIssue(client,10,5,true),true);
 });
 
-// Keep the audited failure reproduction in the default org test suite.
-import "../evidence/pr54-ci-gate-reproduction.test.mjs";
-
 test("single-maintainer reviewer policy does not invent a second person",()=>{
   assert.equal(chooseReviewer({approved:[],author:"syllik"}),null);
   assert.throws(()=>chooseReviewer({approved:["syllik"],author:"syllik"}),/self-review/);
