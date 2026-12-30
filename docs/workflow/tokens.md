@@ -34,7 +34,7 @@ Agents open Issues, pull requests and comments as the GitHub App `deep-dark-bill
 - Read-only: Checks, Commit statuses, Deployments, Metadata, organization Issue types and Issue fields.
 - It has no right to change settings, rulesets, members or secrets. No workflow uses it.
 
-Agents write their reviews with a limited token of `syllik`. Such an approval starts with `Agent review:`. It says that the review is done; it is not the product owner's consent to a merge.
+Agents write their reviews with a limited token of `syllik`. Such a review starts with `Agent review:` ([format](roles/reviewer.md#record-of-the-review)). An approval says that the review is done; it is not the product owner's consent to a merge.
 
 ## Other repository secrets
 
