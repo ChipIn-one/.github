@@ -20,7 +20,7 @@ Agent review: APPROVE (R1, head <full sha>)
 
 - <findings and what became of them, or "No findings">
 - Acceptance: <each point: met, not met, not checked>
-- Scanner notes: <N, real R, false F, why>
+- Scanner notes: <N, real R, false F, why, or "no scanner here">
 - Gate/CI changes: <what, or "none">
 
 Verdict: APPROVE
@@ -28,5 +28,5 @@ Verdict: APPROVE
 
 - The first line and `Verdict:` name the same result. `R1` counts the rounds.
 - `APPROVE` only when the required checks of this head are green.
-- A new commit removes the approval where the repository asks for one. Review the new part and post a new record for the new head.
-- In a repository without the App the same text is a comment that starts with `## Review summary (R1, head <full sha>)`: GitHub does not let an author approve their own pull request.
+- A new commit makes the approval invalid, also where GitHub still shows it. Review the new part and post a new record for the new head.
+- In a repository without the App the same text is a comment with `## Review summary (R1, head <full sha>)` in place of the first line: GitHub does not let an author approve their own pull request.
