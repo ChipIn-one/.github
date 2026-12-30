@@ -32,6 +32,10 @@ An acceptance point, a regression, or a bug in normal use is not a rare case.
 
 Any other finding about a rare case becomes one line in the review summary or in an Issue that is already open: no code, no new Issue, no question to the owner, and it does not block the pull request.
 
+## New scripts and checks
+
+Add a new script, check or workflow only after a real problem that it would have caught, and name that problem in the pull request. Exceptions: security, and what an approved feature or plan needs to work. Until then a line in a document or a manual step is enough (product owner, 2026-12-30).
+
 ## Never
 
 - Never store secrets, credentials, tokens, environment-file content, or conversation dumps in files, PR bodies, or Issue bodies, including the canon and task artifacts.
