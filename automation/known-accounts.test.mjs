@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { inertJson, inertText } from './inert-text.mjs';
-import { ACTIONS_BOT, accountLogin, countedLinkedPullRequests, isKnownAccount, knownAccounts, linkedPullRequestCounts } from './known-accounts.mjs';
+import { ACTIONS_BOT, AGENT_ACCOUNT, accountLogin, countedLinkedPullRequests, isKnownAccount, knownAccounts, linkedPullRequestCounts } from './known-accounts.mjs';
 
-test('known accounts are the registry owners and the Actions bot', () => {
-  assert.deepEqual([...knownAccounts()].sort(), ['github-actions[bot]', 'olegbal', 'syllik']);
+test('known accounts are the registry owners, the agents\' App and the Actions bot', () => {
+  assert.deepEqual([...knownAccounts()].sort(), ['deep-dark-billy[bot]', 'github-actions[bot]', 'olegbal', 'syllik']);
   assert.ok(knownAccounts({ repositories: [{ owner: 'someone' }, { owner: null }] }).has('someone'));
-  assert.equal(knownAccounts({ repositories: [{ owner: null }] }).size, 1);
+  assert.equal(knownAccounts({ repositories: [{ owner: null }] }).size, 2);
+  assert.ok(Number.isSafeInteger(AGENT_ACCOUNT.id) && AGENT_ACCOUNT.id > 0, 'the id of the bot user');
 });
 
 test('REST and GraphQL shapes of one account give one login', () => {

@@ -13,7 +13,7 @@ import {
 import { assertFreshReceipt, requiredOwner } from './issue-admission.mjs';
 import { GitHubClient } from './github-metadata.mjs';
 import { inertJson, inertText } from './inert-text.mjs';
-import { ACTIONS_BOT, accountLogin } from './known-accounts.mjs';
+import { ACTIONS_BOT, AGENT_ACCOUNT, accountLogin } from './known-accounts.mjs';
 import { OwnError, WITHHELD, isPublicRepository, isPublishable, mayPublish, visibleErrorText, withheldError } from './public-output.mjs';
 
 const REQUEST_SCHEMA_VERSION = 1;
@@ -30,9 +30,11 @@ export const MAX_PENDING_MS = 3 * 60 * 60_000;
 // follow-up drain (10 minutes, issue-intake-drain-retry.yml), so that one always tries again.
 export const PENDING_RETRY_GAP_MS = 5 * 60_000;
 // Narrower than the known accounts (known-accounts.mjs): only these may request an intake.
-export const TRUSTED_ACTORS = new Set(['syllik', QUEUE_COMMENT_AUTHOR]);
+export const TRUSTED_ACTORS = new Set(['syllik', AGENT_ACCOUNT.login, QUEUE_COMMENT_AUTHOR]);
+const isTrustedRequester = (login, user) => TRUSTED_ACTORS.has(login)
+  && (login !== AGENT_ACCOUNT.login || user?.id === AGENT_ACCOUNT.id);
 // The author of the control Issue as the API returns it.
-const isTrustedControlIssue = (issue) => TRUSTED_ACTORS.has(accountLogin(issue?.user));
+const isTrustedControlIssue = (issue) => isTrustedRequester(accountLogin(issue?.user), issue?.user);
 const ALLOWED_REQUEST_KEYS = new Set([
   'target',
   'issueType',
@@ -234,7 +236,7 @@ export function pendingQueueItems(issue, comments) {
     .sort((a, b) => a.id - b.id);
 }
 
-export function validateRequestEvent({ event, config, trustedActors = TRUSTED_ACTORS }) {
+export function validateRequestEvent({ event, config }) {
   const blockers = [];
   const repository = event?.repository?.full_name ?? null;
   const issue = event?.issue ?? null;
@@ -246,10 +248,10 @@ export function validateRequestEvent({ event, config, trustedActors = TRUSTED_AC
   if (repository !== 'ChipIn-one/.github') {
     blockers.push(`Request event repository is ${repository ?? 'unreadable'}, expected ChipIn-one/.github.`);
   }
-  if (!actor || !trustedActors.has(actor)) {
+  if (!actor || !isTrustedRequester(actor, issue.user)) {
     blockers.push(`Request author ${actor ?? 'unreadable'} is not trusted for canonical intake.`);
   }
-  if (!triggerActor || !trustedActors.has(triggerActor)) {
+  if (!triggerActor || !isTrustedRequester(triggerActor, event.sender)) {
     blockers.push(`Request trigger actor ${triggerActor ?? 'unreadable'} is not trusted for canonical intake.`);
   }
   if (!title.startsWith(`${REQUEST_TITLE_PREFIX} `)) {
@@ -347,10 +349,9 @@ export async function validateCommand({
   configPath,
   requestOutput,
   bridgeOutput,
-  trustedActors = TRUSTED_ACTORS,
 }) {
   const [event, config] = await Promise.all([readJson(eventPath), readJson(configPath)]);
-  const validation = validateRequestEvent({ event, config, trustedActors });
+  const validation = validateRequestEvent({ event, config });
   const receipt = bridgeReceiptBase(validation);
   await writeJson(bridgeOutput, receipt);
   if (validation.valid) await writeJson(requestOutput, {

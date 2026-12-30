@@ -57,7 +57,7 @@ jobs:
           set -euo pipefail
           numbers="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
             --jq '.[] | select(.pull_request == null and (.title | startswith("[issue-intake] "))
-              and (.user.login | IN("syllik", "github-actions[bot]"))) | .number')"
+              and (.user.login | IN("syllik", "deep-dark-billy[bot]", "github-actions[bot]"))) | .number')"
           if [[ -z "$numbers" ]]; then
             echo "No open control Issue; nothing to retry."
             echo "open=false" >> "$GITHUB_OUTPUT"

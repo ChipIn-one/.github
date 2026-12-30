@@ -1,11 +1,13 @@
-// The accounts whose Issues the org automation acts on: the owners of workflow-registry.yaml and the
+// The accounts whose Issues the org automation acts on: the owners of workflow-registry.yaml, the agents' App and the
 // Actions bot, and the rule for linked pull requests that uses them. Every module that needs either reads it here.
 import { loadRegistry } from './registry.mjs';
 
 export const ACTIONS_BOT = 'github-actions[bot]';
+// The GitHub App that agents work under. The id is the one of its bot user (`GET /users/deep-dark-billy[bot]`), not the App id.
+export const AGENT_ACCOUNT = Object.freeze({ login: 'deep-dark-billy[bot]', id: 375602526 });
 
 export function knownAccounts(registry = loadRegistry()) {
-  return new Set([...registry.repositories.map(profile => profile.owner).filter(Boolean), ACTIONS_BOT]);
+  return new Set([...registry.repositories.map(profile => profile.owner).filter(Boolean), AGENT_ACCOUNT.login, ACTIONS_BOT]);
 }
 
 /**
