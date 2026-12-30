@@ -23,7 +23,7 @@ import {
 } from './issue-intake-request.mjs';
 import { assertFreshReceipt } from './issue-admission.mjs';
 import { buildReconcilePlan, run as runIntake, verifyFinalState } from './issue-intake.mjs';
-import { knownAccounts } from './known-accounts.mjs';
+import { AGENT_ACCOUNT, knownAccounts } from './known-accounts.mjs';
 
 const OWNER_USER = { login: 'syllik', type: 'User' };
 const BOT_USER = { login: 'github-actions[bot]', type: 'Bot' };
@@ -506,7 +506,20 @@ test('a queued request counts only on a control Issue of a trusted requester', (
     assert.equal(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS).length, 1);
   }
   for (const user of OTHER_AUTHORS) assert.deepEqual(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS), []);
-  assert.deepEqual([...TRUSTED_ACTORS].sort(), ['github-actions[bot]', 'syllik']);
+  assert.deepEqual([...TRUSTED_ACTORS].sort(), ['deep-dark-billy[bot]', 'github-actions[bot]', 'syllik']);
+});
+
+test('the login of the agents\' App counts only with its id, as the author and as the sender', () => {
+  const user = { ...AGENT_ACCOUNT, type: 'Bot' };
+  const request = event();
+  const check = (author, sender) => validateRequestEvent({ config, event: { ...request, issue: { ...request.issue, user: author }, sender } }).valid;
+  assert.equal(pendingQueueItems({ number: 140, user }, QUEUE_COMMENTS).length, 1);
+  assert.equal(check(user, user), true);
+  for (const other of [{ login: user.login, type: 'Bot' }, { ...user, id: 1 }, { ...user, id: String(user.id) }]) {
+    assert.deepEqual(pendingQueueItems({ number: 140, user: other }, QUEUE_COMMENTS), []);
+    assert.equal(check(other, user), false);
+    assert.equal(check(user, other), false);
+  }
 });
 
 test('queue and result comments count only from the queue comment author', () => {
