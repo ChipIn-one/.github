@@ -3,8 +3,7 @@
 import { loadRegistry } from './registry.mjs';
 
 export const ACTIONS_BOT = 'github-actions[bot]';
-// The bot user of the GitHub App that agents work under (`GET /users/deep-dark-billy[bot]`, not the App id). A login can
-// change hands after a rename, an id cannot, so a request for writes compares both (isTrustedRequester in issue-intake-request.mjs).
+// The GitHub App that agents work under. The id is the one of its bot user (`GET /users/deep-dark-billy[bot]`), not the App id.
 export const AGENT_ACCOUNT = Object.freeze({ login: 'deep-dark-billy[bot]', id: 375602526 });
 
 export function knownAccounts(registry = loadRegistry()) {
