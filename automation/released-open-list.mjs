@@ -21,6 +21,7 @@ export const TEMPORARY_REFUSALS = Object.freeze([
   "stale-snapshot",
   "required-relationships-unreadable",
   "scope-history-unreadable",
+  "issue-scope-unreadable",
   "production-evidence-unreadable",
   "production-evidence-untrusted",
 ]);
@@ -218,6 +219,10 @@ const REFUSALS = {
     "The title or the Problem, Outcome or Acceptance text changed, or the Issue was reopened, after the last linked pull request merged.",
     "Check that the released work covers the current text. If it does, close this Issue by hand as completed; if not, link and merge a new pull request.",
   ],
+  "issue-scope-partial": [
+    "The last merged linked pull request did only a part of this Issue (`Issue scope: partial` in its text).",
+    "Link and merge the pull request that does the rest, " + CLOSE_BY_HAND,
+  ],
   "relationship-not-reconciled": [
     "The Dependencies section names a blocking Issue that is not linked as a blocker on GitHub yet.",
     "Wait for the next relationships run (a few times a day); if this stays, fix or remove that line in the Dependencies section.",
@@ -249,6 +254,10 @@ const UNCHECKED = {
   "scope-history-unreadable": [
     "its edit history could not be read in full, so a later change of the task cannot be ruled out.",
     "Check that the released work covers the current text. If it does, close this Issue by hand as completed.",
+  ],
+  "issue-scope-unreadable": [
+    "the text of the last merged linked pull request could not be read.",
+    "Check that the released work covers the whole Issue. If it does, close this Issue by hand as completed.",
   ],
   "production-evidence-unreadable": [
     "the merge or release data of a linked pull request could not be read.",

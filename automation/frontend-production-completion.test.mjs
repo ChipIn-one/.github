@@ -32,6 +32,7 @@ function linkedPr({
   headRefName = "feat/issue-1-work",
   headRepository = repository,
   prRepository = repository,
+  body = "",
 } = {}) {
   return {
     number,
@@ -42,6 +43,7 @@ function linkedPr({
     headRefName,
     headRepository,
     repository: prRepository,
+    body,
   };
 }
 
@@ -112,6 +114,17 @@ test("keeps a dev-only implementation Issue open", async () => {
 
   assert.equal(decision.action, "leave-open");
   assert.equal(decision.code, "awaiting-production");
+});
+
+test("Issue scope: partial on the last linked PR keeps a released Issue open until a later PR without it (#473)", async () => {
+  const options = { repository, releases: [release()], containsCommit: async () => true };
+  const partial = linkedPr({ body: "Issue scope: partial" });
+  const open = await evaluateIssueForCompletion(issue({ linkedPullRequests: [partial] }), options);
+  assert.equal(open.code, "issue-scope-partial");
+  assert.match(open.detail, /#10/u);
+  const later = linkedPr({ number: 11, mergedAt: "2026-10-01T12:00:00Z" });
+  const closed = await evaluateIssueForCompletion(issue({ linkedPullRequests: [partial, later] }), options);
+  assert.equal(closed.action, "close-completed");
 });
 
 test("closes only after implementation is contained by a merged dev-to-main release", async () => {
@@ -538,7 +551,7 @@ test("repository-local completion skips Project access and still closes producti
                   headRefOid: "2222222222222222222222222222222222222222",
                   repository: { nameWithOwner: repository },
                   headRepository: { nameWithOwner: repository },
-                  mergeCommit: { oid: mergeCommitSha },
+                  mergeCommit: { oid: mergeCommitSha }, body: "",
                 }],
               },
             }],
@@ -968,7 +981,7 @@ test("the sweep replays FE#464 end to end and leaves an Issue with a truncated t
       headRefOid: "2222222222222222222222222222222222222222",
       repository: { nameWithOwner: repository },
       headRepository: { nameWithOwner: repository },
-      mergeCommit: { oid: mergeCommitSha },
+      mergeCommit: { oid: mergeCommitSha }, body: "",
     }],
   };
   const client = {
@@ -1149,7 +1162,7 @@ test("the sweep leaves an Issue open whose text was edited after the merge, thro
           timelineItems: { totalCount: 0, nodes: [] },
           closedByPullRequestsReferences: { totalCount: 1, nodes: [{
             number: 10, state: "MERGED", mergedAt: "2026-10-01T10:00:00Z", baseRefName: "dev", headRefName: "feat/issue-7", headRefOid: "2222222222222222222222222222222222222222",
-            repository: { nameWithOwner: repository }, headRepository: { nameWithOwner: repository }, mergeCommit: { oid: mergeCommitSha },
+            repository: { nameWithOwner: repository }, headRepository: { nameWithOwner: repository }, mergeCommit: { oid: mergeCommitSha }, body: "",
           }] },
         }] } } };
       }
@@ -1349,7 +1362,7 @@ test("the open-Issue query reads every field the linked pull request rule needs"
     return { repository: { issues: { totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } };
   } }, repository);
   const list = query.slice(query.indexOf("closedByPullRequestsReferences"));
-  for (const field of ["author { __typename login }", "mergedAt", " repository { nameWithOwner }", "headRepository { nameWithOwner }"]) {
+  for (const field of ["headRefOid body", "author { __typename login }", "mergedAt", " repository { nameWithOwner }", "headRepository { nameWithOwner }"]) {
     assert.ok(list.includes(field), field);
   }
 });

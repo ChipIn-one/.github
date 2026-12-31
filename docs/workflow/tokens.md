@@ -28,13 +28,18 @@ Two read tokens are kept on purpose: the organization secret holds the narrower 
 
 ## The agents' App
 
-Agents open Issues, pull requests and comments as the GitHub App `deep-dark-billy` (author `deep-dark-billy[bot]`, owner `ChipIn-one`). It is installed on `.github` and `chipin-android`.
+Agents open Issues, pull requests and comments as the GitHub App `deep-dark-billy` (author `deep-dark-billy[bot]`, owner `ChipIn-one`). It is installed on `.github`, `chipin-android`, `chipin-frontend` and `chipin-knowledge-base`.
 
 - Read and write: Contents, Pull requests, Issues, Workflows, Actions, organization Projects.
 - Read-only: Checks, Commit statuses, Deployments, Metadata, organization Issue types and Issue fields.
 - It has no right to change settings, rulesets, members or secrets. No workflow uses it.
 
 Agents write their reviews with a limited token of `syllik`. Such a review starts with `Agent review:` ([format](roles/reviewer.md#record-of-the-review)). An approval says that the review is done; it is not the product owner's consent to a merge.
+
+Two rulesets hold the merge on the default branch of these repositories:
+
+- **`only people merge`** (all four): only the maintainers `syllik` and `olegbal` update the branch.
+- **`one approval`** (`.github`, `chipin-android`, `chipin-frontend`): a pull request needs one approval, and a new commit takes it off. It is not in the knowledge base yet ([#267](https://github.com/ChipIn-one/.github/issues/267)).
 
 ## Other repository secrets
 

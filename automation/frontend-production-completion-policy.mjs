@@ -55,7 +55,34 @@ export function evaluateRequiredRelationships(issue) {
     );
   }
 
-  return null;
+  return partialScopeBlocker(issue.linkedPullRequests ?? []);
+}
+
+const ISSUE_SCOPE_MARKER = "Issue scope:";
+
+// `Issue scope: partial` in the body of the last merged linked pull request (.github#473): it did only a part of the
+// Issue. The line is found like `Task identity:` (trimmed, same case, also inside a code fence). `partial` is the only
+// value, so a line with any other text is a mistake and keeps the Issue open too. When several merged in the same
+// second, one with the line is enough.
+function partialScopeBlocker(pullRequests) {
+  const lastMerge = Math.max(...pullRequests.filter((item) => item.mergedAt).map((item) => Date.parse(item.mergedAt)));
+  const last = pullRequests.filter((item) => item.mergedAt && Date.parse(item.mergedAt) === lastMerge);
+  const unreadable = last.find((item) => typeof item.body !== "string");
+  if (unreadable) {
+    return leaveOpen(
+      "issue-scope-unreadable",
+      "The body of the last merged linked PR #" + unreadable.number + " is unreadable; leave the Issue open and rerun.",
+    );
+  }
+  const partial = last.find((item) => (
+    item.body.split(/\r?\n/u).some((line) => line.trim().startsWith(ISSUE_SCOPE_MARKER))
+  ));
+  if (!partial) return null;
+  return leaveOpen(
+    "issue-scope-partial",
+    "The last merged linked PR #" + partial.number + " did only a part of the Issue (`Issue scope: partial` in its body)."
+      + " Link and merge a PR that does the rest.",
+  );
 }
 
 // Declared `Blocked by:` targets that have no native blocked-by edge (.github#223 review: a blocker declared
