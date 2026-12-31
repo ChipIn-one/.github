@@ -39,7 +39,7 @@ Agents write their reviews with a limited token of `syllik`. Such a review start
 Two rulesets hold the merge on the default branch of these repositories:
 
 - **`only people merge`** (all four): only the maintainers `syllik` and `olegbal` update the branch.
-- **`one approval`** (`.github`, `chipin-android`, `chipin-frontend`): a pull request needs one approval, and a new commit takes it off. The maintainers may bypass it in a pull request; agents never use that. The knowledge base does not have this rule yet ([#267](https://github.com/ChipIn-one/.github/issues/267)).
+- **`one approval`** (`.github`, `chipin-android`, `chipin-frontend`): a pull request needs one approval, and a new commit takes it off. It is not in the knowledge base yet ([#267](https://github.com/ChipIn-one/.github/issues/267)).
 
 ## Other repository secrets
 

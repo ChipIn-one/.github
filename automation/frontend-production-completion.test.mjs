@@ -1362,7 +1362,7 @@ test("the open-Issue query reads every field the linked pull request rule needs"
     return { repository: { issues: { totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } };
   } }, repository);
   const list = query.slice(query.indexOf("closedByPullRequestsReferences"));
-  for (const field of ["author { __typename login }", "mergedAt", " repository { nameWithOwner }", "headRepository { nameWithOwner }"]) {
+  for (const field of ["headRefOid body", "author { __typename login }", "mergedAt", " repository { nameWithOwner }", "headRepository { nameWithOwner }"]) {
     assert.ok(list.includes(field), field);
   }
 });

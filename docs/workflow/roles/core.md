@@ -41,7 +41,7 @@ Add a new script, check or workflow only after a real problem that it would have
 - Never store secrets, credentials, tokens, environment-file content, or conversation dumps in files, PR bodies, or Issue bodies, including the canon and task artifacts.
 - Never push directly to `master`, `main` or `develop`, or to any other default or integration branch; work reaches an integration branch only through a reviewed PR.
 - Never force-push to `master`, `main` or `develop`, or to any other default or integration branch (`branches.default` / `branches.integration` in [`workflow-registry.yaml`](../../../workflow-registry.yaml)). A task branch may be rebased and pushed with `--force-with-lease=<branch>:<sha>`, where `<sha>` is the remote head you rebased from; without that value the lease protects nothing after a `git fetch`.
-- Never bypass required checks, branch protection, or rulesets. The bypass entries of a ruleset are for the maintainers themselves, not for agents that work with their login.
+- Never bypass required checks, branch protection, or rulesets.
 
 ## Language on GitHub
 
