@@ -74,7 +74,7 @@ jobs:
       # Never fails the job; an empty webhook gives `skipped`, any other problem gives its own warning.
       - name: Post to Slack
         id: slack
-        uses: ChipIn-one/.github/automation/slack-notify-action@dd72c547c2283657553b3fea62988c532aec2003 # v1.24.1
+        uses: ChipIn-one/.github/automation/slack-notify-action@3e4ca53785e90e0c0fd8962253d6e1c2ebe42e89 # v2.1.0
         with:
           webhook-url: ${{ secrets.SLACK_WEBHOOK_CI }}
           text: ${{ steps.message.outputs.text }}

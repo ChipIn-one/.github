@@ -21,7 +21,7 @@ concurrency:
 jobs:
   release:
     if: github.repository_owner == 'ChipIn-one'
-    uses: ChipIn-one/.github/.github/workflows/release.yml@a2ec6289e03af274a9563c99ea77ebd8f8980749 # v1.30.0
+    uses: ChipIn-one/.github/.github/workflows/release.yml@3e4ca53785e90e0c0fd8962253d6e1c2ebe42e89 # v2.1.0
     with:
       apply: true               # false prints the plan only
     secrets:

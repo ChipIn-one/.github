@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Reconcile native Issue ↔ PR Development relationship
-        uses: ChipIn-one/.github/automation/development-link-action@a2ec6289e03af274a9563c99ea77ebd8f8980749 # v1.30.0
+        uses: ChipIn-one/.github/automation/development-link-action@3e4ca53785e90e0c0fd8962253d6e1c2ebe42e89 # v2.1.0
         with:
           repository: ${{ github.repository }}
           pull-request-number: ${{ github.event.pull_request.number || inputs.pull_request_number }}
