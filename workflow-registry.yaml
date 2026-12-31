@@ -41,6 +41,7 @@ repositories:
       - { environment: "Workers Production – chipin-app", creator: "github-actions[bot]", task: "deploy:workers-production", verifier: workflow-run, workflow: .github/workflows/release-after-promote.yml, branch: master, job: receipt, payload: workers-app }
     completionRunner: org-sweep        # repository | org-sweep; no FE caller: only .github/workflows/frontend-production-completion.yml (#217)
     protection: ruleset                # ruleset | protection | unavailable
+    # rulesets `only people merge` and `one approval` (docs/workflow/tokens.md, The agents' App); the audit does not check them
     # all checks of the master ruleset; only the conformance audit reads this list. design-approval and admission
     # give a verdict on PR heads only (no result or skipped on master), so nothing may wait for them on a master commit
     # (.github#390, .github#248)
@@ -78,7 +79,7 @@ repositories:
     branches: { default: master, integration: master }
     deploymentProfile: none
     completion: integration-merge       # the Issue closes after its linked PR merged into master; needs the repository caller (docs/workflow/completion.md)
-    protection: ruleset                 # on since 2026-12-24, before the first code (chipin-android#1)
+    protection: ruleset                 # on since 2026-12-24, before the first code (chipin-android#1); also `only people merge` and `one approval`
     requiredChecks: [admission, secret-scan]
     requireUpToDateBranch: true
     release: { strategy: none }         # no release yet

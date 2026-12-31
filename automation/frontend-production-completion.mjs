@@ -36,7 +36,7 @@ const OPEN_ISSUES_QUERY = [
   "        closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {",
   "          totalCount",
   "          nodes {",
-  "            number url state baseRefName headRefName headRefOid",
+  "            number url state baseRefName headRefName headRefOid body",
   "            " + LINKED_PULL_REQUEST_FIELDS,
   "            mergeCommit { oid }",
   "          }",
@@ -110,6 +110,7 @@ function normalizePullRequest(node) {
     repository: node.repository?.nameWithOwner ?? null,
     headRepository: node.headRepository?.nameWithOwner ?? null,
     mergeCommitSha: node.mergeCommit?.oid ?? null,
+    body: node.body ?? null,
   };
 }
 

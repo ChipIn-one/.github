@@ -73,8 +73,9 @@ function linkedPr({
   headRefName = "feat/issue-1-work",
   repository = ORG,
   headRepository = ORG,
+  body = "",
 } = {}) {
-  return { number, state: "MERGED", mergedAt, mergeCommitSha, baseRefName, headRefName, repository, headRepository };
+  return { number, state: "MERGED", mergedAt, mergeCommitSha, baseRefName, headRefName, repository, headRepository, body };
 }
 
 function issue({
@@ -142,6 +143,26 @@ test("integration-merge: the fail-closed gates leave the Issue open", async () =
     const decision = await evaluateIssueForIntegrationCompletion(candidate, context());
     assert.equal(decision.action, "leave-open", code);
     assert.equal(decision.code, code);
+  }
+});
+
+test("Issue scope: partial: the last merged linked PR decides, and an unreadable body keeps the Issue open (#473)", async () => {
+  const partial = "Task identity: ChipIn-one/.github#1\r\n  Issue scope: partial  \r\n\r\n## Summary\r\n";
+  const at = (number, day, body) => linkedPr({ number, mergedAt: "2026-10-0" + day + "T10:00:00Z", body });
+  const cases = [
+    ["one partial PR", [at(10, 1, partial)], "issue-scope-partial"],
+    ["a later PR without the line", [at(11, 2, ""), at(10, 1, partial)], "integration-complete"],
+    ["a later partial PR", [at(11, 2, partial), at(10, 1, "")], "issue-scope-partial"],
+    ["merged in the same second", [at(10, 1, partial), at(11, 1, "")], "issue-scope-partial"],
+    ["a word in the text is not the line", [at(10, 1, "The Issue scope: partial")], "integration-complete"],
+    ["a malformed line is not ignored", [at(10, 1, "Issue scope: partial, the rest later")], "issue-scope-partial"],
+    ["an unreadable body", [at(10, 1, null)], "issue-scope-unreadable"],
+    ["an unreadable body of an earlier PR", [at(10, 1, null), at(11, 2, "")], "integration-complete"],
+    ["a later PR that is not merged", [at(10, 1, partial), linkedPr({ number: 11, mergedAt: null, mergeCommitSha: null })], "issue-scope-partial"],
+  ];
+  for (const [name, linkedPullRequests, code] of cases) {
+    const decision = await evaluateIssueForIntegrationCompletion(issue({ linkedPullRequests }), context());
+    assert.equal(decision.code, code, name);
   }
 });
 
@@ -384,6 +405,7 @@ function candidateNode(overrides = {}) {
         repository: { nameWithOwner: ORG },
         headRepository: { nameWithOwner: ORG },
         mergeCommit: { oid: MERGE },
+        body: "",
       }],
     },
     ...overrides,
@@ -536,7 +558,7 @@ test("runCompletion: production-merge delegates to the frontend module and refus
       nodes: [{
         number: 10, url: "https://github.com/ChipIn-one/chipin-frontend/pull/10", state: "MERGED",
         mergedAt: "2026-10-01T10:00:00Z", baseRefName: "dev", headRefName: "feat/x", headRefOid: "2222222222222222222222222222222222222222",
-        repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: MERGE },
+        repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: MERGE }, body: "",
       }],
     },
   });
@@ -746,7 +768,7 @@ function feCandidateNode({ number = 1, updatedAt = "2026-10-07T10:00:00Z" } = {}
         number: 100 + number, url: "https://github.com/ChipIn-one/chipin-frontend/pull/" + (100 + number), state: "MERGED",
         mergedAt: "2026-10-01T10:00:00Z", baseRefName: "dev", headRefName: "feat/x-" + number,
         headRefOid: "2222222222222222222222222222222222222222",
-        repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: MERGE },
+        repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: MERGE }, body: "",
       }],
     },
   });
@@ -855,6 +877,16 @@ test("awaiting release: production-merge sweep moves Todo and In Progress to Awa
     assert.equal(client.log.slice(writeAt + 1).filter((entry) => entry === "query CompletionProjectItemStatus").length, 1);
     assert.match(formatCompletionSummary(receipt), /Awaiting release: on \(set 1, unchanged 0, failed 0\)/u);
   }
+});
+
+test("awaiting release: production-merge never moves an Issue whose last linked PR has the partial line (#473)", async () => {
+  const node = feCandidateNode();
+  node.closedByPullRequestsReferences.nodes[0].body = "Issue scope: partial";
+  const client = projectClient({ nodes: [node], statuses: { ITEM_1: "Todo" } });
+  const receipt = await runCompletion(client, { repository: FE, registry: legacyFrontendRegistry(), awaitingRelease: true });
+  assert.equal(receipt.results[0].decision.code, "issue-scope-partial");
+  assert.equal(client.state.ITEM_1, "Todo");
+  assert.deepEqual(mutations(client), []);
 });
 
 test("awaiting release: a rerun on Awaiting release is a no-op without a mutation", async () => {
@@ -1264,7 +1296,7 @@ function receiptPrNode(number, mergeCommit = MERGE, overrides = {}) {
     number, url: "https://github.com/ChipIn-one/chipin-frontend/pull/" + number, state: "MERGED",
     mergedAt: "2026-10-01T10:00:00Z", baseRefName: "master", headRefName: "feat/x-" + number,
     headRefOid: "2222222222222222222222222222222222222222",
-    repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: mergeCommit },
+    repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: mergeCommit }, body: "",
     ...overrides,
   };
 }
@@ -2069,6 +2101,23 @@ test("deployment-receipt: awaiting-production feeds the Awaiting release writer 
     (error) => error.code === "AWAITING_RELEASE_NEEDS_PROJECT");
 });
 
+test("deployment-receipt: a partial last PR keeps the Issue open and its Status; a later full PR in production closes it (#473)", async () => {
+  const partial = receiptPrNode(101, MERGE, { body: "Issue scope: partial" });
+  for (const deployments of [[], [deployment()]]) {
+    const client = receiptClient({ nodes: [receiptNode({ pullRequests: [partial] })], deployments, statuses: { ITEM_1: "In Progress" } });
+    const receipt = await runCompletion(client, { repository: FE, registry: await receiptRegistry(), awaitingRelease: true });
+    assert.equal(receipt.results[0].decision.code, "issue-scope-partial");
+    assert.deepEqual(mutations(client), []);
+  }
+  const later = receiptPrNode(102, MERGE_2, { mergedAt: "2026-10-03T10:00:00Z" });
+  const nodes = [receiptNode({ pullRequests: [partial, later] })];
+  const onMaster = [MERGE + "..." + HEAD, MERGE_2 + "..." + HEAD, RECEIPT_SHA + "..." + HEAD, MERGE + "..." + RECEIPT_SHA];
+  const waiting = await receiptRun(receiptClient({ nodes, ancestry: onMaster }));
+  assert.equal(waiting.results[0].decision.code, "awaiting-production");
+  const released = await receiptRun(receiptClient({ nodes, ancestry: [...onMaster, MERGE_2 + "..." + RECEIPT_SHA] }));
+  assert.equal(released.results[0].decision.code, "closed-completed");
+});
+
 test("deployment-receipt: the Awaiting release verifier re-asserts the master layout", async () => {
   const verify = deploymentReceiptAwaitingVerifier("master");
   const pr = (overrides = {}) => linkedPr({ repository: FE, headRepository: FE, ...overrides });
@@ -2209,7 +2258,7 @@ function bePrNode(number, mergeCommit = MERGE) {
     number, url: "https://github.com/" + BE + "/pull/" + number, state: "MERGED",
     mergedAt: "2026-10-01T10:00:00Z", baseRefName: "develop", headRefName: "feat/x-" + number,
     headRefOid: "2222222222222222222222222222222222222222",
-    repository: { nameWithOwner: BE }, headRepository: { nameWithOwner: BE }, mergeCommit: { oid: mergeCommit },
+    repository: { nameWithOwner: BE }, headRepository: { nameWithOwner: BE }, mergeCommit: { oid: mergeCommit }, body: "",
   };
 }
 function beNode({ number = 1, pullRequests = [bePrNode(101)] } = {}) {

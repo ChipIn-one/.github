@@ -28,7 +28,7 @@ const registry = (() => {
 
 const pr = (number, sha = RELEASED) => ({
   number, state: "MERGED", mergedAt: "2026-10-01T10:00:00Z", baseRefName: "master", headRefName: "feat/" + number,
-  repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: sha },
+  repository: { nameWithOwner: FE }, headRepository: { nameWithOwner: FE }, mergeCommit: { oid: sha }, body: "",
 });
 const sub = (number, state = "open", stateReason = null) => ({
   repository_url: "https://api.github.com/repos/" + FE, number, state, state_reason: stateReason,
@@ -160,6 +160,13 @@ test("listed: own linked PR released, Status Awaiting release, or a sub-issue's 
   const summary = formatCompletionSummary(receipt);
   assert.match(summary, /Released but still open list: created \(Issue #900\), 4 Issue\(s\) listed/u);
   assert.doesNotMatch(summary, /own PR|by status/u, "no title in the public summary");
+});
+
+test("an Issue whose last released PR has the partial line is listed with that reason (#473)", async () => {
+  const client = frontend({ 1: { title: "part done", prs: [{ ...pr(101), body: "Issue scope: partial" }] } });
+  const receipt = await run(client);
+  assert.deepEqual(receipt.releasedOpenList.listed, [1]);
+  assert.match(client.all.get(LIST).body, /`part done`\n {2}- Why it is open: .*only a part.*`Issue scope: partial`.*\n {2}- Next step: \S/u);
 });
 
 test("awaiting-production alone is never listed, whatever its Status", async () => {
