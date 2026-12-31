@@ -9,8 +9,8 @@ This page has only what is special to ChipIn. The common order for any project o
 | Moment in the common order | ChipIn step | Who | Check |
 | --- | --- | --- | --- |
 | Organization | agents work under the App in [tokens.md](tokens.md#the-agents-app); the content of the common rules is decided in [#161](https://github.com/ChipIn-one/.github/issues/161) | owner | the new repository is selected in the App: organization **Settings**, **GitHub Apps**, **Configure** |
-| Before the first commit | 1 Register, 5 Agent context | agent; owner merges | `node automation/registry.mjs --validate` |
-| CI | 2 Callers, 3 Dependabot | agent; owner merges | the admission check runs on the first pull request |
+| Before the first commit | 1 Register, 5 Agent context | agent; owner merges | `node automation/registry.mjs --validate` for step 1; step 7 for step 5 |
+| CI | 2 Callers, 3 Dependabot | agent; owner merges | the admission check runs on the first pull request; step 7 for Dependabot |
 | CI | 4 Secret | owner | the repository is selected at the secret: organization **Settings**, **Secrets and variables**, **Actions** |
 | Rules | 6 Protection | owner sets the ruleset, agent updates the record | step 7 |
 | After the test pull request | 7 Verify | agent | `CONFORMANT` |
